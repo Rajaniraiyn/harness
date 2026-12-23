@@ -64,7 +64,7 @@ impl Models {
         });
         // Several may offer it: the current one first.
         if let Some(o) = known.min_by_key(|o| (Some(o.provider) != current, o.provider)) {
-            return Some((Arc::clone(&self.providers[o.provider]), o.model.clone()));
+            return Some(self.filled(o.provider, o.model.clone()));
         }
         let sounds = |p: &Arc<Provider>| p.serves(name);
         let prefixed = name.split_once('/').and_then(|(provider, id)| {
@@ -82,7 +82,14 @@ impl Models {
             id: id.to_owned(),
             ..llm::Model::default()
         };
-        Some((Arc::clone(&self.providers[provider]), model))
+        Some(self.filled(provider, model))
+    }
+
+    /// With what is known of `model` besides.
+    fn filled(&self, provider: usize, mut model: llm::Model) -> (Arc<Provider>, llm::Model) {
+        let provider = Arc::clone(&self.providers[provider]);
+        provider.fill(&mut model);
+        (provider, model)
     }
 
     /// `provider/id`.

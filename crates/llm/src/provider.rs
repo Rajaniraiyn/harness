@@ -6,8 +6,9 @@ use core::time::Duration;
 
 use json::{Decode, Raw};
 
+use crate::catalog::{self, Facts};
 use crate::message::{Message, Tool, Usage};
-use crate::price::{self, Price};
+use crate::price;
 use crate::stream::{Draft, Show, Stream};
 use crate::{Anthropic, OpenAi};
 
@@ -46,12 +47,6 @@ pub trait Protocol: fmt::Debug + Sync {
         Duration::ZERO
     }
 
-    /// The most tokens `model` reads, as far as its name tells
-    /// ([`Model::window`] comes first).
-    fn window(&self, _model: &str) -> Option<u64> {
-        None
-    }
-
     /// Whether that server takes a [`Prompt::warm`] for `model`.
     fn warms(&self, _model: &str) -> bool {
         false
@@ -63,15 +58,9 @@ pub trait Protocol: fmt::Debug + Sync {
         ("", "")
     }
 
-    /// What its models cost there, as far as that is known.
-    fn prices(&self) -> &'static [Price] {
-        &[]
-    }
-
-    /// How hard `model` can be asked to think, least first, as far as its
-    /// name tells ([`Prompt::effort`] takes others too).
-    fn efforts(&self, _model: &str) -> &'static [&'static str] {
-        &[]
+    /// Whether its requests ask `model` to think, by the sound of its name.
+    fn thinks(&self, _model: &str) -> bool {
+        false
     }
 
     /// Where the models are listed (below the base URL), after a page's
@@ -353,6 +342,30 @@ impl Provider {
         self.name == self.protocol.name() && self.protocol.serves(model)
     }
 
+    /// What is known of `model` here, without asking the server.
+    pub fn facts(&self, model: &str) -> Facts {
+        catalog::facts(&self.base, model)
+    }
+
+    /// Add what is known to what the list of models says of one.
+    pub fn fill(&self, model: &mut Model) {
+        let facts = self.facts(&model.id);
+        model.max_output = model.max_output.or(facts.max_output);
+        // (No list tells that it reads less than the two together.)
+        let window = model.window.or(facts.window);
+        model.window = window.map(|w| facts.input.map_or(w, |input| w.min(input)));
+    }
+
+    /// Whether to go on asking for `effort` when `model` takes over: it is
+    /// known to take it or, if nothing is known, at least sounds as if it
+    /// thinks.
+    pub fn takes(&self, model: &str, effort: &str) -> bool {
+        match self.facts(model).efforts {
+            Some(efforts) => efforts.names().any(|e| e == effort),
+            None => self.protocol.thinks(model),
+        }
+    }
+
     /// What it costs to read a prompt of so many tokens that is in no cache,
     /// in billionths of a dollar, if known.
     pub fn reading(&self, model: &str, tokens: u64) -> Option<u64> {
@@ -361,7 +374,7 @@ impl Provider {
             written: tokens,
             ..Usage::default()
         };
-        price::cost(self.protocol, &self.base, model, usage)
+        price::cost(&self.base, model, usage)
     }
 
     /// Whether it is the server of the protocol's inventor: it knows more

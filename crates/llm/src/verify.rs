@@ -562,7 +562,7 @@ mod tests {
 
     #[test]
     fn who_takes_an_effort() {
-        let claude = Provider::anthropic("k").protocol;
+        let claude = Provider::anthropic("k");
         for (model, efforts) in [
             ("claude-opus-5-6", 5),
             ("claude-opus-5", 5),
@@ -575,7 +575,9 @@ mod tests {
             ("claude-3-haiku-20240307", 0),
             ("another", 0),
         ] {
-            assert_eq!(claude.efforts(model).len(), efforts, "{model}");
+            let known = claude.facts(model).efforts.unwrap_or_default();
+            assert_eq!(known.names().count(), efforts, "{model}");
+            assert_eq!(claude.protocol.thinks(model), efforts > 0, "{model}");
         }
     }
 
@@ -721,13 +723,14 @@ mod tests {
 
     #[test]
     fn windows() {
-        let a = |model| crate::Protocol::window(&crate::Anthropic, model);
+        let a = |model| Provider::anthropic("k").facts(model).window;
         assert_eq!(a("claude-opus-5-6"), Some(1_000_000));
         assert_eq!(a("claude-haiku-4-5-20251001"), Some(200_000));
-        assert_eq!(a("deepseek-v4-pro"), None);
-        let o = |model| crate::Protocol::window(&crate::OpenAi, model);
+        assert_eq!(a("claude-opus-5-7"), None);
+        let o = |model| Provider::openai("k").facts(model).window;
         assert_eq!(o("gpt-6.3-astra"), Some(1_050_000));
-        assert_eq!((o("gpt-5.2"), o("other")), (Some(272_000), None));
+        let reads = Provider::openai("k").facts("gpt-5.2").input;
+        assert_eq!((reads, o("other")), (Some(272_000), None));
         let listed = |p: &Provider, page: &str| {
             let models = p.model_page(page.as_bytes()).unwrap().models;
             models.iter().map(|m| m.window).collect::<Vec<_>>()

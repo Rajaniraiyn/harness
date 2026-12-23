@@ -150,6 +150,7 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
 | `mise run verify` | the everyday gate: lint, L0/L1 and the proofs, e2e, a short DST sweep |
 | `mise run check-targets` | clippy for Linux, macOS and Windows from any host, tests included, and the pure crates for no OS at all |
+| `mise run models` | the table of models (windows, efforts, prices) anew from [models.dev](https://models.dev); review the diff |
 
 ## Building alongside agents
 

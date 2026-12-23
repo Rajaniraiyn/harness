@@ -266,7 +266,7 @@ pub async fn run(caps: Caps, first: Option<String>) -> std::io::Result<i32>;   /
 * One command table for the terminal and for pipes: `/help`, `/clear`,
   `/compact [focus]`, `/model [id]`, `/effort [level|default]`, `/resume [number]`, `/usage`,
   `/exit [stop|background]` (menu at line start).
-  A level is offered if `llm::Protocol::efforts` lists it for the model.
+  A level is offered if it is known that the model takes it (`llm::Provider::facts`).
   Through a pipe nobody is asked about the prompt cache.
 
 ## sim
