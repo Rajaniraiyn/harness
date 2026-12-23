@@ -1,0 +1,108 @@
+/// The commands of the model: a shell each, in a session of its own, so that all it started can be
+/// stopped with it, and nothing it asks a terminal for can hang it.
+namespace harness.shell
+
+const SECOND: u64 = 1_000_000_000
+/// How long what a command left behind may go on writing to its output.
+const GRACE: u64 = SECOND / 10
+/// Bytes of output taken at once.
+const PIECE: u64 = 16_384
+
+pub struct Child {
+    pub id: u64
+    priv pid: i32
+    /// -1: it is over.
+    priv pipe: i32
+    priv output: harness.tool.Output = harness.tool.Output.new()
+    /// When it has to be done;
+    until: u64
+    priv seconds: u64
+    /// it ended: how.
+    priv note: Option<str> = .None
+    priv late: bool = false
+}
+
+/// `.Err`: why there is none.
+pub fn start(id: u64, command: str, seconds: u64, cwd: str, env: Vec<str>, now: u64) -> Child
+    needs { harness.os.C, std.os.Libc, std.sys.ProcSys } fails { std.os.Errno }
+{
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, 0x80000)?
+    let all: Vec<str> = []
+    // Nobody pages, edits or paints here.
+    let ours = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true"]
+    for v in env {
+        let name = v[..(v.find("=") ?? v.len())]
+        if !(name == "TERM" || name == "NO_COLOR" || name == "PAGER" || name == "GIT_PAGER" || name == "GIT_EDITOR") { all.push(v.clone()) }
+    }
+    for v in ours { all.push(v.clone()) }
+    let pid = harness.os.start(harness.os.Start {
+        paths: ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/bin/sh"], args: ["bash", "-c", command.clone()], env: all, cwd: cwd.clone(), output: ends.write,
+    })
+    harness.os.close(ends.write)
+    if pid < 0 {
+        harness.os.close(ends.read)
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+    harness.os.unblock(ends.read)
+    Child { id, pid, pipe: ends.read, seconds, until: now.saturating_add(seconds.saturating_mul(SECOND)) }
+}
+
+/// What to wait for.
+pub fn Child.wait(c: Child) -> harness.os.Wait { harness.os.Wait { fd: c.pipe } }
+
+/// Something may have happened to it. Its answer, once it is over.
+pub fn Child.step(mut c: Child, is_ready: bool, mut hub: harness.hub.Hub, mut buf: std.bytes.Bytes, now: u64) -> bool needs { std.os.Libc, std.sys.ProcSys } {
+    if is_ready {
+        buf.clear()
+        match harness.os.read(c.pipe, mut buf, PIECE) {
+            .Some(_) => {
+                let text = c.output.push(buf)
+                if !text.is_empty() { hub.output(c.id, text, now) }
+            }
+            .Later => {},
+            .Over => c.hang_up(),
+        }
+    }
+    if c.note is .None {
+        if now >= c.until && !c.late {
+            c.late = true
+            let _ = std.sys.ProcSys.kill(-c.pid, 9)
+        }
+        let status = std.sys.SpawnStatus { value: 0 }
+        // WNOHANG
+        if (std.sys.ProcSys.wait(c.pid, mut status, 1) ?? -1) != 0 {
+            c.note = .Some(if c.late { "stopped after ${c.seconds} s" } else { how(status.value) })
+            c.until = now + GRACE
+        }
+    }
+    let .Some(note) = c.note else { return false }
+    if c.pipe >= 0 && now < c.until { return false }
+    c.hang_up()
+    if !note.is_empty() { hub.output(c.id, "\n[$note]\n", now) }
+    hub.finished(c.id, c.output.answer(note), now)
+    true
+}
+
+priv fn how(status: i32) -> str {
+    match std.sys.wait_exit(status) {
+        .Code(code) => if code == 0 { "" } else { "exit status: $code" },
+        .Signal(number) => "signal: $number",
+        .Unknown => "it ended somehow",
+    }
+}
+
+priv fn Child.hang_up(mut c: Child) needs { std.os.Libc } {
+    harness.os.close(c.pipe)
+    c.pipe = -1
+}
+
+/// Stops it and all it started.
+pub fn Child.kill(mut c: Child) needs { std.sys.ProcSys, std.os.Libc } {
+    let _ = std.sys.ProcSys.kill(-c.pid, 9)
+    c.hang_up()
+    if c.note is .None {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = try std.sys.ProcSys.wait(c.pid, mut status, 0)
+    }
+}

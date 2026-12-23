@@ -53,3 +53,71 @@ pub fn guide(cwd: str) -> str needs { std.sys.Fs } {
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .File }
+
+// ── what a command says ─────────────────────────────────────────────────────
+
+/// Bytes of the start and of the end that the model gets.
+const KEEP: u64 = 16_384
+
+pub struct Output {
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cut: u64 = 0
+    /// The start of a character.
+    priv rest: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Output.new() -> Output { Output {} }
+
+/// It wrote this. What of it can be shown now: whole characters.
+pub fn Output.push(mut o: Output, bytes: [u8]) -> str {
+    let first = std.num.min(KEEP.saturating_sub(o.head.len()), bytes.len())
+    o.head.push_bytes(bytes[..first])
+    o.tail.push_bytes(bytes[first..])
+    // (Not with every piece: that would move the same bytes again and again.)
+    if o.tail.len() > 4 * KEEP {
+        let lost = o.tail.len() - KEEP
+        o.tail.consume(lost)
+        o.cut += lost
+    }
+    o.rest.push_bytes(bytes)
+    let whole = o.rest.len() - unfinished(o.rest)
+    let all: [u8] = o.rest
+    let shown = std.text.from_utf8_lossy(all[..whole])
+    o.rest.consume(whole)
+    shown
+}
+
+/// How many bytes at the end begin a character and do not end it.
+priv fn unfinished(b: [u8]) -> u64 ensures { r => r <= 3 && r <= b.len() } {
+    for n in 1..=std.num.min(b.len(), 3) {
+        let c = b[b.len() - n]
+        if c < 0x80 { return 0 }
+        if c < 0xc0 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+        return if size > n { n } else { 0 }
+    }
+    0
+}
+
+/// It is over; `note`: how, unless it went well.
+pub fn Output.answer(mut o: Output, note: str) -> harness.llm.Answer {
+    if o.tail.len() > KEEP {
+        let lost = o.tail.len() - KEEP
+        o.tail.consume(lost)
+        o.cut += lost
+    }
+    let text = if o.cut == 0 {
+        o.head.push_bytes(o.tail)
+        std.text.from_utf8_lossy(o.head)
+    } else {
+        "${std.text.from_utf8_lossy(o.head)}\n[… ${o.cut} bytes left out …]\n${std.text.from_utf8_lossy(o.tail)}"
+    }
+    if !note.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        text.push("[$note]")
+    } else if text.trim().is_empty() {
+        text = "(no output)"
+    }
+    harness.llm.Answer { text, is_error: !note.is_empty() }
+}

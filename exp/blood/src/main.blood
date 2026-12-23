@@ -1,2 +1,310 @@
+/// The OS around it all: arguments, environment, the terminal, and one loop each for a terminal,
+/// for a pipe, and for the hub in a process of its own.
 namespace harness
-pub fn main() {}
+
+const SECOND: u64 = 1_000_000_000
+/// Bytes read at once from the terminal or the hub.
+const PIECE: u64 = 65_536
+/// How long the hub may take to stop what a session runs.
+const GOODBYE: u64 = 2 * SECOND
+/// Pastes in one piece, keys that can be told apart, and whether the window is in front; and back.
+const ENABLE: str = "\u{1b}[?2004h\u{1b}[>1u\u{1b}[?1004h"
+const RESTORE: str = "\u{1b}[?1004l\u{1b}[<u\u{1b}[?2026l\u{1b}[?25h\u{1b}[?2004l"
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { harness.os.C, harness.net.Curl, std.os.Libc, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Unix.Live } {
+        match harness.config.args(std.os.args()) {
+            .Print(text) => {
+                let _ = try std.sys.Stdio.write_out(text)
+                0
+            }
+            .Wrong(why) => {
+                std.sys.Stdio.eprintln("harness: $why")
+                2
+            }
+            .Hub => serve(),
+            .Run(first) => run(first),
+        }
+    } }
+}
+
+priv fn environment() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
+
+priv fn run(first: str) -> u8 needs { harness.os.All } {
+    let env = environment()
+    // Whatever is missing is better said before anything starts.
+    let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(env)
+    if config is .Err(e) {
+        std.sys.Stdio.eprintln("harness: ${e.why}")
+        return 1
+    }
+    harness.os.keep_to_ourselves()
+    let cwd = std.sys.Fs.resolve(".") ?? "/"
+    let open = harness.proto.Open { cwd: cwd.clone(), env: env.clone() }
+    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { talk(first, env, cwd, open) } else { answer(first, open) }
+}
+
+/// The way to a hub: the user's, or one of our own.
+struct Way {
+    fd: i32 = -1
+    own: harness.server.Server
+    conn: u64 = 0
+    /// For the hub, and from it.
+    asks: std.bytes.Bytes = std.bytes.Bytes.new()
+    tells: std.bytes.Bytes = std.bytes.Bytes.new()
+    broken: bool = false
+}
+
+priv fn Way.new(fd: i32, open: harness.proto.Open, now: u64) -> Way needs { harness.os.C } {
+    let w = Way { fd, own: harness.server.Server.new(false, now) }
+    if fd < 0 { w.conn = w.own.hub.connect(now) }
+    harness.proto.send([.Open(open.clone())], mut w.asks)
+    w
+}
+
+/// Moves what there is: `tells` is what came.
+priv fn Way.work(mut w: Way, now: u64) needs { harness.os.All } {
+    if w.fd >= 0 {
+        if !w.asks.is_empty() && harness.os.write(w.fd, mut w.asks) is .Over { w.broken = true }
+        return
+    }
+    if !w.asks.is_empty() {
+        w.own.hub.receive(w.conn, w.asks, now)
+        w.asks.clear()
+    }
+    w.own.work(now)
+    for c in mut w.own.hub.io.conns {
+        if w.tells.is_empty() { std.mem.swap(mut w.tells, mut c.out) }
+        if c.closing && c.out.is_empty() && w.tells.is_empty() { w.broken = true }
+    }
+}
+
+/// Adds what to wait for: one place, and those of our own hub.
+priv fn Way.wants(w: Way, mut fds: Vec<harness.os.Wait>, listen: bool) {
+    let events: i16 = if listen { harness.os.IN } else { 0 }
+    if !w.asks.is_empty() { events |= harness.os.OUT }
+    fds.push(harness.os.Wait { fd: w.fd, events })
+    if w.fd < 0 { w.own.wants(mut fds) }
+}
+
+priv fn Way.happened(mut w: Way, fds: Vec<harness.os.Wait>, from: u64, now: u64) needs { harness.os.All } {
+    if w.fd < 0 { return w.own.happened(fds, from + 1, now) }
+    if fds[from].ready & ~harness.os.OUT != 0 && harness.os.read(w.fd, mut w.tells, PIECE) is .Over { w.broken = true }
+}
+
+/// Ends the session, or leaves it to the hub.
+priv fn Way.leave(mut w: Way, stop: bool) needs { harness.os.All } {
+    if stop { harness.proto.send([.Quit], mut w.asks) }
+    let end = std.sys.Clock.now() + GOODBYE
+    loop {
+        let now = std.sys.Clock.now()
+        w.work(now)
+        w.tells.clear()
+        if w.fd < 0 || w.broken || now >= end || (!stop && w.asks.is_empty()) { break }
+        let fds: Vec<harness.os.Wait> = []
+        w.wants(mut fds, true)
+        w.own.wait(mut fds, end, now)
+        w.happened(fds, 0, now)
+    }
+    w.own.close()
+    harness.os.close(w.fd)
+}
+
+// ── a terminal ──────────────────────────────────────────────────────────────
+
+priv fn size() -> harness.paint.Size needs { std.sys.Tty } {
+    for n in [1i32, 0] {
+        let tty = std.os.from_raw(n)
+        let got = try std.sys.Tty.winsize(tty)
+        let _ = std.os.into_raw(move tty)
+        if got is .Ok(s) && s.cols > 0 { return harness.paint.Size { cols: std.num.max(s.cols.to_u64(), 2), rows: std.num.max(s.rows.to_u64(), 1) } }
+    };
+    harness.paint.Size {}
+}
+
+/// Std's own guard gives the terminal back, whatever ends us, and takes it again after a stop.
+priv fn show(mut out: std.bytes.Bytes) -> harness.os.Io needs { std.os.Libc } {
+    if out.is_empty() { return .Some(0) }
+    let (n, _) = std.os.term_exit_write_owned_once(1, out)
+    if n > 0 {
+        out.consume(n.to_u64())
+        return .Some(n.to_u64())
+    }
+    if n == -std.os.EAGAIN.to_i64() || n == -std.os.EINTR.to_i64() || n == 0 { .Later } else { .Over }
+}
+
+/// Takes the terminal: raw, and with all we want it to report. `false`: it does not do as told.
+priv fn hold() -> bool needs { std.os.Libc } {
+    if std.os.term_exit_enter_raw(0, 1) == 0 && std.os.term_exit_step_for(1, 1, ENABLE, RESTORE) == 0 { return true }
+    let _ = std.os.term_exit_finish_for(1, 1)
+    false
+}
+
+priv fn talk(first: str, env: Vec<str>, cwd: str, open: harness.proto.Open) -> u8 needs { harness.os.All } {
+    // Where that cannot be, everything runs in here, and ends with us.
+    let way = Way.new(harness.ipc.connect(env, harness.ipc.directory(env)) ?? -1, open, std.sys.Clock.now())
+    let store = harness.config.state(env)
+    let file = "$store/history"
+    let kept = std.sys.Fs.read(file) ?? []
+    let caps = harness.paint.Caps.of(harness.config.var(env, "TERM"), harness.config.var(env, "NO_COLOR"))
+    let f = harness.front.Front.new(caps, size(), cwd, harness.edit.History.read(kept))
+
+    if !hold() {
+        std.sys.Stdio.eprintln("harness: the terminal does not do as told")
+        return 1
+    }
+    let signals = harness.os.signals([harness.os.WINCH, harness.os.CHLD])
+    let out = std.bytes.Bytes.new()
+    let typed = std.bytes.Bytes.new()
+    let started = false
+    loop {
+        let now = std.sys.Clock.now()
+        if std.os.term_exit_take_resumed() != 0 { f.resumed() }
+        // (As long as the terminal does not keep up, the hub waits with it.)
+        loop {
+            f.send(mut way.asks)
+            way.work(now)
+            if way.tells.is_empty() || !out.is_empty() { break }
+            if !f.receive(way.tells) { way.broken = true }
+            way.tells.clear()
+        }
+        if !started && f.core.me != 0 {
+            started = true
+            f.start(first)
+            continue
+        }
+        if f.save {
+            f.save = false
+            keep(store, file, f.editor.history.write())
+        }
+        if way.broken || f.quit is .Some(_) { break }
+        if out.is_empty() && started {
+            f.paint()
+            out.push_str(f.out)
+            f.out.clear()
+        }
+        if show(mut out) is .Over { f.closed() }
+        if f.suspend && out.is_empty() {
+            f.suspend = false
+            let _ = std.os.term_exit_finish_for(1, 1)
+            let _ = harness.os.C.raise(std.os.SIGTSTP)
+            // In the background again, the terminal is the shell's (22: SIGTTOU).
+            for _ in 0..100 { if harness.os.C.front(0) == harness.os.C.group() { break } else { let _ = harness.os.C.raise(22) } }
+            if !hold() { f.closed() }
+            f.resumed()
+            continue
+        }
+
+        // (Nor do keys do anything as long as nobody could see it.)
+        let fds: Vec<harness.os.Wait> = [harness.os.Wait { fd: signals }, harness.os.Wait { fd: if out.is_empty() { 0 } else { -1 } }, harness.os.Wait { fd: if out.is_empty() { -1 } else { 1 }, events: harness.os.OUT }]
+        way.wants(mut fds, out.is_empty())
+        way.own.wait(mut fds, std.num.min(f.deadline(), if way.fd < 0 { way.own.deadline() } else { harness.hub.NEVER }), now)
+
+        let later = std.sys.Clock.now()
+        if fds[0].ready != 0 {
+            let s = harness.os.signal(signals)
+            if s == harness.os.WINCH { f.resize(size()) }
+        }
+        typed.clear()
+        if fds[1].ready != 0 {
+            typed.resize(PIECE, 0)
+            let (n, _) = std.os.term_exit_read_owned_once(0, mut typed.slice_mut(0, PIECE))
+            typed.truncate(if n > 0 { n.to_u64() } else { 0 })
+            if n == 0 || (n < 0 && n != -std.os.EAGAIN.to_i64() && n != -std.os.EINTR.to_i64()) { f.closed() }
+        }
+        if !typed.is_empty() || later >= f.deadline() { f.bytes(typed, later) }
+        way.happened(fds, 3, later)
+    }
+    let stop = !(f.quit is .Some(.Background))
+    let status: u8 = if way.broken { 1 } else { 0 }
+    f.end()
+    out.push_str(f.out)
+    // (A terminal nobody reads must not keep us.)
+    let _ = std.os.term_exit_write_bounded(1, out, 1000)
+    let _ = std.os.term_exit_finish_for(1, 1)
+    if way.broken { std.sys.Stdio.eprintln("harness: the hub is gone") }
+    way.leave(stop)
+    status
+}
+
+/// (Best effort: a directory that cannot be written must not end the session.)
+priv fn keep(dir: str, file: str, text: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    if !(std.sys.Fs.exists(dir) ?? false) { let _ = try std.sys.Fs.make_dir_all(dir) }
+    let _ = try std.sys.Fs.write_atomic(file, text)
+}
+
+// ── a pipe ──────────────────────────────────────────────────────────────────
+
+priv fn answer(first: str, open: harness.proto.Open) -> u8 needs { harness.os.All } {
+    let way = Way.new(-1, open, std.sys.Clock.now())
+    let p = harness.piped.Piped.new()
+    let signals = harness.os.signals([harness.os.CHLD, harness.os.INT, harness.os.TERM, harness.os.HUP])
+    p.start(first)
+    let typed = std.bytes.Bytes.new()
+    let end: u32 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        loop {
+            harness.proto.send(std.mem.take(mut p.core.asks), mut way.asks)
+            way.work(now)
+            if way.tells.is_empty() { break }
+            if !p.receive(way.tells) { way.broken = true }
+            way.tells.clear()
+        }
+        if !p.out.is_empty() {
+            if (try std.sys.Stdio.write_out(p.out)) is .Err(_) { p.failed = true; p.over = true }
+            p.out.clear()
+        }
+        if p.over || way.broken { break }
+        let fds: Vec<harness.os.Wait> = [harness.os.Wait { fd: signals }, if p.is_hungry() { harness.os.Wait { fd: 0 } } else { harness.os.Wait {} }]
+        way.wants(mut fds, true)
+        way.own.wait(mut fds, way.own.deadline(), now)
+        let later = std.sys.Clock.now()
+        if fds[0].ready != 0 {
+            let s = harness.os.signal(signals)
+            if s != 0 && s != harness.os.CHLD {
+                end = s
+                break
+            }
+        }
+        if fds[1].ready != 0 {
+            typed.clear()
+            let got = harness.os.read(0, mut typed, PIECE)
+            if !(got is .Later) { p.bytes(typed) }
+        }
+        way.happened(fds, 2, later)
+    }
+    let status: u8 = if p.failed || way.broken { 1 } else { 0 }
+    way.leave(true)
+    if end != 0 { harness.os.end_by(end) }
+    status
+}
+
+// ── the hub ─────────────────────────────────────────────────────────────────
+
+/// Until nobody has needed it for a while.
+priv fn serve() -> u8 needs { harness.os.All } {
+    let listener = harness.ipc.inherit()
+    if listener < 0 { return 1 }
+    let dir = harness.ipc.directory(environment())
+    let s = harness.server.Server.new(true, std.sys.Clock.now())
+    s.listener = listener
+    let signals = harness.os.signals([harness.os.CHLD, harness.os.TERM])
+    loop {
+        let now = std.sys.Clock.now()
+        s.work(now)
+        if s.hub.is_over(now) {
+            let last = harness.ipc.retire(listener, dir)
+            if last < 0 { break }
+            s.join(last, now)
+        }
+        let fds: Vec<harness.os.Wait> = [harness.os.Wait { fd: signals }]
+        s.wants(mut fds)
+        s.wait(mut fds, s.deadline(), now)
+        if fds[0].ready != 0 && harness.os.signal(signals) == harness.os.TERM { break }
+        s.happened(fds, 1, std.sys.Clock.now())
+    }
+    s.close()
+    0
+}

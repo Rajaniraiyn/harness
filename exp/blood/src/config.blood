@@ -136,3 +136,11 @@ pub fn read(env: Vec<str>) -> Config fails { Missing } {
     }
     c
 }
+
+/// Where the program keeps what it remembers; "": nowhere.
+pub fn state(env: Vec<str>) -> str {
+    let base = var(env, "XDG_STATE_HOME")
+    if base.starts_with("/") { return "$base/harness" }
+    let home = var(env, "HOME")
+    if home.starts_with("/") { "$home/.local/state/harness" } else { "" }
+}

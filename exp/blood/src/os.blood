@@ -1,0 +1,177 @@
+/// What of the system is used that Blood's std has no safe name for, and descriptors as plain
+/// numbers: the loops wait for many at once, and hand them to curl.
+namespace harness.os
+
+pub extern service C {
+    fn poll(mut fds: [Wait], timeout_ms: i32) -> i32 = "poll"
+    fn fork() -> i32 = "fork"
+    fn setsid() -> i32 = "setsid"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn prctl(option: i32, ...value: u64) -> i32 = "prctl"
+    fn signalfd(fd: i32, set: std.sys.SigSet, flags: i32) -> i32 = "signalfd"
+    fn close_range(from: u32, to: u32, flags: i32) -> i32 = "close_range"
+    fn uname(mut into: Names) -> i32 = "uname"
+    fn front(fd: i32) -> i32 = "tcgetpgrp"
+    fn group() -> i32 = "getpgrp"
+    fn raise(signal: i32) -> i32 = "raise"
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(at: u64) = "free"
+    fn store(to: std.ffi.MutPtr<u8>, from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
+    fn load(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
+}
+
+pub bundle All = { C, harness.net.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty, std.sys.Unix, std.Unsafe }
+
+/// `struct pollfd`, and curl's `struct curl_waitfd`. (Those with a negative `fd` are left out.)
+@repr(C) @derive(Copy)
+pub struct Wait { pub fd: i32 = -1, pub events: i16 = IN, pub ready: i16 = 0 }
+
+pub const IN: i16 = 1
+pub const OUT: i16 = 4
+const CLOEXEC: i32 = 0x80000
+const NONBLOCK: i32 = 0x800
+
+/// `struct utsname`
+@repr(C) @derive(Copy)
+struct Names { system: [u8; 65], node: [u8; 65], release: [u8; 65], version: [u8; 65], machine: [u8; 65], domain: [u8; 65] }
+
+/// The system and the machine, for the model: "linux (x86_64)".
+pub fn system() -> str needs { C } {
+    let n = Names { system: [0; 65], node: [0; 65], release: [0; 65], version: [0; 65], machine: [0; 65], domain: [0; 65] }
+    let _ = C.uname(mut n)
+    let end: u64 = 0
+    while end < 65 && n.machine[end] != 0 { end += 1 }
+    "linux (${std.text.from_utf8_lossy(n.machine[..end])})"
+}
+
+/// What a read or a write came to.
+@derive(Copy, Eq)
+pub enum Io { Some(u64), Later, Over }
+
+/// Reads once, `most` at most. `Over`: there is no more, or it is broken.
+pub fn read(fd: i32, mut into: std.bytes.Bytes, most: u64) -> Io needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let got: Result<u64, std.os.Errno> = try into.read_from_fd_upto(f, most)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => if n == 0 { .Over } else { .Some(n) },
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .Later } else { .Over },
+    }
+}
+
+priv fn send(fd: i32, all: [u8], from: u64) -> i64 needs { std.os.Libc } fails { std.os.Errno } { std.os.Libc.write(fd, all[from..])? }
+
+/// Writes what it takes now of `from`, and takes that away.
+pub fn write(fd: i32, mut from: std.bytes.Bytes) -> Io needs { std.os.Libc } {
+    let done: u64 = 0
+    while done < from.len() {
+        let sent: Result<i64, std.os.Errno> = try send(fd, from, done)
+        match sent {
+            .Ok(n) => done += n.to_u64(),
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                from.consume(done)
+                return if e.code == std.os.EAGAIN { .Later } else { .Over }
+            }
+        }
+    }
+    from.clear();
+    .Some(done)
+}
+
+pub fn close(fd: i32) needs { std.os.Libc } { if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+pub fn unblock(fd: i32) needs { std.os.Libc } {
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? 0
+    let _ = try std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | NONBLOCK)
+}
+
+/// Nothing that is open now gets to the programs we start.
+pub fn keep_to_ourselves() needs { C } { let _ = C.close_range(3, std.u32.MAX, 4) }
+
+// ── signals ─────────────────────────────────────────────────────────────────
+
+pub const HUP: u32 = 1
+pub const INT: u32 = 2
+pub const TERM: u32 = 15
+/// A command ended.
+pub const CHLD: u32 = 17
+/// The terminal has another size.
+pub const WINCH: u32 = 28
+
+/// A descriptor that tells of these signals, which do nothing else from now on.
+pub fn signals(all: [u32]) -> i32 needs { C, std.sys.ProcSys } {
+    let set = std.sys.SigSet { words: [0; 16] }
+    for s in all { set.words[0] |= 1 << (s - 1).to_u64() }
+    let old = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old)
+    // (Whoever stops reading is noticed by the write that fails.)
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    C.signalfd(-1, set, CLOEXEC | NONBLOCK)
+}
+
+/// The next one that came; 0: none.
+pub fn signal(fd: i32) -> u32 needs { std.os.Libc } {
+    let info = std.bytes.Bytes.new()
+    if read(fd, mut info, 128) is .Some(n) && n >= 4 { info.byte(0).to_u32() } else { 0 }
+}
+
+/// To end by a signal that was only watched for.
+pub fn end_by(signal: u32) needs { C, std.sys.ProcSys } {
+    let none = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.signal(signal.to_i32(), std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut none, mut old)
+    let _ = C.raise(signal.to_i32())
+}
+
+// ── programs ────────────────────────────────────────────────────────────────
+
+/// Another program, in a session of its own: its input and its output, where to run and as what.
+pub struct Start {
+    /// The first of these that is there.
+    pub paths: Vec<str>
+    pub args: Vec<str>
+    pub env: Vec<str>
+    pub cwd: str
+    /// -1: nothing.
+    pub input: i32 = -1
+    pub output: i32 = -1
+    /// It ends when we do.
+    pub ours: bool = true
+}
+
+/// Its process id; negative: there cannot be any more.
+///
+/// (`posix_spawn` cannot tie it to our end. A copy of this small, single-threaded process costs
+/// about as much.)
+pub fn start(s: Start) -> i32 needs { C, std.os.Libc, std.sys.ProcSys } {
+    let pid = C.fork()
+    if pid != 0 { return pid }
+    // Here is the copy.
+    let _ = C.setsid()
+    // PR_SET_PDEATHSIG, SIGKILL
+    if s.ours { let _ = C.prctl(1, 9) }
+    let none = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut none, mut old)
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+    let nothing = std.os.Libc.open("/dev/null", 2, 0) ?? -1
+    let output = if s.output < 0 { nothing } else { s.output }
+    let _ = C.dup2(if s.input < 0 { nothing } else { s.input }, 0)
+    let _ = C.dup2(output, 1)
+    let _ = C.dup2(output, 2)
+    let _ = C.close_range(3, std.u32.MAX, 4)
+    let there = provide { std.mem.Arena } { C.chdir(std.ffi.CStr.from_str(s.cwd) ?? c"/dev/null") == 0 }
+    if there {
+        for p in s.paths { let _ = try std.sys.ProcSys.execve(p, s.args, s.env) }
+        let _ = try std.os.Libc.write(2, "${s.paths[s.paths.len() - 1]} does not start\n")
+    } else {
+        let _ = try std.os.Libc.write(2, "cannot go to ${s.cwd}\n")
+    }
+    std.sys.ProcSys._exit(127)
+    0
+}

@@ -1,0 +1,172 @@
+/// Without a terminal: a line in, its answer out, as plain text. What the model says to the user,
+/// not its reasoning or what its tools do.
+namespace harness.piped
+
+/// What the line at hand waits for.
+@derive(Copy, Eq)
+enum For {
+    /// Nothing: the next one can come.
+    Nothing,
+    /// The reply; `heard`: its turn began (before, an idle conversation may be summed up);
+    /// `open`: its last line is not finished.
+    Reply { heard: bool, open: bool },
+    /// The answer to a command.
+    Answer,
+    /// The models there are.
+    List,
+}
+
+pub struct Piped {
+    pub core: harness.front.Core = harness.front.Core.new()
+    pub out: str = ""
+    priv heard: harness.proto.Reader = harness.proto.Reader.new()
+    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lines: Vec<str> = []
+    priv at: For = .Nothing
+    priv closed: bool = false
+    /// Something went wrong with one of them.
+    pub failed: bool = false
+    /// There is nothing left to do.
+    pub over: bool = false
+}
+
+pub fn Piped.new() -> Piped { Piped {} }
+
+/// Only this line, if there is one.
+pub fn Piped.start(mut p: Piped, first: str) {
+    if first.is_empty() { return }
+    p.lines.push(first.clone())
+    p.closed = true
+    p.next()
+}
+
+/// This was typed, cut anywhere; nothing: that was all.
+pub fn Piped.bytes(mut p: Piped, bytes: [u8]) {
+    p.typed.push_bytes(bytes)
+    if bytes.is_empty() {
+        p.closed = true
+        if !p.typed.is_empty() { p.typed.push_byte('\n') }
+    }
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(p.typed, from, p.typed.len(), '\n')
+        if end == p.typed.len() { break }
+        p.lines.push(std.text.from_utf8_lossy(piece(p.typed, from, end)))
+        from = end + 1
+    }
+    p.typed.consume(from)
+    p.next()
+}
+
+/// Wants more lines.
+pub fn Piped.is_hungry(p: Piped) -> bool { !p.closed && p.lines.is_empty() }
+
+priv fn Piped.print(mut p: Piped, line: str) {
+    plain(line, mut p.out)
+    p.out.push("\n")
+}
+
+priv fn Piped.fail_with(mut p: Piped, why: str) {
+    p.print("error: $why")
+    p.failed = true
+}
+
+/// The next lines, as long as they need nobody.
+priv fn Piped.next(mut p: Piped) {
+    while p.at is .Nothing && !p.over {
+        if p.lines.is_empty() {
+            p.over = p.closed
+            break
+        }
+        let .Some(taken) = p.lines.try_remove(0) else { break }
+        let line = taken.trim()
+        if line.is_empty() { continue }
+        let .Some(command) = harness.command.parse(line) else {
+            p.core.say(line, true)
+            p.at = .Reply { heard: false, open: false }
+            continue
+        }
+        match p.core.run(command) {
+            .Failed(why) => p.fail_with(why),
+            .Help => for h in harness.command.help() { p.print("${h.0}${h.1}") },
+            .Wait => p.at = .Answer,
+            .Exit(_) => p.over = true,
+            .Pick(id) => if id is .Model && p.core.offers.is_empty() { p.at = .List } else { p.state(id) },
+        }
+    }
+}
+
+priv fn Piped.state(mut p: Piped, id: harness.command.Id) {
+    if id is .Resume { return p.fail_with("/resume needs a terminal") }
+    for l in harness.command.state(id, p.core.model, p.core.offers) { p.print(l) }
+}
+
+/// From the hub, cut anywhere. `false`: that made no sense.
+pub fn Piped.receive(mut p: Piped, bytes: [u8]) -> bool {
+    let .Some(tells) = p.heard.read(bytes) else { return false }
+    for t in tells { p.told(t) }
+    p.next()
+    true
+}
+
+priv fn Piped.told(mut p: Piped, tell: harness.proto.Tell) {
+    let _ = p.core.heard(tell)
+    match p.at {
+        .Nothing => {},
+        .Reply { heard, open } => if tell is .Event(e) { p.reply(e, heard, open) },
+        .List => if tell is .Offers { errors, .. } {
+            for e in errors { p.fail_with(e) }
+            p.at = .Nothing
+            p.state(.Model)
+        },
+        .Answer => {
+            match tell {
+                .Answer(why) => if why.is_empty() { p.print("model: ${harness.command.title(p.core.model)}") } else { p.fail_with(why) },
+                // Nobody is there to ask.
+                .Sure { to, .. } => return p.core.asks.push(.Change { to: to.clone(), sure: true }),
+                .Usage { context, usage } => p.print(harness.transcript.usage(context, usage)),
+                .Event(.Compacted { from, to, .. }) => p.print(harness.transcript.compacted(from, to)),
+                .Event(.Done { error, .. }) => p.fail_with(error),
+                .Event(.Cleared) => {},
+                _ => return,
+            }
+            p.at = .Nothing
+        }
+    }
+}
+
+priv fn Piped.reply(mut p: Piped, e: harness.proto.Event, heard: bool, open: bool) {
+    if open && !(e is .Text(_) | .Thinking(_)) { p.out.push("\n") }
+    match e {
+        .Text(text) => {
+            plain(text, mut p.out)
+            p.at = .Reply { heard, open: if p.out.is_empty() { open } else { !p.out.ends_with("\n") } }
+        }
+        .Thinking(_) => {},
+        .Said { .. } => p.at = .Reply { heard: true, open: false },
+        .Done { error, .. } => {
+            p.at = .Reply { heard, open: false }
+            if heard {
+                if !error.is_empty() { p.print(error); p.failed = true }
+                p.at = .Nothing
+            }
+        }
+        _ => p.at = .Reply { heard, open: false },
+    }
+}
+
+/// `s` without control characters other than line feed and tab.
+priv fn plain(s: str, mut out: str) {
+    let src: [u8] = s
+    let kept = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i]
+        i += 1
+        // C1 controls, in UTF-8.
+        if c == 0xc2 && i < src.len() && src[i] < 0xa0 { i += 1 } else if c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7f) { kept.push_byte(c) }
+    }
+    out.push(std.text.from_utf8_lossy(kept))
+}
+
+priv fn piece(all: [u8], from: u64, to: u64) -> [u8] from { all } { all[from..to] }

@@ -5,10 +5,13 @@ Package {
     version: "0.1.0"
     entry: "harness.main"
     toolchain: "0.0.19"
-    caps: [.Stdio, .Env]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Tty]
     test_caps: [.Stdio, .Env]
     test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "vt", source: .Blood, caps: [.Env] }]
     // HTTP and TLS are the system's libcurl.
+    ffi: Ffi {
+        symbols: ["@indirect", "harness_*", "poll", "fork", "setsid", "chdir", "dup2", "prctl", "signalfd", "tcgetpgrp", "getpgrp", "uname", "close_range", "raise", "dlopen", "dlsym", "malloc", "free", "memcpy"]
+    }
     batches: [
         Batch { name: "harness", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }

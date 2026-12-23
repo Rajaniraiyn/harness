@@ -124,3 +124,39 @@ pub enum Event {
     Shortened { from: u64, to: u64 },
     Cleared,
 }
+
+/// Puts what the hub says back together: it comes cut anywhere.
+pub struct Reader { priv start: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Reader.new() -> Reader { Reader {} }
+
+/// `.None`: it makes no sense.
+pub fn Reader.read(mut r: Reader, bytes: [u8]) -> Option<Vec<Tell>> {
+    let out: Vec<Tell> = []
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        let read: Result<Tell, std.json.Bad> = if end < bytes.len() && r.start.is_empty() {
+            try std.json.decode_bytes<Tell>(bytes[from..end])
+        } else {
+            r.start.push_bytes(bytes[from..end])
+            if end == bytes.len() { break }
+            let line = std.mem.take(mut r.start)
+            try std.json.decode_bytes<Tell>(line)
+        }
+        match move read {
+            .Ok(tell) => out.push(move tell),
+            .Err(_) => return .None,
+        }
+        from = end + 1
+    };
+    .Some(move out)
+}
+
+/// A line each, for the hub.
+pub fn send(move asks: Vec<Ask>, mut to: std.bytes.Bytes) {
+    for ask in asks {
+        to.push_str(std.json.encode(ask))
+        to.push_byte('\n')
+    }
+}

@@ -539,8 +539,13 @@ fn terminals_share_a_hub() {
     assert_eq!(server.calls().len(), 2, "asked once, and with the result");
 
     // Not at once, but soon.
-    let socket = runtime.join(format!("harness/hub-{}.sock", proto::VERSION));
-    assert!(socket.exists(), "one hub, still there");
+    // (Whatever it is called: `HARNESS_BIN` may speak another protocol.)
+    let mut sockets = std::fs::read_dir(runtime.join("harness"))
+        .expect("the hub's directory")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "sock"));
+    let socket = sockets.next().expect("a hub, still there");
+    assert_eq!(sockets.next(), None, "only one");
     let start = Instant::now();
     while socket.exists() {
         assert!(start.elapsed() < Duration::from_secs(20), "it stays");
