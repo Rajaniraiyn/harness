@@ -336,6 +336,7 @@ fn crash_child() {
             overflow(&[0; 1024]);
         }
         "trap" => trap(),
+        #[cfg(target_os = "linux")]
         "worker trap" => {
             let _ = qos::spawn("w", 64 << 10, qos::Qos::Default, || trap());
             std::thread::sleep(Duration::from_secs(10));
@@ -387,6 +388,7 @@ fn a_crash_restores() {
         ("overflow", libc::SIGABRT),
         ("fault", libc::SIGSEGV),
         ("trap", TRAP),
+        #[cfg(target_os = "linux")]
         ("worker trap", TRAP),
     ] {
         let p = pty();
