@@ -1,37 +1,11 @@
 //! A question in place of the input line: a list to choose from, narrowed
 //! by typing.
 //!
-//! A picker is data. Most ask for the argument of a command, so a
-//! new one needs a list and nothing else. The input
-//! line, with whatever was typed there, comes back when it closes.
+//! What it asks is the hub's. The input line, with whatever was typed there,
+//! comes back when it closes.
 
 use edit::{Action, Editor, Outcome, Rows, Suggestion};
-use proto::Change;
-
-use crate::command::Id;
-
-/// What to ask.
-#[derive(Clone, Debug)]
-pub(crate) struct Question {
-    pub(crate) about: About,
-    pub(crate) prompt: &'static str,
-    /// Shown while nothing is typed.
-    pub(crate) hint: &'static str,
-    pub(crate) choices: Vec<Suggestion>,
-    /// The choice to start on.
-    pub(crate) now: usize,
-    /// Text that matches nothing is an answer too.
-    pub(crate) free: bool,
-}
-
-/// What the answer is for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum About {
-    /// It is the argument of this command.
-    Command(Id),
-    /// Whether to do this.
-    Sure(Change),
-}
+use proto::{Choice, Question};
 
 /// What a key did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,13 +23,16 @@ pub(crate) enum Picked {
 
 #[derive(Debug)]
 pub(crate) struct Picker {
+    /// The question's number.
+    pub(crate) nth: u64,
     pub(crate) question: Question,
     pub(crate) editor: Editor,
 }
 
 impl Picker {
-    pub(crate) fn new(question: Question) -> Self {
+    pub(crate) fn new(nth: u64, question: Question) -> Self {
         let mut picker = Self {
+            nth,
             question,
             editor: Editor::new(),
         };
@@ -66,7 +43,9 @@ impl Picker {
     /// Show the list from the current choice on.
     fn start(&mut self) {
         self.narrow();
-        for _ in 0..self.question.now {
+        let Question { choices, now, .. } = &self.question;
+        let now = choices.iter().position(|c| c.value == *now);
+        for _ in 0..now.unwrap_or(0) {
             self.editor.apply(Action::MoveDown);
         }
     }
@@ -90,7 +69,9 @@ impl Picker {
         let typed = self.editor.text().trim();
         let hits = self.question.choices.iter().filter_map(|c| {
             let at = find(&c.label, typed);
-            (at.is_some() || find(&c.detail, typed).is_some()).then(|| hit(c.clone(), at, typed))
+            let marks = at.map_or(0..0, |at| at..at + typed.len());
+            (at.is_some() || find(&c.detail, typed).is_some())
+                .then(|| suggestion(c.clone()).marks(marks.collect(), Vec::new()))
         });
         let hits = hits.collect();
         // It replaces all that is typed, whatever the cursor.
@@ -122,10 +103,14 @@ impl Picker {
     }
 }
 
-/// `choice`, with what is `typed` marked where it is in the label.
-pub(crate) fn hit(choice: Suggestion, at: Option<usize>, typed: &str) -> Suggestion {
-    let marks = at.map_or(0..0, |at| at..at + typed.len());
-    choice.marks(marks.collect(), Vec::new())
+/// What the editor makes of `choice`.
+pub(crate) fn suggestion(choice: Choice) -> Suggestion {
+    let marks = |at: Vec<u64>| at.into_iter().map(|at| at as usize).collect();
+    let mut suggestion = Suggestion::labelled(choice.value, choice.label);
+    suggestion.token = choice.token;
+    suggestion
+        .detail(choice.detail)
+        .marks(marks(choice.marks), marks(choice.detail_marks))
 }
 
 /// Where `typed` is in `text`; ASCII letters match in either case.
@@ -142,19 +127,18 @@ mod tests {
     use edit::BufferRows;
 
     fn picker(free: bool) -> Picker {
-        let choice = |label: &str, detail: &str| Suggestion::labelled(label, label).detail(detail);
-        Picker::new(Question {
-            about: About::Command(Id::Model),
-            prompt: "model: ",
-            hint: "",
+        let choice = |label: &str, detail: &str| Choice::new(label, label).detail(detail);
+        let question = Question {
             choices: vec![
                 choice("a/one", "First"),
                 choice("a/two", "Second"),
                 choice("b/three", "Third"),
             ],
-            now: 1,
+            now: "a/two".to_owned(),
             free,
-        })
+            ..Question::default()
+        };
+        Picker::new(1, question)
     }
 
     fn keys(p: &mut Picker, actions: impl IntoIterator<Item = Action>) -> Picked {

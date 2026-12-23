@@ -140,8 +140,8 @@ and shares nothing.
 | `agent` | pure | the loop: conversation, retries, tools; a driver over any runtime |
 | `os` | pure | capability traits: `Terminal`, `Fs`, `Env`, `Conn`, `Listener` |
 | `proto` | pure | what front ends and the hub say to each other, over any byte stream |
-| `hub` | async glue | the shared core: sessions, models, tools, for any number of front ends |
-| `app` | async glue | the terminal front end: prompt, pickers, mentions, commands, how a turn looks |
+| `hub` | async glue | the shared core: sessions, models, tools, commands, `@` search, history, for any number of front ends |
+| `app` | async glue | the terminal front end: the prompt, keys, how things look |
 | `rt` | OS shell | async runtime on Windows Thread Pool / GCD / epoll, plus a deterministic `sim` backend |
 | `qos` | OS shell | per-thread scheduling intent |
 | `net` | OS shell | HTTP and WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |

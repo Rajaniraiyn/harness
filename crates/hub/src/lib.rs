@@ -12,24 +12,34 @@
 #![forbid(unsafe_code)]
 
 mod chat;
+mod command;
+mod discover;
 mod host;
 mod keep;
 mod log;
+mod mention;
 mod models;
+mod recall;
 mod session;
 mod sub;
 
 use std::fmt;
 use std::future::{Future as _, poll_fn};
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use proto::{Ask, Info, Link, Open, SessionId, Tell};
+use proto::{Ask, Choice, Link, Open, SessionId, Tell};
 use rt::sync::AtomicWaker;
 
+use mention::Place;
+use recall::Recall;
+use session::Viewer;
+
 pub use chat::Config;
+pub use discover::{Repo, discover};
 pub use keep::Keep;
 
 /// How long a hub stays when nobody is connected and nothing runs.
@@ -70,8 +80,18 @@ struct Entry {
     /// What it is called on disk.
     saved: Option<store::Id>,
     /// New viewers, for its task to take.
-    mail: Vec<Link>,
+    mail: Vec<Viewer>,
     waker: Option<Waker>,
+}
+
+/// How to choose it, by that name.
+fn choice(name: String, title: &str, cwd: &str, state: &str) -> Choice {
+    let title = match title {
+        "" => "(nothing said yet)",
+        title => title,
+    };
+    // (Where it is too long, its start goes.)
+    Choice::new(name, title).detail(format!("{cwd} \u{b7} {state}"))
 }
 
 #[derive(Default)]
@@ -81,6 +101,8 @@ struct State {
     next: u64,
     /// Connections that did not say yet what they want.
     greeting: usize,
+    /// Where sessions run.
+    places: Vec<Weak<Place>>,
 }
 
 impl State {
@@ -103,8 +125,10 @@ impl State {
 struct Shared {
     prepare: Prepare,
     client: net::Client,
+    fs: Arc<dyn os::Fs>,
     background: bool,
     keep: Option<Keep>,
+    recall: Option<Arc<Recall>>,
     state: Mutex<State>,
     /// [`Hub::serve`]'s, which waits for nobody to be left.
     waker: AtomicWaker,
@@ -124,7 +148,7 @@ impl Shared {
     }
 
     /// The new viewers of session `id`, whose task `waker` wakes.
-    fn mail(&self, id: SessionId, waker: &Waker) -> Vec<Link> {
+    fn mail(&self, id: SessionId, waker: &Waker) -> Vec<Viewer> {
         self.lock().session(id).map_or_else(Vec::new, |e| {
             if !e.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
                 e.waker = Some(waker.clone());
@@ -174,12 +198,25 @@ impl Shared {
         by_number.or_else(by_name).map(|e| e.id)
     }
 
-    /// `link` watches session `id` from now on. (If that just ended, the
+    /// The place at `cwd`, which all sessions there share.
+    fn place(&self, cwd: &str) -> Arc<Place> {
+        let mut state = self.lock();
+        state.places.retain(|p| p.strong_count() > 0);
+        let mut places = state.places.iter().filter_map(Weak::upgrade);
+        if let Some(place) = places.find(|p| p.cwd == Path::new(cwd)) {
+            return place;
+        }
+        let place = Arc::new(Place::new(Arc::clone(&self.fs), cwd.into()));
+        state.places.push(Arc::downgrade(&place));
+        place
+    }
+
+    /// `viewer` watches session `id` from now on. (If that just ended, its
     /// link closes.)
-    fn hand(&self, id: SessionId, link: Link) {
+    fn hand(&self, id: SessionId, viewer: Viewer) {
         let waker = self.update(|state| {
             let entry = state.session(id)?;
-            entry.mail.push(link);
+            entry.mail.push(viewer);
             entry.waker.take()
         });
         if let Some(waker) = waker {
@@ -188,7 +225,7 @@ impl Shared {
     }
 
     /// Every session but `id`: those of its place first, the newest first.
-    fn sessions(&self, id: SessionId) -> Vec<Info> {
+    fn sessions(&self, id: SessionId) -> Vec<Choice> {
         let state = self.lock();
         let cwd = state.cwd(id);
         let place = cwd.unwrap_or_default().to_owned();
@@ -197,14 +234,13 @@ impl Shared {
         for here in [true, false] {
             for e in state.sessions.iter().rev() {
                 if e.id != id && (Some(&*e.cwd) == cwd) == here {
-                    list.push(Info {
-                        name: e.id.to_string(),
-                        cwd: e.cwd.clone(),
-                        title: e.title.clone(),
-                        saved: None,
-                        busy: e.busy,
-                        viewers: e.viewers,
-                    });
+                    let state = match (e.busy, e.viewers) {
+                        (true, 0) => "running in the background",
+                        (true, _) => "running",
+                        (false, 0) => "done",
+                        (false, _) => "open elsewhere",
+                    };
+                    list.push(choice(e.id.to_string(), &e.title, &e.cwd, state));
                 }
             }
         }
@@ -214,8 +250,8 @@ impl Shared {
     }
 
     /// Those only on disk, the same way.
-    fn saved(&self, place: &str, running: &[store::Id]) -> Vec<Info> {
-        let Some(Keep { store, clock }) = &self.keep else {
+    fn saved(&self, place: &str, running: &[store::Id]) -> Vec<Choice> {
+        let Some(Keep { store, clock, .. }) = &self.keep else {
             return Vec::new();
         };
         let now = clock();
@@ -227,15 +263,12 @@ impl Shared {
         }
         // (One without a title was given up before anything was said.)
         saved.retain(|s| s.title.is_some() && !running.contains(&s.id));
-        let info = |s: store::Saved| Info {
-            name: s.id.short(),
-            cwd: s.cwd,
-            title: s.title.unwrap_or_default(),
-            saved: Some(now.saturating_sub(s.changed).as_secs()),
-            busy: false,
-            viewers: 0,
+        let about = |s: &store::Saved| {
+            let ago = command::ago(now.saturating_sub(s.changed).as_secs());
+            let title = s.title.as_deref().unwrap_or_default();
+            choice(s.id.short(), title, &s.cwd, &ago)
         };
-        saved.into_iter().map(info).collect()
+        saved.iter().map(about).collect()
     }
 
     /// How many sessions in the place of `id` nobody watches.
@@ -262,16 +295,21 @@ impl fmt::Debug for Hub {
 impl Hub {
     /// Sessions get what `prepare` makes for them and share `client`. With
     /// `background` they go on when nobody watches.
-    /// Conversations are written down where `keep` says.
+    /// Conversations are written down where `keep` says; `fs` has the files
+    /// they are about.
     pub fn new(
         client: net::Client,
+        fs: Arc<dyn os::Fs>,
         background: bool,
         keep: Option<Keep>,
         prepare: Prepare,
     ) -> Self {
+        let recall = keep.as_ref().map(|k| k.history.clone());
         Self(Arc::new(Shared {
             prepare,
             client,
+            recall: recall.map(|path| Arc::new(Recall::new(Arc::clone(&fs), path))),
+            fs,
             background,
             keep,
             state: Mutex::default(),
@@ -345,7 +383,10 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
     let (open, setup) = match begun {
         Ok(begun) => begun,
         Err(why) => {
-            link.send(&Tell::Answer { error: Some(why) });
+            link.send(&Tell::Note {
+                text: why,
+                failed: true,
+            });
             let _ = rt::timeout(GREETING, poll_fn(|cx| link.poll_flush(cx))).await;
             shared.update(|s| s.greeting -= 1);
             return;
@@ -359,7 +400,7 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
         log: log::Log::default(),
         from: None,
     };
-    begin(shared, open, String::new(), past, link).await;
+    begin(shared, open, String::new(), past, Viewer::new(link)).await;
 }
 
 /// A new conversation on that.
@@ -403,13 +444,13 @@ fn resume(
     Ok((open, title, past))
 }
 
-/// Run a session that begins with this past, for whoever is at `link`.
+/// Run a session that begins with this past, for `viewer`.
 async fn begin(
     shared: Arc<Shared>,
     open: Arc<Open>,
     title: String,
     past: session::Past,
-    link: Link,
+    viewer: Viewer,
 ) {
     let id = shared.update(|s| {
         s.next += 1;
@@ -427,6 +468,6 @@ async fn begin(
         s.sessions.push(entry);
         id
     });
-    let session = session::Session::new(id, open, Arc::clone(&shared), past, link);
+    let session = session::Session::new(id, open, Arc::clone(&shared), past, viewer);
     session.run().await;
 }

@@ -20,8 +20,8 @@ pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
   os ──── capability traits: Terminal, Fs, Env, Conn, Listener     (dep: vt)
   proto ─ front end ⇄ hub: `Ask`, `Tell`, `Event`, `Link`          (dep: json, os)
 async glue (no OS calls of its own; time and tasks via rt)
-  hub ─── sessions, models, tools, for any number of front ends    (dep: agent, proto, net, rt)
-  app ─── the terminal front end: prompt, pickers, commands        (dep: proto, find, edit, paint, vt, rt)
+  hub ─── sessions, models, tools, commands, `@` search, history   (dep: agent, proto, find, edit, net, rt)
+  app ─── the terminal front end: prompt, keys, looks              (dep: proto, edit, paint, vt, rt)
 OS shell (may use unsafe + OS APIs; own clippy.toml)
   rt ──── runtime on the OS scheduler + `sim` feature backend      (dep: qos)
   qos ─── per-thread scheduling intent
@@ -201,32 +201,48 @@ Unknown sequences are recorded, never panic.
 Reference: [find-rt-qos.md §1](reference/find-rt-qos.md). Same index parsing
 (v2–v4, SHA-1/SHA-256, sparse/skip-worktree), folder synthesis, two-stage
 ranking (mask prefilter, greedy, fzf-v2 DP rescoring of the best `limit × 8`),
-same bonuses and tie-breaks. Finding the repository is `app::discover`.
+same bonuses and tie-breaks. Finding the repository is `hub::discover`.
 
 ## proto
 
-One JSON object a line, both ways, over any `os::Conn`. A front end opens a
-session (`Ask::Open`: version, directory, environment) or attaches to one, and
-asks; the hub tells. `Ask::Say` is taken at any time: during a turn it steers
-it, `Event::Said` tells when the model got it, and `Ask::Unsay` takes back
-what it did not. A change that makes the provider's cache useless is answered
-by `Tell::Sure`, with what to ask to have it all the same. `Link` buffers both directions; `pipe()` is a connection
-inside the process. `VERSION` counts every change of the format.
+One JSON object a line, both ways, over any `os::Conn`. `VERSION` counts every
+change of the format. `Link` buffers both directions; `pipe()` is a connection
+inside the process.
+
+| A front end asks | and is told |
+|---|---|
+| `Open` (version, directory, environment), first | `Opened`, then the log so far as `Event`s and what follows |
+| `Enter`: a line the user entered, a message or a `/` command | `Event`s, `Ran`, `Note`, `Help`, `Usage`, or a `Question` |
+| `Answer`: a choice's value, or none | what the command would have been told |
+| `Suggest`: a text and where the cursor is; `Took`: what was picked | `Suggestions`: what fits there |
+| `Unsay`: take back what waits | `Unsaid` |
+| `Cancel`, `History`, `Warm`, `Leave` | `State`, `History`, —, `Bye` or a `Question` |
+
+`State` comes whenever it changes: whether the session works, what waits, and
+how many of this front end's asks are done with (`seen`). So a front end knows
+when a line has had its effect without a request having an id. A message taken
+during a turn steers it; `Event::Said` tells when the model got it. A
+`Question` is a prompt and `Choice`s; `SURE` marks one whose first choice is
+yes. `words` has the sentences every front end needs: tokens, usage, what a
+compaction did.
 
 ## hub
 
-`Hub::new(client, background, keep, prepare)`; `keep` is where conversations
-are written down, if anywhere; `prepare` makes a session's model
+`Hub::new(client, fs, background, keep, prepare)`; `fs` is where `@` looks,
+`keep` where conversations and entered lines are written down, if anywhere; `prepare` makes a session's model
 configuration and tools from what its front end said of its place. `attach`
 serves one connection, `serve` a listener until nobody has been connected and
 nothing has run for `IDLE` (10 s). The log joins pieces of text and keeps the
 last 4 MB.
 
-* Closing a connection only stops watching. `Ask::Quit` ends the session,
-  unless others watch it.
+* Closing a connection only stops watching. `/exit` ends the session, unless
+  others watch it.
+* `/resume` and `/fork` move a `Viewer` to another session, whole: its
+  connection, its question and what it was told.
 * A session nobody watches goes on, if the hub is one that stays
   (`background`); one in the front end's own process ends with it.
-* Sessions share the HTTP client, nothing else.
+* Sessions share the HTTP client, the history of what was entered and, in the
+  same directory, the list of its files.
 
 ## ipc
 
@@ -256,18 +272,16 @@ loses power when told to.
 ## app
 
 The front end: reads `os::Terminal` events, decodes with `vt`, edits with `edit`,
-paints with `paint`; mentions via `find` (index loaded through `os::Fs`),
-`/` commands menu; what the hub tells is shown by `Transcript` (pure) and
-printed above the prompt. A `Question` (`/model`, `/effort`, `/resume`, leaving
-during a reply, whether to lose the prompt cache) takes the prompt's place: it is data, a command and choices for
-its argument. Non-interactive: plain lines in, plain replies out.
+paints with `paint`. Lines go to the hub as they are; what it tells is shown by
+`Transcript` (pure) and printed above the prompt. A `proto::Question` takes the
+prompt's place, with search, keys and marks. Non-interactive: plain lines in,
+plain replies out.
 
 Entry point (stable contract for the binary and the simulator):
 
 ```rust
 pub struct Caps {
     pub term: Box<dyn os::Terminal>,
-    pub fs: std::sync::Arc<dyn os::Fs>,
     pub env: os::Env,
     pub hub: Box<dyn os::Conn>,    // a socket, or one end of `proto::pipe`
     pub open: proto::Open,         // the place the session is to run in

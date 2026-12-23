@@ -1,25 +1,15 @@
 //! The hub, as a front end sees it: requests go out, and what it said last
 //! is kept to look at.
 
-use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use proto::{Ask, Event, Link, Model, Offer, Open, Tell};
+use proto::{Ask, Event, Link, Model, Open, Tell};
 
 /// How long the hub may take to end a session.
 const GOODBYE: Duration = Duration::from_secs(2);
-
-/// Where the turn is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Turn {
-    Idle,
-    Running,
-    /// Until the hub says that it is over; nothing of it counts any more.
-    Stopping,
-}
 
 #[derive(Debug)]
 #[expect(clippy::struct_excessive_bools, reason = "they are independent")]
@@ -27,55 +17,49 @@ pub(crate) struct Core {
     link: Link,
     /// Our number among those who watch the session.
     me: u64,
-    /// The session can go on without us.
-    pub(crate) background: bool,
     /// Sessions of this place nobody watches.
     pub(crate) left: u64,
     pub(crate) model: Model,
-    pub(crate) offers: Vec<Offer>,
-    discovering: bool,
-    turn: Turn,
-    /// What we said and the model did not hear yet.
-    unheard: VecDeque<String>,
-    /// The first of them is on the screen already.
+    /// A turn is under way.
+    busy: bool,
+    /// What we entered that waits.
+    waits: Vec<String>,
+    /// The first of it is on the screen already.
     shown: bool,
+    /// How much we asked that the hub has to [take care
+    /// of](Tell::State::seen), and of how much it did.
+    sent: u64,
+    seen: u64,
+    /// We stopped the turn: until the hub says that it is over, nothing of it
+    /// counts any more.
+    stopping: bool,
     warm: bool,
-    /// It owes an answer to a [`request`](Self::request).
-    waiting: bool,
-}
-
-/// The model and its effort, or that there is none.
-pub(crate) fn title(model: &Model) -> String {
-    let Some(name) = &model.name else {
-        return "no model (choose one with /model)".to_owned();
-    };
-    let effort = model.effort.as_ref();
-    let effort = effort.map_or_else(String::new, |e| format!(" \u{b7} {e} effort"));
-    format!("{name}{effort}")
 }
 
 impl Core {
-    /// Open a session.
-    pub(crate) async fn open(conn: Box<dyn os::Conn>, open: Open) -> io::Result<Self> {
-        let mut link = Link::new(conn);
-        link.send(&Ask::Open { open });
-        let mut core = Self {
-            link,
+    fn new(conn: Box<dyn os::Conn>) -> Self {
+        Self {
+            link: Link::new(conn),
             me: 0,
-            background: false,
             left: 0,
             model: Model::default(),
-            offers: Vec::new(),
-            discovering: false,
-            turn: Turn::Idle,
-            unheard: VecDeque::new(),
+            busy: false,
+            waits: Vec::new(),
             shown: false,
+            sent: 0,
+            seen: 0,
+            stopping: false,
             warm: false,
-            waiting: false,
-        };
+        }
+    }
+
+    /// Open a session.
+    pub(crate) async fn open(conn: Box<dyn os::Conn>, open: Open) -> io::Result<Self> {
+        let mut core = Self::new(conn);
+        core.ask(&Ask::Open { open });
         loop {
             match core.next().await? {
-                Tell::Answer { error: Some(why) } => return Err(io::Error::other(why)),
+                Tell::Note { text, failed: true } => return Err(io::Error::other(text)),
                 Tell::Model { .. } => return Ok(core),
                 _ => {}
             }
@@ -109,125 +93,74 @@ impl Core {
         }
     }
 
-    /// Take in what the hub said; what is left of it to show. (The model and
-    /// the offers are here now, and no longer in it.)
+    /// Take in what the hub said; what is left of it to show. (The model is
+    /// here now, and no longer in it; so are the lines that wait.)
     pub(crate) fn heard(&mut self, mut tell: Tell) -> Option<Tell> {
-        let answers = matches!(
-            tell,
-            Tell::Answer { .. }
-                | Tell::Sure { .. }
-                | Tell::Usage { .. }
-                | Tell::Opened { .. }
-                | Tell::Event {
-                    event: Event::Cleared | Event::Compacting { .. } | Event::Rewound { .. }
-                }
-        );
-        self.waiting &= !answers;
         match &mut tell {
-            Tell::Opened {
-                viewer,
-                background,
-                left,
-                ..
-            } => {
-                self.me = *viewer;
-                self.background = *background;
-                self.left = *left;
-                self.forget();
-                self.offers.clear();
-                self.discovering = false;
+            Tell::Opened { viewer, left, .. } => {
+                (self.me, self.left) = (*viewer, *left);
+                (self.busy, self.stopping) = (false, false);
             }
             Tell::Model { model } => self.model = std::mem::take(model),
-            Tell::Offers { models, .. } => {
-                self.offers = std::mem::take(models);
-                self.discovering = false;
-            }
-            Tell::Event { event } => {
-                let over = matches!(
-                    event,
-                    Event::Done { .. } | Event::Cancelled { .. } | Event::Compacted { .. }
-                );
-                match (self.turn, event) {
-                    // It may have come to its end by itself just now.
-                    (Turn::Stopping, Event::Done { usage, .. }) => {
-                        let event = Event::Cancelled { usage: *usage };
-                        self.turn_over();
-                        return Some(Tell::Event { event });
-                    }
-                    // Another front end's doing: then nobody says that the
-                    // turn is cancelled.
-                    (_, Event::Cleared) => self.forget(),
-                    (turn, Event::Said { by, .. }) => {
-                        if *by == self.me {
-                            self.unheard.pop_front();
-                        }
-                        if turn == Turn::Idle {
-                            self.turn = Turn::Running;
-                        }
-                    }
-                    (Turn::Idle, Event::Compacting { .. }) => self.turn = Turn::Running,
-                    (Turn::Stopping, _) if !over => return None,
-                    _ if over => self.turn_over(),
-                    _ => {}
+            Tell::State { seen, busy, waits } => {
+                (self.seen, self.busy) = (*seen, *busy);
+                self.waits = std::mem::take(waits);
+                if !self.owes() {
+                    self.stopping = false;
+                    // (Else it was taken back, or forgotten.)
+                    self.shown &= !self.waits.is_empty();
                 }
             }
-            Tell::Answer { .. }
-            | Tell::Sure { .. }
-            | Tell::Sessions { .. }
-            | Tell::Turns { .. }
-            | Tell::Unsaid { .. }
-            | Tell::Usage { .. } => {}
+            Tell::Event { event } if self.stopping => match event {
+                // It may have come to its end by itself just now.
+                Event::Done { usage, .. } => {
+                    self.stopping = false;
+                    let event = Event::Cancelled { usage: *usage };
+                    return Some(Tell::Event { event });
+                }
+                Event::Cancelled { .. } | Event::Compacted { .. } | Event::Cleared => {
+                    self.stopping = false;
+                }
+                Event::Said { .. } => {}
+                _ => return None,
+            },
+            _ => {}
         }
         Some(tell)
-    }
-
-    /// Another begins at once if the model did not hear all of ours.
-    fn turn_over(&mut self) {
-        self.turn = if self.unheard.is_empty() {
-            Turn::Idle
-        } else {
-            Turn::Running
-        };
-    }
-
-    /// What was said before does not matter any more.
-    fn forget(&mut self) {
-        self.turn = Turn::Idle;
-        self.unheard.clear();
-        self.shown = false;
     }
 
     pub(crate) fn ask(&mut self, ask: &Ask) {
         self.link.send(ask);
     }
 
-    /// Ask what is to be answered before anything else happens.
-    pub(crate) fn request(&mut self, ask: &Ask) {
-        self.waiting = true;
-        self.ask(ask);
+    /// Whether the hub has yet to take care of something we asked.
+    pub(crate) fn owes(&self) -> bool {
+        self.seen < self.sent
     }
 
-    /// Whether it was not yet.
-    pub(crate) fn is_waiting(&self) -> bool {
-        self.waiting
+    /// The user entered `text`. `shown`: it is on the screen already (only
+    /// when nothing is under way).
+    pub(crate) fn enter(&mut self, text: String, shown: bool) {
+        self.sent += 1;
+        self.shown |= shown;
+        self.ask(&Ask::Enter { text });
     }
 
-    /// Those of our messages that wait for the model without being on the
-    /// screen.
-    pub(crate) fn queued(&self) -> impl Iterator<Item = &String> {
-        self.unheard.iter().skip(usize::from(self.shown))
+    /// Answer question `nth`, or leave it.
+    pub(crate) fn answer(&mut self, nth: u64, value: Option<String>) {
+        self.sent += 1;
+        self.ask(&Ask::Answer { nth, value });
     }
 
-    /// The hub gave `count` messages [back](Tell::Unsaid).
-    pub(crate) fn unsaid(&mut self, kept: u64, count: usize) {
-        let all = self.unheard.len();
-        let start = usize::try_from(kept).map_or(all, |n| n.min(all));
-        self.unheard.drain(start..(start + count).min(all));
+    /// Those of our lines that wait without being on the screen.
+    pub(crate) fn queued(&self) -> &[String] {
+        self.waits.get(usize::from(self.shown)..).unwrap_or(&[])
     }
 
-    /// Whether what `by` just [said](Event::Said) is on the screen already.
-    pub(crate) fn is_shown(&mut self, by: u64) -> bool {
-        self.me == by && std::mem::take(&mut self.shown)
+    /// Whether our first line that waited, which is up now, is on the screen
+    /// already.
+    pub(crate) fn is_shown(&mut self) -> bool {
+        std::mem::take(&mut self.shown)
     }
 
     /// Whether that is our number.
@@ -237,44 +170,20 @@ impl Core {
 
     /// Whether a turn is under way.
     pub(crate) fn is_busy(&self) -> bool {
-        self.turn != Turn::Idle
+        self.busy
     }
 
-    /// Whether a turn is under way that nobody stopped yet.
+    /// Whether a turn is under way, or about to be, that nobody stopped yet.
     pub(crate) fn is_running(&self) -> bool {
-        self.turn == Turn::Running
-    }
-
-    /// Whether a turn is under way that can go on without us.
-    pub(crate) fn can_go_on(&self) -> bool {
-        self.is_running() && self.background
-    }
-
-    /// Say `text`, also during a turn: the model hears it when it can.
-    /// `shown`: it is on the screen already (only outside of a turn).
-    pub(crate) fn say(&mut self, text: &str, shown: bool) {
-        if self.turn == Turn::Idle {
-            self.turn = Turn::Running;
-        }
-        self.unheard.push_back(text.to_owned());
-        self.shown |= shown;
-        self.ask(&Ask::Say {
-            text: text.to_owned(),
-        });
+        (self.busy || self.owes()) && !self.stopping
     }
 
     /// Stop the turn: [`Event::Cancelled`] comes when it is over.
     pub(crate) fn cancel(&mut self) {
         if self.is_running() {
-            self.turn = Turn::Stopping;
+            self.stopping = true;
+            self.sent += 1;
             self.ask(&Ask::Cancel);
-        }
-    }
-
-    /// Ask what models there are, unless that is known.
-    pub(crate) fn discover(&mut self) {
-        if self.offers.is_empty() && !std::mem::replace(&mut self.discovering, true) {
-            self.ask(&Ask::Discover);
         }
     }
 
@@ -287,17 +196,11 @@ impl Core {
         }
     }
 
-    /// Leave the session to itself, or end it (and wait until it is).
-    pub(crate) async fn leave(mut self, stop: bool) {
-        if stop {
-            self.ask(&Ask::Quit);
-        }
+    /// Until the hub, which said [goodbye](Tell::Bye), has ended the session.
+    pub(crate) async fn gone(mut self) {
         let link = &mut self.link;
-        let gone = async {
-            if poll_fn(|cx| link.poll_flush(cx)).await.is_ok() && stop {
-                while let Ok(Some(_)) = poll_fn(|cx| link.poll_next::<Tell>(cx)).await {}
-            }
-        };
+        let gone =
+            async { while let Ok(Some(_)) = poll_fn(|cx| link.poll_next::<Tell>(cx)).await {} };
         let _ = rt::timeout(GOODBYE, gone).await;
     }
 }
@@ -310,25 +213,20 @@ mod tests {
     /// the hub has nothing to stop then, and says no more about it.
     #[test]
     fn a_clear_ends_a_turn_that_is_being_stopped() {
-        let mut core = Core {
-            link: Link::new(Box::new(proto::pipe().0)),
-            me: 1,
-            background: true,
-            left: 0,
-            model: Model::default(),
-            offers: Vec::new(),
-            discovering: false,
-            turn: Turn::Idle,
-            unheard: VecDeque::new(),
-            shown: false,
-            warm: false,
-            waiting: false,
-        };
-        core.say("hi", true);
+        let mut core = Core::new(Box::new(proto::pipe().0));
+        core.enter("hi".to_owned(), true);
         core.cancel();
-        assert!(core.is_busy());
+        assert!(!core.is_running());
+        let text = Event::Text { text: "no".into() };
+        assert!(core.heard(Tell::Event { event: text }).is_none());
         let event = Event::Cleared;
         assert!(core.heard(Tell::Event { event }).is_some());
-        assert!(!core.is_busy());
+        let state = Tell::State {
+            seen: 2,
+            busy: false,
+            waits: Vec::new(),
+        };
+        assert!(core.heard(state).is_some());
+        assert!(!core.is_running() && !core.owes() && !core.is_shown());
     }
 }

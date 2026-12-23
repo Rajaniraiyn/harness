@@ -313,7 +313,7 @@ mod tests {
             let fs = SimFs::new(Rng::new(seed), FsFaults::default());
             let root = Path::new("/home/u/proj");
             let paths = fs.repo(root, 40, &mut rng);
-            let find = |dir| rt::sim::Sim::new(seed).block_on(app::discover(&fs, dir));
+            let find = |dir| rt::sim::Sim::new(seed).block_on(hub::discover(&fs, dir));
             let src = root.join("src");
             let repo = find(&src).expect("repo found");
             assert_eq!(repo.work_tree, root);

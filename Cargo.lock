@@ -301,7 +301,10 @@ name = "hub"
 version = "0.1.0"
 dependencies = [
  "agent",
+ "bolero",
  "bytes",
+ "edit",
+ "find",
  "json",
  "llm",
  "net",

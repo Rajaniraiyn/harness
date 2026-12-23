@@ -4,9 +4,10 @@
 //! process, and this shows it and speaks [`proto`] with it.
 //!
 //! [`run`] is the whole program behind the CLI: on a terminal, an inline
-//! line editor (`edit` + `paint`) with `@path` mentions (`find`), `/`
-//! commands and agent replies streaming above the prompt; otherwise plain
-//! lines in, plain replies out. Every effect goes through [`Caps`] and every
+//! line editor (`edit` + `paint`) with agent replies streaming above the
+//! prompt; otherwise plain lines in, plain replies out. It knows about keys,
+//! rows and colors. What a line means, and what could be on it, is the hub's
+//! to say. Every effect goes through [`Caps`] and every
 //! clock read, sleep and task through `rt`, so the same session runs on the
 //! real OS or deterministically under `rt::sim`.
 //!
@@ -19,13 +20,9 @@
 //! | Tab / Enter in the menu | descend into a folder / attach | |
 #![forbid(unsafe_code)]
 
-mod command;
 mod core;
-mod discover;
-mod mention;
 mod picker;
 mod piped;
-mod save;
 mod session;
 mod transcript;
 
@@ -39,18 +36,14 @@ mod verify;
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 
-pub use discover::{Repo, discover};
-pub use session::{HISTORY_FILE, PLACEHOLDER, PROMPT};
+pub use session::{PLACEHOLDER, PROMPT};
 
 /// The capabilities the session runs on.
 pub struct Caps {
     /// The terminal (or the non-interactive stdin / stdout).
     pub term: Box<dyn os::Terminal>,
-    /// The filesystem (git index, history file).
-    pub fs: Arc<dyn os::Fs>,
-    /// Working directory, `TERM`, state directory.
+    /// `TERM` and what else is said of the terminal.
     pub env: os::Env,
     /// The way to the hub.
     pub hub: Box<dyn os::Conn>,

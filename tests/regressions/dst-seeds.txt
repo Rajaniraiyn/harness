@@ -720,3 +720,273 @@ hub 1479  # panic: Text { text: "r10kuopq\nnaïve back\\slash tokens ok of arriv
 hub 1480  # panic: Text { text: "r03ovwxq x \"quoted\" the stream tokens the über a/b back\\slash 😀 café résumé Ω in über café 😀 Ω ok terminal x back\\slash naïve \"quoted\
 hub 1485  # panic: Text { text: "r04wfvnq of terminal naïve\nrésumé 🦀rust 🦀rust of arrives ok über a/b in" } outside a turn
 hub 1487  # panic: Text { text: "r05nqmcq 😀 back\\slash résumé the terminal in\narrives arrives the 日本語 日本語 naïve harness terminal the über harness café arrives \"quoted\" 
+hub 9  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 10  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 11  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 12  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 15  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 16  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 19  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 21  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 25  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 28  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 30  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 32  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 33  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 37  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 42  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 43  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 44  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 49  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 53  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 54  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 55  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 58  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 59  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 60  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 62  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 63  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 66  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 67  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 68  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 71  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 72  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 73  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 75  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 78  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 79  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 83  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 87  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 90  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 92  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 93  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 94  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 100  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 101  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 103  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 106  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 107  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 109  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 113  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 119  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 120  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 121  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 122  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 124  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 131  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 132  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 133  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 134  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 135  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 137  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 142  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 149  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 152  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 153  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 154  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 156  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 157  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 160  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 161  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 164  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 165  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 167  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 168  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 170  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 174  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 175  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 176  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 178  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 179  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 181  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 182  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 183  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 187  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 188  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 190  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 191  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 197  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 200  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 201  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 207  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 208  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 210  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 213  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 214  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 216  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 217  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 220  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 221  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 223  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 228  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 229  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 232  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 235  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 237  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 239  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 240  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 241  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 242  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 248  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 250  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 251  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 253  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 257  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 261  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 262  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 263  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 264  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 266  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 268  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 270  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 271  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 272  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 273  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 274  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 277  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 281  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 283  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 285  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 286  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 287  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 289  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 290  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 296  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 297  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 300  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 305  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 307  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 309  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 310  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 313  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 322  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 324  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 326  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 327  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 330  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 331  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 332  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 335  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 336  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 338  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 340  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 343  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 344  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 345  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 351  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 352  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 354  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 356  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 357  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 363  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 367  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 368  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 369  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 370  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 374  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 375  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 376  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 377  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 378  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 379  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 386  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 387  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 388  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 389  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 390  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 393  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 396  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 397  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 399  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 401  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 403  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 409  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 412  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 414  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 415  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 416  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 418  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 419  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 422  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 426  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 428  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 431  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 433  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 437  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 441  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 442  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 444  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 447  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 450  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 451  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 453  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 454  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 456  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 457  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 459  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 460  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 461  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 464  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 468  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 470  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 476  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 478  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 482  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 483  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 485  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 486  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 488  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 489  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 493  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 494  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 495  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 496  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 497  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 502  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 504  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 507  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 510  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 514  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 516  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 518  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 527  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 532  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 535  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 538  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 539  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 541  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 543  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 551  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 554  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 555  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 559  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 566  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 568  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 569  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 570  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 571  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 572  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 574  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 575  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 576  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 579  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 580  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 581  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 583  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 584  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 585  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 587  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 589  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 591  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 595  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 596  # panic: assertion `left == right` failed: as the log has it  left: true right: false
+hub 597  # panic: assertion failed: choices.iter().all(|c| c.value.starts_with(['/', '@']))
+hub 1318  # panic: it left after 395.936s
+hub 1566  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 17334418276615819582" }, Calling { name: "run" }, Calling { name: "ru
+hub 1695  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 7625033537640181210" }, Text { text: "r00utlaq 日本語 résumé back\\slash
+hub 1845  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 2, text: "say 10121654439935566125" }, Text { text: "r09tnpyq terminal back\\slash 
+hub 2180  # panic: it left after 48.536605s
+hub 2309  # panic: it left after 2891.01819s
+hub 2348  # panic: it left after 34.464188s
+hub 2241  # panic: it left after 97.66s
+hub 2767  # panic: it left after 25.986s

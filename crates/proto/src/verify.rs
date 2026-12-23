@@ -64,7 +64,10 @@ fn prop_link(texts: &[String], sizes: &[u8]) {
     let mut from = Link::new(cut(a, &sizes));
     let mut to = Link::new(cut(b, &sizes));
     let mut cx = Context::from_waker(Waker::noop());
-    let sent: Vec<Ask> = texts.iter().map(|t| Ask::Say { text: t.clone() }).collect();
+    let sent: Vec<Ask> = texts
+        .iter()
+        .map(|t| Ask::Enter { text: t.clone() })
+        .collect();
     for ask in &sent {
         from.send(ask);
     }
@@ -129,7 +132,7 @@ fn messages_are_plain_json() {
     };
     assert_eq!(crate::event_line(event), text);
     assert_eq!(json::decode(text), Ok(tell));
-    assert_eq!(json::encode(&Ask::Quit), r#"{"ask":"quit"}"#);
+    assert_eq!(json::encode(&Ask::Leave), r#"{"ask":"leave"}"#);
 }
 
 #[test]
@@ -150,12 +153,12 @@ fn a_full_pipe_makes_the_writer_wait() {
     let (mut a, mut b) = (Link::new(Box::new(a)), Link::new(Box::new(b)));
     let mut cx = Context::from_waker(Waker::noop());
     let text = "x".repeat(100_000);
-    a.send(&Ask::Say { text: text.clone() });
+    a.send(&Ask::Enter { text: text.clone() });
     assert!(a.poll_flush(&mut cx).is_pending());
     assert!(b.poll_next::<Ask>(&mut cx).is_pending());
     assert!(a.poll_flush(&mut cx).is_ready());
     let got = b.poll_next::<Ask>(&mut cx);
-    assert!(matches!(got, Poll::Ready(Ok(Some(Ask::Say { text: t }))) if t == text));
+    assert!(matches!(got, Poll::Ready(Ok(Some(Ask::Enter { text: t }))) if t == text));
     drop(b);
     a.send(&Ask::Cancel);
     assert!(matches!(a.poll_flush(&mut cx), Poll::Ready(Err(_))));

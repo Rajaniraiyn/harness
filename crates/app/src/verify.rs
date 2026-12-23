@@ -4,37 +4,7 @@
 
 use proto::Event;
 
-use crate::command;
-use crate::mention::{mention, mention_text, mentioned_path};
 use crate::transcript::Transcript;
-
-/// What a mention inserts reads back as the same path, and an inserted
-/// folder leaves the mention open on that folder.
-pub(crate) fn prop_mention_round_trip(path: &str, quoted: bool) {
-    if path.is_empty() || path.contains('"') {
-        return;
-    }
-    let quote = if quoted { "\"" } else { "" };
-    let ins = mention_text(path, quote);
-    assert_eq!(mentioned_path(&ins), path, "{ins:?}");
-    if path.ends_with('/') && !path.contains('@') {
-        let open = mention(&ins).map(|(s, q, _)| (s, q));
-        assert_eq!(open, Some((0, path)), "{ins:?}");
-    }
-}
-
-/// Command parsing and the command menu are total; the menu replaces from
-/// the line start and only offers commands.
-pub(crate) fn prop_commands(text: &str, cursor: usize) {
-    let _ = command::parse(text.trim());
-    let cursor = cursor.min(text.len());
-    if let Some((start, items)) = command::suggest(text, cursor, |_| Vec::new()) {
-        assert_eq!(start, 0);
-        for i in items {
-            assert!(i.insert.starts_with('/'), "{:?}", i.insert);
-        }
-    }
-}
 
 /// What a turn shows, in order: printed lines, then the live one.
 fn shown(events: impl IntoIterator<Item = Event>) -> Vec<String> {
@@ -144,31 +114,6 @@ mod tests {
                 assert_eq!(out, format!("{around}{c}{around}"));
             }
         }
-    }
-
-    #[test]
-    fn mention_round_trip() {
-        bolero::check!()
-            .with_type::<(String, bool)>()
-            .for_each(|(p, q)| prop_mention_round_trip(p, *q));
-        for path in [
-            "src/a.rs",
-            "@notes.md",
-            "my dir/a b.rs",
-            "my dir/",
-            "src/",
-            "a ",
-        ] {
-            prop_mention_round_trip(path, false);
-            prop_mention_round_trip(path, true);
-        }
-    }
-
-    #[test]
-    fn commands() {
-        bolero::check!()
-            .with_type::<(String, usize)>()
-            .for_each(|(t, c)| prop_commands(t, *c));
     }
 
     #[test]

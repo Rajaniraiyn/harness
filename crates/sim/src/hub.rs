@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use proto::{Ask, Change, Event, Link, Open, SessionId, Tell};
+use proto::{Ask, Event, Link, Open, Question, SessionId, Tell};
 use rt::sim::{Policy, Sim};
 
 use crate::conn::SimConn;
+use crate::fs::{FsFaults, SimFs};
 use crate::notify::Notify;
 use crate::rng::Rng;
 use crate::suites::report;
@@ -63,8 +64,9 @@ struct World {
     door: Arc<Mutex<Door>>,
     client: net::Client,
     log: ServerLog,
-    /// It outlives the hubs.
+    /// They outlive the hubs.
     disk: store::testing::Memory,
+    fs: SimFs,
 }
 
 impl World {
@@ -111,9 +113,11 @@ impl World {
         };
         let keep = hub::Keep {
             store: store::Store::new(Arc::new(self.disk.clone())),
+            history: "/history".into(),
             clock: || rt::now().since_origin(),
         };
-        let hub = hub::Hub::new(self.client.clone(), true, Some(keep), Box::new(prepare));
+        let fs = Arc::new(self.fs.clone());
+        let hub = hub::Hub::new(self.client.clone(), fs, true, Some(keep), Box::new(prepare));
         let listener = Box::new(SimListener(Arc::clone(&self.door)));
         hub.serve(listener, hub::IDLE).await.expect("a listener");
         crate::lock(&self.door).left = Some(rt::now());
@@ -150,6 +154,8 @@ struct Front {
     /// One of the others was at work, when last asked.
     work: bool,
     busy: bool,
+    /// So the hub says.
+    works: bool,
     /// The turn sums up.
     summing: Summing,
     /// Tool calls under way.
@@ -159,8 +165,16 @@ struct Front {
     /// What we said and did not hear of since, and what we took back.
     unheard: VecDeque<String>,
     unsaid: Vec<String>,
+    /// How much we asked that has to be taken care of, and how much was.
+    sent: u64,
+    seen: u64,
+    /// The last question, until it is answered; and how many there were.
+    question: Option<(u64, Question)>,
+    asked: u64,
     /// Where the conversation could go back to, when last asked.
-    turns: Vec<String>,
+    turns: usize,
+    /// What was asked to be suggested, and whether that was.
+    typed: (u64, bool),
 }
 
 impl Front {
@@ -172,12 +186,18 @@ impl Front {
             others: Vec::new(),
             work: false,
             busy: false,
+            works: false,
             summing: Summing::No,
             calls: 0,
             me: 0,
             unheard: VecDeque::new(),
             unsaid: Vec::new(),
-            turns: Vec::new(),
+            sent: 0,
+            seen: 0,
+            question: None,
+            asked: 0,
+            turns: 0,
+            typed: (0, true),
         };
         while front.session == SessionId::default() {
             front.hear().await;
@@ -200,6 +220,51 @@ impl Front {
         }
     }
 
+    /// Enter `text`.
+    fn enter(&mut self, text: impl Into<String>) {
+        self.sent += 1;
+        self.link.send(&Ask::Enter { text: text.into() });
+    }
+
+    fn cancel(&mut self) {
+        self.sent += 1;
+        self.link.send(&Ask::Cancel);
+    }
+
+    /// Leave the question, or take one of its choices.
+    fn decide(&mut self, value: Option<String>) {
+        if let Some((nth, _)) = self.question.take() {
+            self.sent += 1;
+            self.link.send(&Ask::Answer { nth, value });
+        }
+    }
+
+    /// Have a look at what the question lets us choose from.
+    fn asked(&mut self, nth: u64, question: Question) {
+        assert!(
+            nth == self.asked || nth == self.asked + 1,
+            "one after the other"
+        );
+        assert!(nth > self.asked || question.about == "model", "once");
+        if nth == self.asked && self.question.is_none() {
+            return;
+        }
+        self.asked = nth;
+        match &*question.about {
+            "resume" => {
+                let own = self.session.to_string();
+                let choices = &question.choices;
+                assert!(choices.iter().all(|c| c.value != own));
+                self.work = choices.iter().any(|c| c.detail.contains("running"));
+                self.others = choices.iter().map(|c| c.value.clone()).collect();
+            }
+            "rewind" => self.turns = question.choices.len(),
+            "sure" => assert_eq!(question.choices.len(), 3, "yes, first, no"),
+            _ => {}
+        }
+        self.question = Some((nth, question));
+    }
+
     fn told(&mut self, tell: Tell) {
         match tell {
             Tell::Opened {
@@ -215,15 +280,28 @@ impl Front {
                 }
                 (self.session, self.me) = (session, viewer);
                 self.unheard.clear();
-                self.turns.clear();
+                self.turns = 0;
                 (self.busy, self.summing) = (false, Summing::No);
             }
-            Tell::Sessions { sessions } => {
-                let own = self.session.to_string();
-                assert!(sessions.iter().all(|s| s.name != own));
-                self.work = sessions.iter().any(|s| s.busy);
-                self.others = sessions.into_iter().map(|s| s.name).collect();
+            Tell::State { seen, busy, waits } => {
+                assert!(self.seen <= seen && seen <= self.sent, "it counts");
+                // (It is, too, when a turn is about to begin.)
+                assert!(busy || !self.busy, "as the log has it");
+                self.works = busy;
+                assert!(waits.iter().all(|w| !self.unsaid.contains(w)));
+                self.seen = seen;
             }
+            Tell::Suggestions {
+                nth,
+                start,
+                choices,
+            } => {
+                assert!(nth <= self.typed.0);
+                self.typed.1 |= nth == self.typed.0;
+                let word = |c: &proto::Choice| c.value.starts_with(['/', '@']);
+                assert!(start > 4 || choices.iter().all(word));
+            }
+            Tell::Question { nth, question } => self.asked(nth, question),
             Tell::Event {
                 event: Event::Cleared,
             } => {
@@ -231,14 +309,6 @@ impl Front {
                 self.unheard.clear();
                 self.log.clear();
                 (self.busy, self.summing) = (false, Summing::No);
-            }
-            Tell::Turns { turns } => self.turns = turns,
-            Tell::Sure { to, cached, .. } => {
-                assert!(cached > 0, "nothing to ask about");
-                // Some change their mind.
-                if cached % 2 == 0 {
-                    self.link.send(&Ask::Change { to, sure: true });
-                }
             }
             Tell::Event { event } => {
                 match event {
@@ -290,19 +360,22 @@ impl Front {
                 }
                 push(&mut self.log, event);
             }
-            Tell::Unsaid { kept, texts } => {
-                assert!(texts.is_empty() || self.busy, "no turn it waits for");
-                // (All of it, unless somebody cleared the session.)
-                let known = self.unheard.iter().skip(kept as usize);
-                let known = known.zip(&texts).filter(|(a, b)| a == b).count();
-                if known > 0 {
-                    assert_eq!(known, texts.len(), "in order");
-                    self.unheard.drain(kept as usize..kept as usize + known);
-                }
+            Tell::Unsaid { texts } => {
+                // (Commands wait as well.)
+                let texts = texts.into_iter().filter(|t| !t.starts_with('/'));
+                let texts: Vec<_> = texts.collect();
+                self.unheard.retain(|t| !texts.contains(t));
                 self.unsaid.extend(texts);
             }
             _ => {}
         }
+    }
+
+    /// Stop what runs, and leave what is asked.
+    async fn quiet(&mut self, seconds: u64) {
+        self.decide(None);
+        self.cancel();
+        self.listen(Duration::from_secs(seconds)).await;
     }
 
     /// Listen for `time`.
@@ -315,60 +388,87 @@ impl Front {
         .await;
     }
 
+    /// If that is a question, yes.
+    fn sure(&mut self) {
+        if matches!(&self.question, Some((_, q)) if q.about == proto::SURE) {
+            self.decide(Some("yes".to_owned()));
+        }
+    }
+
     /// Do things for a while; `None`: it left.
     async fn act(mut self, rng: &mut Rng) -> Option<Self> {
         if rng.chance(1, 3) {
             // One that cannot read much, which only the list tells.
-            self.link.send(&Ask::Discover);
+            self.enter("/model");
             self.listen(Duration::from_secs(1)).await;
-            let name = "claude-1".to_owned();
-            let to = Change::Model { name };
-            self.link.send(&Ask::Change { to, sure: true });
+            self.decide(Some("claude-1".to_owned()));
+            self.sure();
         }
         for _ in 0..rng.urange(1, 12) {
             let n = rng.next_u64();
-            match rng.below(26) {
+            match rng.below(28) {
                 0..=5 => {
                     let text = format!("say {n}");
                     self.unheard.push_back(text.clone());
-                    self.link.send(&Ask::Say { text });
+                    self.enter(text);
                 }
                 16 => self.link.send(&Ask::Unsay),
-                6 | 7 => self.link.send(&Ask::Cancel),
-                8 => self.link.send(&Ask::Clear),
-                9 | 10 => self.link.send(&Ask::Sessions),
+                6 | 7 => self.cancel(),
+                8 => self.enter("/clear"),
+                9 | 10 => self.enter("/resume"),
                 11 | 12 if !self.others.is_empty() => {
                     let session = rng.pick(&self.others).clone();
-                    self.link.send(&Ask::Attach { session });
+                    self.enter(format!("/resume {session}"));
                 }
-                17 | 18 => self.link.send(&Ask::Compact { focus: None }),
+                17 | 18 => self.enter("/compact"),
                 19 => {
-                    let name =
-                        (*rng.pick(&["claude-opus-5-6", "gpt-6", "claude-1", "gpt-1"])).to_owned();
-                    let to = Change::Model { name };
-                    self.link.send(&Ask::Change { to, sure: false });
+                    let name = *rng.pick(&["claude-opus-5-6", "gpt-6", "claude-1", "gpt-1"]);
+                    self.enter(format!("/model {name}"));
                 }
-                22 | 23 => self.link.send(&Ask::Turns),
+                22 | 23 => self.enter("/rewind"),
                 // (There may be fewer by now.)
-                24 if !self.turns.is_empty() => {
-                    let to = rng.below(self.turns.len() as u64);
-                    self.link.send(&Ask::Rewind { to });
+                24 if self.turns > 0 => {
+                    let to = rng.urange(1, self.turns);
+                    self.enter(format!("/rewind {to}"));
                 }
-                25 => self.link.send(&Ask::Fork),
-                13 => self.link.send(&Ask::Discover),
+                25 => self.enter("/fork"),
+                13 => self.enter("/model"),
                 14 if rng.chance(1, 2) => return None,
                 15 if rng.chance(1, 2) => {
-                    self.link.send(&Ask::Quit);
+                    self.link.send(&Ask::Leave);
                     let link = &mut self.link;
-                    // It says goodbye by closing, whatever it said before.
+                    // It says goodbye and closes, whatever it said before.
                     let _ = poll_fn(|cx| link.poll_flush(cx)).await;
-                    while let Ok(Some(_)) = poll_fn(|cx| link.poll_next::<Tell>(cx)).await {}
+                    let mut last = None;
+                    while let Ok(Some(tell)) = poll_fn(|cx| link.poll_next::<Tell>(cx)).await {
+                        last = Some(tell);
+                    }
+                    assert!(matches!(last, Some(Tell::Bye { .. })), "{last:?}");
                     return None;
+                }
+                20 | 21 | 26 => {
+                    let text = *rng.pick(&["@", "see @s", "/m", "/model c", "/effort ", "a/b"]);
+                    self.typed = (self.typed.0 + 1, false);
+                    self.link.send(&Ask::Suggest {
+                        nth: self.typed.0,
+                        text: text.to_owned(),
+                        at: 0,
+                    });
                 }
                 _ => {}
             }
             self.listen(rng.ms(0, 3_000)).await;
+            // Some look at a question for a while, and some change their mind.
+            if let Some((_, question)) = &self.question
+                && rng.chance(2, 3)
+            {
+                let choices = &question.choices;
+                let choice = (!choices.is_empty() && rng.chance(1, 2))
+                    .then(|| rng.pick(choices).value.clone());
+                self.decide(choice);
+            }
         }
+        self.decide(None);
         Some(self)
     }
 }
@@ -395,8 +495,7 @@ async fn story(world: World, seed: u64) {
                 let mut front = front.act(&mut rng).await?;
                 // Whatever still runs is stopped; then all is quiet.
                 front.listen(Duration::from_secs(60)).await;
-                front.link.send(&Ask::Cancel);
-                front.listen(Duration::from_secs(60)).await;
+                front.quiet(60).await;
                 Some(front)
             })
         })
@@ -405,31 +504,44 @@ async fn story(world: World, seed: u64) {
     for front in fronts {
         stayed.extend(front.await);
     }
-    for front in &mut stayed {
-        // What was said during a turn that is stopped begins another.
-        while front.busy {
-            front.link.send(&Ask::Cancel);
-            front.listen(Duration::from_secs(1)).await;
+    // What was said during a turn that is stopped begins another, and what one
+    // stops the others hear of.
+    while stayed.iter().any(|f| f.busy || f.works) {
+        for front in &mut stayed {
+            front.quiet(1).await;
         }
-        front.listen(Duration::from_secs(1)).await;
+        for front in &mut stayed {
+            front.listen(Duration::from_millis(1)).await;
+        }
     }
-    for front in &stayed {
+    for front in &mut stayed {
+        front.listen(Duration::from_secs(1)).await;
+        assert_eq!(front.seen, front.sent, "all of it was taken care of");
+        assert!(front.typed.1, "it was answered");
         let mut late = Front::open(&world, &mut rng).await;
-        let session = front.session;
-        late.link.send(&Ask::Attach {
-            session: session.to_string(),
-        });
+        late.enter(format!("/resume {}", front.session));
         late.listen(Duration::from_secs(1)).await;
-        assert_eq!(late.session, session, "a session that is watched is there");
+        assert_eq!(
+            late.session, front.session,
+            "a session that is watched is there"
+        );
+        // (It may be summed up just now: until both have heard the same.)
+        for _ in 0..5 {
+            if late.log != front.log {
+                late.listen(Duration::from_millis(1)).await;
+                front.listen(Duration::from_millis(1)).await;
+            }
+        }
         assert_eq!(late.log, front.log, "all see the same");
     }
     let any = !stayed.is_empty();
     // One left behind may have work to do yet.
     let mut work = false;
     if let Some(front) = stayed.last_mut() {
-        front.link.send(&Ask::Sessions);
+        front.decide(None);
+        front.enter("/resume");
         front.listen(Duration::from_millis(100)).await;
-        work = front.work;
+        work = front.work || front.works;
     }
     let last = rt::now();
     drop(stayed);
@@ -454,27 +566,26 @@ async fn story(world: World, seed: u64) {
 /// Another day, and another hub: every conversation goes on from disk.
 async fn next_day(world: &World, rng: &mut Rng) {
     let mut front = Front::open(world, rng).await;
-    front.link.send(&Ask::Sessions);
+    front.enter("/resume");
     front.listen(Duration::from_secs(1)).await;
+    front.decide(None);
     for name in std::mem::take(&mut front.others).into_iter().take(4) {
         let before = front.session;
-        front.link.send(&Ask::Attach { session: name });
+        front.enter(format!("/resume {name}"));
         front.listen(Duration::from_secs(1)).await;
         assert_ne!(front.session, before, "it is there again");
         assert!(!front.busy, "what is shown of it ends");
         if rng.chance(1, 4) {
-            front.link.send(&Ask::Turns);
+            front.enter("/rewind");
             front.listen(Duration::from_secs(1)).await;
-            if !front.turns.is_empty() {
-                let to = rng.below(front.turns.len() as u64);
-                front.link.send(&Ask::Rewind { to });
-            }
+            let turns = front.turns;
+            let to = (turns > 0).then(|| rng.urange(1, turns).to_string());
+            front.decide(to);
         }
         let text = format!("say {}", rng.next_u64());
-        front.link.send(&Ask::Say { text });
+        front.enter(text);
         front.listen(Duration::from_secs(30)).await;
-        front.link.send(&Ask::Cancel);
-        front.listen(Duration::from_secs(1)).await;
+        front.quiet(1).await;
     }
 }
 
@@ -499,11 +610,15 @@ pub fn run(seed: u64) -> Report {
     );
     let log = server.log();
     let client = server.client(|o| o.idle_timeout(Duration::from_secs(30)));
+    let mut rng = Rng::derive(seed, "files");
+    let fs = SimFs::new(Rng::derive(seed, "fs"), FsFaults::default());
+    fs.repo(std::path::Path::new("/a"), 20, &mut rng);
     let world = World {
         door: Arc::default(),
         client,
         log: log.clone(),
         disk: store::testing::Memory::default(),
+        fs,
     };
     if seed.is_multiple_of(5) {
         // A disk that is full now and then.

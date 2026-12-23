@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agent::{Agent, Role};
@@ -24,6 +25,8 @@ const SHOWN: usize = 1 << 20;
 pub struct Keep {
     /// The place.
     pub store: Store,
+    /// The file for what users entered.
+    pub history: PathBuf,
     /// The time since the Unix epoch.
     pub clock: fn() -> Duration,
 }
@@ -275,15 +278,23 @@ fn read(store: &Store, id: Id) -> io::Result<Found> {
     let mut found = Found::default();
     let mut size = 0;
     let mut bad = None;
+    let mut rooted = false;
     let mut each = |session: Id, entry: store::Entry<'_>| -> io::Result<bool> {
         let origin = Origin {
             session,
             entry: entry.id,
         };
         match entry.body {
-            Some(Body::Setup(raw)) if found.config.is_none() => {
-                found.root = Some(origin);
-                found.config = Some(owned::<Setup<'_>>(raw)?.config());
+            Some(Body::Setup(raw)) => {
+                // The one ahead of the first message. (There may be a later
+                // one: the disk was full before its summary was written.)
+                if !rooted {
+                    found.root = Some(origin);
+                    rooted = found.summed_up;
+                }
+                if found.config.is_none() {
+                    found.config = Some(owned::<Setup<'_>>(raw)?.config());
+                }
             }
             Some(Body::Model { model, effort }) if found.model.is_none() => {
                 found.model = Some((model.into_owned(), effort.map(Cow::into_owned)));

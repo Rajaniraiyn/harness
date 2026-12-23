@@ -204,26 +204,32 @@ fn client(server: &Arc<Server>) -> net::Client {
 
 /// A hub whose sessions get `config`.
 fn hub(server: &Arc<Server>, config: Config, background: bool) -> Hub {
-    hub_on(None, server, config, background)
+    hub_on(&Arc::default(), None, server, config, background)
 }
 
-fn hub_on(keep: Option<Keep>, server: &Arc<Server>, config: Config, background: bool) -> Hub {
+fn hub_on(
+    fs: &Arc<MemFs>,
+    keep: Option<Keep>,
+    server: &Arc<Server>,
+    config: Config,
+    background: bool,
+) -> Hub {
     let prepare = move |_: proto::Open| {
         Ok(Setup {
             config: config.clone(),
             tools: vec![Box::new(Count::default())],
         })
     };
-    Hub::new(client(server), background, keep, Box::new(prepare))
+    let fs = Arc::clone(fs) as Arc<dyn os::Fs>;
+    Hub::new(client(server), fs, background, keep, Box::new(prepare))
 }
 
 /// A front end of `hub` at `term`.
-fn caps(term: ScriptTerm, fs: &Arc<MemFs>, hub: &Hub) -> Caps {
+fn caps(term: ScriptTerm, hub: &Hub) -> Caps {
     let (ours, theirs) = proto::pipe();
     hub.attach(Box::new(theirs));
     Caps {
         term: Box::new(term),
-        fs: Arc::clone(fs) as Arc<dyn os::Fs>,
         env: env(),
         hub: Box::new(ours),
         open: proto::Open {
@@ -323,7 +329,11 @@ fn saying(
     let record = term.seen();
     let sim = Sim::new(seed).time_limit(Duration::from_secs(3600));
     let first = first.map(str::to_owned);
-    let run = async { run(caps(term, &fs, &hub(server, config, false)), first).await };
+    let keep = os::Terminal::is_interactive(&term).then(|| keep(&Memory::default()));
+    let run = async {
+        let hub = hub_on(&fs, keep, server, config, false);
+        run(caps(term, &hub), first).await
+    };
     let status = sim.block_on(run).unwrap();
     assert!(sim.panicked().is_empty(), "a task panicked");
     Ran {
@@ -711,10 +721,10 @@ fn two_terminals(
     let sim = Sim::new(seed).time_limit(Duration::from_secs(3600));
     sim.block_on(async {
         let hub = hub(server, config(), true);
-        let mut one = std::pin::pin!(run(caps(first, &Arc::default(), &hub), None));
+        let mut one = std::pin::pin!(run(caps(first, &hub), None));
         let mut two = std::pin::pin!(async {
             rt::sleep(after).await;
-            run(caps(second, &Arc::default(), &hub), None).await
+            run(caps(second, &hub), None).await
         });
         let (mut one_is, mut two_is) = (None, None);
         std::future::poll_fn(|cx| {
@@ -743,6 +753,15 @@ fn two_terminals(
 
 const LONG: &str = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
 
+/// What is kept on `disk`.
+fn keep(disk: &Memory) -> Keep {
+    Keep {
+        store: Store::new(Arc::new(disk.clone())),
+        history: PathBuf::from("/state/harness/history"),
+        clock: || rt::now().since_origin(),
+    }
+}
+
 /// [`session`] on a hub of its own that keeps sessions on `disk`.
 fn kept(disk: &Memory, seed: u64, term: ScriptTerm, server: &Arc<Server>, config: Config) -> Ran {
     let record = term.seen();
@@ -750,12 +769,8 @@ fn kept(disk: &Memory, seed: u64, term: ScriptTerm, server: &Arc<Server>, config
     // (Another process, another day.)
     let status = sim.block_on(async {
         rt::sleep(Duration::from_hours(48) * seed as u32 / 100).await;
-        let keep = Keep {
-            store: Store::new(Arc::new(disk.clone())),
-            clock: || rt::now().since_origin(),
-        };
-        let hub = hub_on(Some(keep), server, config, false);
-        run(caps(term, &Arc::default(), &hub), None).await
+        let hub = hub_on(&Arc::default(), Some(keep(disk)), server, config, false);
+        run(caps(term, &hub), None).await
     });
     assert!(sim.panicked().is_empty(), "a task panicked");
     Ran {

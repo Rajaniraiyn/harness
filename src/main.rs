@@ -70,7 +70,6 @@ fn run(prompt: Option<String>) -> Result<u8, String> {
     };
     let caps = app::Caps {
         term: Box::new(term),
-        fs: Arc::new(term::RealFs),
         env,
         hub: conn,
         open,
@@ -168,9 +167,17 @@ fn hub(
     let dir = env.state_dir.as_deref().filter(|_| keep);
     let keep = dir.map(|dir| hub::Keep {
         store: store::Store::new(Arc::new(store::Os::new(dir))),
+        history: dir.join("history"),
         clock: since_epoch,
     });
-    Ok(hub::Hub::new(client, background, keep, Box::new(prepare)))
+    let fs = Arc::new(term::RealFs);
+    Ok(hub::Hub::new(
+        client,
+        fs,
+        background,
+        keep,
+        Box::new(prepare),
+    ))
 }
 
 #[expect(clippy::disallowed_methods, reason = "main is where the clock is read")]

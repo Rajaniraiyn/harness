@@ -4,13 +4,10 @@ use std::future::poll_fn;
 use std::io;
 
 use os::{TermEvent, Terminal};
-use paint::Span;
-use proto::{Ask, Event, Tell};
+use proto::{Ask, Choice, Event, Tell, words};
 
 use crate::Caps;
-use crate::command::{self, Id, Then};
 use crate::core::Core;
-use crate::transcript::{self, Print};
 
 /// Status when any turn failed.
 const FAILED: u8 = 1;
@@ -26,7 +23,12 @@ pub(crate) async fn run(caps: Caps, first: Option<&str>) -> io::Result<u8> {
     } = caps;
     let mut core = Core::open(hub, open).await?;
     let status = answer_all(&mut *term, &mut core, first).await;
-    core.leave(true).await;
+    if status.is_ok() {
+        core.ask(&Ask::Leave);
+        // (It is not there any more if the last line said to leave.)
+        while !matches!(core.next().await, Ok(Tell::Bye { .. }) | Err(_)) {}
+        core.gone().await;
+    }
     status
 }
 
@@ -92,119 +94,97 @@ async fn handle(term: &mut dyn Terminal, core: &mut Core, raw: &[u8]) -> io::Res
 }
 
 /// Answer one line. `Ok(None)`: the line asked to exit; `Ok(Some(ok))`.
+///
+/// Of a reply, what the model says to the user is written as it comes, not
+/// its reasoning or what its tools do.
 async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Result<Option<bool>> {
     if line.is_empty() {
         return Ok(Some(true));
     }
+    core.enter(line.to_owned(), true);
     let mut out = String::new();
-    let mut print = |line: &[Span<'_>]| {
-        for span in line {
-            plain(span.text, &mut out);
-        }
-        out.push('\n');
-    };
-    let mut ok = true;
-    let mut fail = |print: Print<'_>, why: &str| {
-        print(&[Span::plain("error: "), Span::plain(why)]);
-        ok = false;
-    };
-    let Some(command) = command::parse(line) else {
-        core.say(line, true);
-        return answer(term, core).await.map(Some);
-    };
-    match command::run(&command, core, &mut print) {
-        Then::Exit(_) => return Ok(None),
-        Then::Keys => {}
-        Then::Failed(why) => fail(&mut print, &why),
-        Then::Wait => loop {
-            match core.next().await? {
-                Tell::Answer { error: Some(why) } => fail(&mut print, &why),
-                Tell::Answer { error: None } => {
-                    let model = crate::core::title(&core.model);
-                    print(&[Span::plain("model: "), Span::plain(&model)]);
-                }
-                // Nobody is there to ask.
-                Tell::Sure { to, .. } => {
-                    core.request(&Ask::Change { to, sure: true });
-                    continue;
-                }
-                Tell::Event {
-                    event: Event::Compacted { from, to, .. },
-                } => print(&[Span::plain(&transcript::compacted(from, to))]),
-                Tell::Event {
-                    event: Event::Done { error, .. },
-                } => fail(&mut print, &error.unwrap_or_default()),
-                Tell::Usage { context, usage } => {
-                    print(&[Span::plain(&transcript::usage(context, usage))]);
-                }
-                Tell::Event {
-                    event: Event::Rewound { text, .. },
-                } => print(&[Span::plain(&transcript::rewound(&text))]),
-                Tell::Event {
-                    event: Event::Cleared,
-                }
-                | Tell::Opened { .. } => {}
-                _ => continue,
-            }
-            break;
-        },
-        Then::Pick(id) => {
-            // (Asked for already, unless they are known.)
-            while id == Id::Model && core.offers.is_empty() {
-                if let Tell::Offers { errors, .. } = core.next().await? {
-                    for e in &errors {
-                        fail(&mut print, e);
-                    }
-                    break;
-                }
-            }
-            if matches!(id, Id::Resume | Id::Rewind) {
-                fail(&mut print, "it takes a number, or a terminal to choose in");
-            }
-            command::state(id, core, &mut print);
-        }
-    }
-    term.write(out.as_bytes())?;
-    Ok(Some(ok))
-}
-
-/// Write the reply as it comes: what the model says to the user, not its
-/// reasoning or what its tools do.
-async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
-    let mut clean = String::new();
+    // A question is open, and more is to be heard of it.
+    let mut asked = false;
+    // A line of the reply is not finished.
     let mut open = false;
-    // (Before that, an idle conversation may be summed up.)
-    let mut heard = false;
+    // An idle conversation is summed up: nobody asked for that.
+    let mut idle = false;
+    let mut ok = true;
     loop {
-        clean.clear();
-        let Tell::Event { event } = core.next().await? else {
-            continue;
+        out.clear();
+        let tell = core.next().await?;
+        let goes_on = match &tell {
+            Tell::Event { event } => matches!(event, Event::Text { .. } | Event::Thinking { .. }),
+            Tell::State { .. } | Tell::Model { .. } => true,
+            _ => false,
         };
-        let end = !matches!(event, Event::Text { .. } | Event::Thinking { .. });
-        if end && std::mem::take(&mut open) {
-            clean.push('\n');
+        if !goes_on && std::mem::take(&mut open) {
+            out.push('\n');
         }
-        let mut done = None;
-        match event {
-            Event::Text { text } => {
-                plain(&text, &mut clean);
-                open = clean.chars().last().map_or(open, |c| c != '\n');
+        let mut over = false;
+        let mut say = |pieces: &[&str]| {
+            for piece in pieces {
+                plain(piece, &mut out);
             }
-            Event::Said { .. } => heard = true,
-            Event::Done { error, .. } if heard => {
-                if let Some(line) = &error {
-                    plain(line, &mut clean);
-                    clean.push('\n');
+            out.push('\n');
+        };
+        match tell {
+            Tell::State { .. } => over = !asked && !core.is_busy() && !core.owes(),
+            Tell::Bye { .. } => return Ok(None),
+            Tell::Note { text, failed: true } => {
+                say(&["error: ", &text]);
+                ok = false;
+            }
+            Tell::Note { text, .. } => say(&[&text]),
+            Tell::Help { commands } => {
+                for Choice { label, detail, .. } in &commands {
+                    say(&["  ", label, "  ", detail]);
                 }
-                done = Some(error.is_none());
             }
+            Tell::Usage { context, usage } => say(&[&words::usage(context, usage)]),
+            Tell::Question { nth, question } => {
+                asked = question.more;
+                let mut answer = None;
+                if question.about == proto::SURE {
+                    // Nobody is there to ask.
+                    answer = question.choices.into_iter().next().map(|c| c.value);
+                } else if !asked {
+                    say(&[&question.prompt, &question.now]);
+                    for c in &question.choices {
+                        let label = if c.label == c.value { "" } else { "  " };
+                        let text = if label.is_empty() { "" } else { &c.label };
+                        let gap = if c.detail.is_empty() { "" } else { "  " };
+                        say(&["  ", &c.value, label, text, gap, &c.detail]);
+                    }
+                }
+                if !asked {
+                    core.answer(nth, answer);
+                }
+            }
+            Tell::Event { event } => match event {
+                Event::Text { text } => {
+                    plain(&text, &mut out);
+                    open = out.chars().last().map_or(open, |c| c != '\n');
+                }
+                Event::Compacting { idle: by_itself } => idle = by_itself,
+                Event::Compacted { .. } | Event::Done { .. } if std::mem::take(&mut idle) => {}
+                Event::Compacted { from, to, .. } => say(&[&words::compacted(from, to)]),
+                Event::Rewound { text, .. } => say(&[&words::rewound(&text)]),
+                Event::Done {
+                    error: Some(why), ..
+                } => {
+                    say(&[&why]);
+                    ok = false;
+                }
+                _ => {}
+            },
             _ => {}
         }
-        if !clean.is_empty() {
-            term.write(clean.as_bytes())?;
+        if !out.is_empty() {
+            term.write(out.as_bytes())?;
         }
-        if let Some(ok) = done {
-            return Ok(ok);
+        if over {
+            return Ok(Some(ok));
         }
     }
 }

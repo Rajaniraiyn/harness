@@ -69,11 +69,11 @@ target without an OS, where no dependency could bring them back.
 | a vendor users have a key for | a row in `VENDORS` (`src/config.rs`), and its name in `fnox.toml` | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
 | a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs, and later what the model has to hear (`poll_news`) |
-| a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
+| a `/` command | a row in `hub::command::COMMANDS` and its arm in `session::command` | every front end has it, in its menu and its help |
 | a new model | `mise run models` | window, efforts and prices follow; the provider's own list needs nothing |
 | a server with prices of its own | its host in `llm`'s `catalog::HOSTS`, its name in `compile::SERVERS`, then the same | |
-| a question in place of the input line | an `app::picker::Question`: a command, and choices for its argument | keys, search, painting |
-| another front end (a GUI, an editor) | a program that speaks `proto` to the hub | sessions are shared with the terminals |
+| a question to the user | a `proto::Question`: what is asked, and choices | every front end shows it in its way |
+| another front end (a GUI, an editor) | a program that sends lines and shows what comes: `proto` | commands, `@` search, history and questions are the hub's; sessions are shared with the terminals |
 | a program with the core inside | `hub::Hub` with your own `Prepare`, `attach`ed over `proto::pipe` | |
 | another way to reach the hub | an `os::Conn` (and, over a network, who may connect) | |
 | a loop of your own, without sessions | `agent::Turn::next` | |
@@ -101,6 +101,17 @@ the log from its start and then what follows, so all front ends of a session
 show the same without syncing anything: input goes to the hub and comes back
 as an event. A front end that does not keep up holds the turn back after 1 MB,
 as its terminal would.
+
+**A front end only shows.** It sends what the user entered, as it is
+(`Ask::Enter`), and what they answered; it paints what the hub tells. What a
+line means, which commands there are, what fits after a `/` or an `@`, which
+messages wait, what has to be asked first and what was entered before are the
+hub's to know, once for all front ends. A question is data: a prompt, choices,
+which is the present one, whether anything else may be typed. What is left to
+a front end is what is its own: keys, the text being edited, colours, and what
+to do while an answer is on its way. The terminal holds keys back until the
+hub has answered a line, so typing ahead works, and waits up to 20 ms for the
+menu, so that it does not flicker.
 
 **Messages steer.** What is said during a turn waits in the hub until the
 turn's next request: then all of it goes in as one user message, after the
@@ -180,8 +191,8 @@ is read anew, so:
   generate (`Agent::warm`), while a tool runs and for half an hour after the
   last request. What comes back is counted and is not in the log. It fails: it
   is not tried again.
-* `Tell::Sure`: the hub, not the front end, sees that a change of model or
-  effort throws a cached conversation away, and wants to hear that it is meant.
+* The hub sees that a change of model or effort throws a cached conversation
+  away, and asks whether it is meant.
 
 **The program is its own daemon.** There is nothing to install and no second
 binary. Who finds no hub binds the socket, starts this program again with the

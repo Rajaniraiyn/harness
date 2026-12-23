@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 agent = { workspace = true }
 bytes = { workspace = true }
+edit = { workspace = true }
+find = { workspace = true }
 json = { workspace = true }
 llm = { workspace = true }
 net = { workspace = true }
@@ -22,5 +24,6 @@ rt = { workspace = true }
 store = { workspace = true }
 
 [dev-dependencies]
+bolero = { workspace = true }
 llm = { workspace = true, features = ["testing"] }
 rt = { workspace = true, features = ["sim"] }

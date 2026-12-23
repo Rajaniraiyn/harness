@@ -172,14 +172,19 @@ pub fn run_session(session: &Session, record: bool) -> Report {
             tools: vec![Box::new(SimTool { log: tools.clone() })],
         })
     };
-    let hub = hub::Hub::new(client, false, None, Box::new(prepare));
+    let env = env(session);
+    let keep = env.state_dir.as_ref().map(|dir| hub::Keep {
+        store: store::Store::new(Arc::new(store::testing::Memory::default())),
+        history: dir.join("history"),
+        clock: || rt::now().since_origin(),
+    });
+    let hub = hub::Hub::new(client, Arc::new(fs), false, keep, Box::new(prepare));
     let (ours, theirs) = proto::pipe();
     let conn = |pipe, name: &str| Box::new(SimConn::new(pipe, Rng::derive(seed, name)));
     let theirs = conn(theirs, "hub");
     let caps = app::Caps {
         term: Box::new(term),
-        fs: Arc::new(fs),
-        env: env(session),
+        env,
         hub: conn(ours, "front"),
         open: proto::Open {
             version: proto::VERSION,

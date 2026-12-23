@@ -30,6 +30,8 @@ type Found = (Vec<Offer>, Vec<String>);
 pub(crate) struct Models {
     providers: Vec<Arc<Provider>>,
     offers: Vec<Offer>,
+    /// They were asked for.
+    pub(crate) asked: bool,
     listing: Option<os::BoxFuture<'static, Found>>,
 }
 
@@ -38,6 +40,7 @@ impl Models {
         Self {
             providers,
             offers: Vec::new(),
+            asked: false,
             listing: None,
         }
     }
@@ -98,10 +101,10 @@ impl Models {
     }
 
     /// Every model on offer.
-    pub(crate) fn offers(&self) -> Vec<proto::Offer> {
-        let offer = |o: &Offer| proto::Offer {
-            id: self.full(o),
-            name: o.model.name.clone(),
+    pub(crate) fn offers(&self) -> Vec<proto::Choice> {
+        let offer = |o: &Offer| {
+            let id = self.full(o);
+            proto::Choice::new(&*id, &*id).detail(&*o.model.name)
         };
         self.offers.iter().map(offer).collect()
     }
@@ -109,6 +112,7 @@ impl Models {
     /// Ask every provider for its models, at once, unless that is known or
     /// under way. Whether an answer is on its way.
     pub(crate) fn discover(&mut self, client: &net::Client) -> bool {
+        self.asked = true;
         if self.offers.is_empty() && self.listing.is_none() {
             let lists = self.providers.iter().cloned().enumerate();
             let lists: Vec<_> = lists

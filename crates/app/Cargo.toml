@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 edit = { workspace = true }
-find = { workspace = true }
 os = { workspace = true }
 paint = { workspace = true }
 proto = { workspace = true }

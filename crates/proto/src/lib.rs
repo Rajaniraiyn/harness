@@ -6,10 +6,16 @@
 //! [`Tell`]s. A session is one ordered log of [`Event`]s: whoever attaches
 //! gets the log so far and then what is added to it, so all who watch a
 //! session see the same.
+//!
+//! A front end shows things and takes input, and that is all. What a line
+//! means, which commands there are and what they need to know, what fits
+//! where the cursor is, what was entered before and what still waits is the
+//! hub's to say, and the same in all of them.
 #![forbid(unsafe_code)]
 
 mod link;
 mod pipe;
+pub mod words;
 
 #[cfg(test)]
 mod verify;
@@ -24,7 +30,11 @@ use std::str::FromStr;
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 8;
+pub const VERSION: u64 = 9;
+
+/// Without one of these before the cursor there is nothing to
+/// [suggest](Ask::Suggest).
+pub const TRIGGERS: [char; 2] = ['/', '@'];
 
 /// Who said what no viewer did: a tool, about something it left running.
 pub const NOBODY: u64 = 0;
@@ -101,85 +111,118 @@ impl std::fmt::Debug for Open {
 #[json(tag = "ask")]
 #[expect(clippy::exhaustive_enums, reason = "the hub answers all of it")]
 pub enum Ask {
-    /// A new session. Always first; answered by [`Tell::Opened`].
+    /// A new session. Always first; answered by [`Tell::Opened`], or by a
+    /// [`Tell::Note`] that says why not.
     Open {
         /// Its place.
         open: Open,
     },
-    /// Watch this session instead; answered by [`Tell::Opened`] or
-    /// [`Tell::Answer`].
-    Attach {
-        /// Its [name](Info::name): that of a running one or a saved one.
-        session: String,
-    },
-    /// Say this to the model: [`Event::Said`] once it hears it. During a
-    /// reply that is before its next request.
-    Say {
-        /// The message.
+    /// The user entered this. The model hears it ([`Event::Said`]) before its
+    /// next request, during a reply too; or it is a command, which waits for
+    /// the reply to end ([`Tell::Ran`]). Either way a [`Tell::State`] says
+    /// that it is taken care of.
+    Enter {
+        /// All of it.
         text: String,
     },
-    /// Take back what you said and the model did not hear; answered by
-    /// [`Tell::Unsaid`].
+    /// Take back what you entered and nobody did anything about yet; answered
+    /// by [`Tell::Unsaid`].
     Unsay,
     /// Stop the reply; nothing if there is none. What it did not hear begins
-    /// the next one.
+    /// the next one. A [`Tell::State`] follows.
     Cancel,
-    /// Forget the conversation: [`Event::Cleared`].
-    Clear,
-    /// Sum the conversation up and go on with only that:
-    /// [`Event::Compacting`], or [`Tell::Answer`] if it cannot be.
-    Compact {
-        /// What to take care to keep.
-        focus: Option<String>,
+    /// The answer to a [`Tell::Question`]. A [`Tell::State`] follows.
+    Answer {
+        /// Which question.
+        nth: u64,
+        /// The [value](Choice::value) of a choice, or other text where that
+        /// is [an answer too](Question::free); nothing to leave it.
+        value: Option<String>,
     },
-    /// Where the conversation can go back to; answered by [`Tell::Turns`].
-    Turns,
-    /// Go back to before a message: [`Event::Rewound`], or [`Tell::Answer`]
-    /// if that cannot be. Files stay as they are.
-    Rewind {
-        /// Which of the [`Tell::Turns`], from 0.
-        to: u64,
+    /// What could be entered here? Answered by [`Tell::Suggestions`], again
+    /// whenever more is known, until the next of these.
+    Suggest {
+        /// To tell the answers apart: they have the same.
+        nth: u64,
+        /// The input before the cursor: its end, if it is long,
+        text: String,
+        /// and how many bytes of it are left out.
+        at: u64,
     },
-    /// Go on in a new session that has come as far as this one, which stays;
-    /// answered by [`Tell::Opened`] or [`Tell::Answer`].
-    Fork,
-    /// Change who answers, or how; answered by [`Tell::Answer`] or
-    /// [`Tell::Sure`].
-    Change {
-        /// To what.
-        to: Change,
-        /// Whatever it costs.
-        sure: bool,
+    /// The user took this suggestion: it is worth more from now on.
+    Took {
+        /// What it [inserted](Choice::value).
+        value: String,
     },
-    /// Which models there are; answered by [`Tell::Offers`].
-    Discover,
-    /// Which sessions there are; answered by [`Tell::Sessions`].
-    Sessions,
-    /// The tokens used; answered by [`Tell::Usage`].
-    Usage,
+    /// What was entered in earlier sessions; answered by [`Tell::History`].
+    History,
     /// The user is up to something: get ready.
     Warm,
-    /// End the session, unless others watch it. (Closing the stream only
-    /// stops watching.) The hub closes the stream when it is done.
-    Quit,
+    /// The user is gone and cannot be asked. A reply under way goes on if it
+    /// can, else the session ends, unless others watch it: [`Tell::Bye`].
+    Leave,
 }
 
-/// Another model, or another way to use it.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[json(tag = "what")]
-#[expect(clippy::exhaustive_enums, reason = "the hub does all of it")]
-pub enum Change {
-    /// Let this model answer.
-    Model {
-        /// `id` or `provider/id`.
-        name: String,
-    },
-    /// Let it think this hard (as it likes, if left out).
-    Effort {
-        /// One of [`Model::efforts`], or another it may take.
-        level: Option<String>,
-    },
+/// Something to choose.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Choice {
+    /// What choosing it means: the answer, or the text to insert. (One that
+    /// ends without a space may be gone on with: a folder.)
+    pub value: String,
+    /// What to show.
+    pub label: String,
+    /// And what to show less of, beside it.
+    pub detail: String,
+    /// Where characters of the label are that the user typed,
+    pub marks: Vec<u64>,
+    /// and of the detail.
+    pub detail_marks: Vec<u64>,
+    /// Shown in place of the inserted text, which stays in one piece.
+    pub token: Option<String>,
 }
+
+impl Choice {
+    /// `label`, which means `value`.
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            ..Self::default()
+        }
+    }
+
+    /// With this beside it.
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+}
+
+/// Something the user is to decide.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Question {
+    /// What it is about: the name of the command it completes, or [`SURE`].
+    pub about: String,
+    /// The question.
+    pub prompt: String,
+    /// What to say while nothing is typed.
+    pub hint: String,
+    /// What there is to choose.
+    pub choices: Vec<Choice>,
+    /// The value it has now, if any.
+    pub now: String,
+    /// Other text is an answer too.
+    pub free: bool,
+    /// More choices are on their way: the question comes again, with them.
+    pub more: bool,
+}
+
+/// [`Question::about`] whether to do what was asked for. The first choice
+/// is yes.
+pub const SURE: &str = "sure";
 
 /// Who answers, and how.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -187,38 +230,21 @@ pub enum Change {
 pub struct Model {
     /// `provider/id`; nothing without a model.
     pub name: Option<String>,
-    /// The efforts it is known to take, least first.
-    pub efforts: Vec<String>,
-    /// The one set.
+    /// How hard it thinks, if that is set.
     pub effort: Option<String>,
 }
 
-/// A model on offer.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
-pub struct Offer {
-    /// `provider/id`.
-    pub id: String,
-    /// What people call it; may be empty.
-    pub name: String,
-}
-
-/// A session, for a list of them.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
-pub struct Info {
-    /// Its number while it runs, else what it is called on disk.
-    pub name: String,
-    /// Its working directory.
-    pub cwd: String,
-    /// How it began.
-    pub title: String,
-    /// How long ago it was saved, in seconds, if it does not run.
-    pub saved: Option<u64>,
-    /// A reply is under way.
-    pub busy: bool,
-    /// How many watch it.
-    pub viewers: u64,
+impl fmt::Display for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(name) = &self.name else {
+            return f.write_str("no model (choose one with /model)");
+        };
+        f.write_str(name)?;
+        match &self.effort {
+            Some(effort) => write!(f, " \u{b7} {effort} effort"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Token counts, over all requests.
@@ -248,8 +274,6 @@ pub enum Tell {
         session: SessionId,
         /// Your number in it (see [`Event::Said`]).
         viewer: u64,
-        /// It can go on without anybody watching.
-        background: bool,
         /// Sessions in the same place that nobody watches.
         left: u64,
         /// It goes on from this one, whose log you have: only what is new
@@ -261,46 +285,32 @@ pub enum Tell {
         /// It.
         model: Model,
     },
-    /// The answer to what has no other: done, or what went wrong.
-    Answer {
-        /// What went wrong.
-        error: Option<String>,
+    /// Where things are, after all that was told before.
+    State {
+        /// How many [`Ask::Enter`], [`Ask::Cancel`] and [`Ask::Answer`] of
+        /// yours that takes into account.
+        seen: u64,
+        /// A reply is under way.
+        busy: bool,
+        /// What you entered that waits, first to last.
+        waits: Vec<String>,
     },
-    /// Not done yet: the provider has the conversation in its cache, and
-    /// would have to read it again.
-    Sure {
-        /// What was asked for; [`Ask::Change::sure`] has it done.
-        to: Change,
-        /// How many tokens it has there.
-        cached: u64,
-        /// What reading them again costs, in billionths of a dollar, if
-        /// known.
-        cost: Option<u64>,
+    /// This command of yours is run now. What comes of it follows.
+    Ran {
+        /// The line.
+        text: String,
     },
-    /// The models on offer.
-    Offers {
-        /// They.
-        models: Vec<Offer>,
-        /// Why some may be missing.
-        errors: Vec<String>,
+    /// What came of a command, in a line.
+    Note {
+        /// It.
+        text: String,
+        /// It did not work.
+        failed: bool,
     },
-    /// The sessions there are.
-    Sessions {
-        /// They.
-        sessions: Vec<Info>,
-    },
-    /// The messages a turn began with.
-    Turns {
-        /// Their beginnings, first to last.
-        turns: Vec<String>,
-    },
-    /// Messages of yours that the model never hears of. They come after the
-    /// first `kept` it did not hear, which a request has already.
-    Unsaid {
-        /// How many it still hears.
-        kept: u64,
-        /// Those taken back.
-        texts: Vec<String>,
+    /// The commands there are.
+    Help {
+        /// They, and what they do.
+        commands: Vec<Choice>,
     },
     /// The tokens used.
     Usage {
@@ -308,6 +318,38 @@ pub enum Tell {
         context: u64,
         /// All of the conversation's.
         usage: Usage,
+    },
+    /// The user is to decide something. What they enter meanwhile waits.
+    Question {
+        /// Which question, for the [answer](Ask::Answer). The same one may
+        /// come again with other choices; one that was answered is over.
+        nth: u64,
+        /// It.
+        question: Question,
+    },
+    /// What could be entered at the cursor.
+    Suggestions {
+        /// Of the [`Ask::Suggest`] it answers.
+        nth: u64,
+        /// Where in the input it goes, up to the cursor.
+        start: u64,
+        /// The best first; there may be none.
+        choices: Vec<Choice>,
+    },
+    /// What was entered in earlier sessions.
+    History {
+        /// Oldest first.
+        lines: Vec<String>,
+    },
+    /// What you entered and take back.
+    Unsaid {
+        /// First to last.
+        texts: Vec<String>,
+    },
+    /// Leave now. The hub closes the stream when the session has ended.
+    Bye {
+        /// It goes on without you.
+        background: bool,
     },
     /// The log goes on.
     Event {

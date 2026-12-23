@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use agent::{Agent, Outcome, Tool, Turn};
 use llm::{Message, Part, Provider, Reply, Stop};
-use proto::{Change, Event, Usage};
+use proto::{Event, Usage};
 
 use crate::host::{World, failed, send};
 use crate::keep::{Keeper, Loaded, texts};
@@ -60,6 +60,15 @@ struct Running {
 }
 
 type Warming = os::BoxFuture<'static, Result<llm::Usage, llm::Error>>;
+
+/// Another model, or another way to use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Let this one answer: `id` or `provider/id`.
+    Model(String),
+    /// Let it think this hard (as it likes, if left out).
+    Effort(Option<String>),
+}
 
 /// Why the model stays what it is.
 #[derive(Clone, Copy, Debug)]
@@ -205,12 +214,18 @@ impl Chat {
         let Some(m) = self.agent.as_ref().map(Agent::model) else {
             return proto::Model::default();
         };
-        let efforts = m.provider.facts(&m.id).efforts.unwrap_or_default();
         proto::Model {
             name: Some(format!("{}/{}", m.provider.name, m.id)),
-            efforts: efforts.names().map(str::to_owned).collect(),
             effort: m.effort.clone(),
         }
+    }
+
+    /// The efforts it is known to take, least first.
+    pub(crate) fn efforts(&self) -> Vec<String> {
+        let model = self.agent.as_ref().map(Agent::model);
+        let efforts = model.and_then(|m| m.provider.facts(&m.id).efforts);
+        let efforts = efforts.unwrap_or_default();
+        efforts.names().map(str::to_owned).collect()
     }
 
     /// What to do about there being no model.
@@ -226,8 +241,8 @@ impl Chat {
     /// when `sure`.
     pub(crate) fn change(&mut self, to: &Change, sure: bool) -> Result<(), Kept> {
         match to {
-            Change::Model { name } => self.select(name, sure),
-            Change::Effort { level } => {
+            Change::Model(name) => self.select(name, sure),
+            Change::Effort(level) => {
                 let model = self.agent.as_ref().ok_or(Kept::None)?.model().clone();
                 let effort = level.clone();
                 self.set_model(agent::Model { effort, ..model }, sure)

@@ -12,7 +12,8 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use paint::{Color, Span, Style};
-use proto::{Event, Usage};
+use proto::Event;
+use proto::words::compacted;
 
 pub(crate) const DIM: Style = Style::PLAIN.dim();
 pub(crate) const ERROR: Style = Style::PLAIN.fg(Color::Ansi(1));
@@ -309,104 +310,10 @@ impl Transcript {
     }
 }
 
-/// `1.5k in (1.2k cached) \u{b7} 300 out \u{b7} $0.012`.
-pub(crate) fn tokens(u: Usage) -> String {
-    let cached = match u.cached {
-        0 => String::new(),
-        n => format!(" ({} cached)", count(n)),
-    };
-    let (input, output) = (count(u.input), count(u.output));
-    format!(
-        "{input} in{cached} \u{b7} {output} out{}",
-        dollars(u.cost, u.more)
-    )
-}
-
-/// What `/usage` says.
-pub(crate) fn usage(context: u64, all: Usage) -> String {
-    format!("{} \u{b7} context {}", tokens(all), count(context))
-}
-
-/// Where the conversation went back to.
-pub(crate) fn rewound(text: &str) -> String {
-    let line = text.lines().next().unwrap_or_default();
-    format!("back to before: {line}")
-}
-
-/// What became of the conversation.
-pub(crate) fn compacted(from: u64, to: u64) -> String {
-    format!(
-        "compacted: {} tokens \u{2192} about {}",
-        count(from),
-        count(to)
-    )
-}
-
-/// What reading the conversation again takes.
-pub(crate) fn again(cached: u64, cost: Option<u64>) -> String {
-    let cost = dollars(cost.unwrap_or(0), false);
-    format!("reads {} tokens again{cost}", count(cached))
-}
-
-/// ` \u{b7} $0.012`; with a `+` if that is not all, nothing if unknown.
-fn dollars(cost: u64, more: bool) -> String {
-    let more = if more { "+" } else { "" };
-    // Two digits that count, at least cents.
-    let digits: u32 = match cost {
-        0 => return String::new(),
-        1_000_000_000.. => 2,
-        10_000_000.. => 3,
-        _ => 4,
-    };
-    let unit = 10_u64.pow(9 - digits);
-    let n = cost.saturating_add(unit / 2) / unit;
-    if n == 0 {
-        return " \u{b7} <$0.0001".to_owned();
-    }
-    let one = 10_u64.pow(digits);
-    let width = digits as usize;
-    format!(" \u{b7} ${}.{:0width$}{more}", n / one, n % one)
-}
-
-fn count(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{}.{}k", n / 1_000, n % 1_000 / 100),
-        _ => format!("{}.{}M", n / 1_000_000, n % 1_000_000 / 100_000),
-    }
-}
-
 fn seconds(ms: u64) -> String {
     if ms.is_multiple_of(1_000) {
         format!("{} s", ms / 1_000)
     } else {
         format!("{}.{} s", ms / 1_000, ms % 1_000 / 100)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Usage, tokens};
-
-    #[test]
-    fn dollars_follow_the_tokens() {
-        let shown = |cost, more| {
-            let usage = Usage {
-                input: 1_500,
-                cached: 1_200,
-                output: 300,
-                cost,
-                more,
-            };
-            let all = tokens(usage);
-            let rest = all.strip_prefix("1.5k in (1.2k cached) \u{b7} 300 out");
-            rest.unwrap().to_owned()
-        };
-        assert_eq!(shown(0, true), "", "no price is known");
-        assert_eq!(shown(20_000, false), " \u{b7} <$0.0001");
-        assert_eq!(shown(4_240_000, false), " \u{b7} $0.0042");
-        assert_eq!(shown(12_400_000, false), " \u{b7} $0.012");
-        assert_eq!(shown(999_900_000, false), " \u{b7} $1.000");
-        assert_eq!(shown(12_345_000_000, true), " \u{b7} $12.35+");
     }
 }
