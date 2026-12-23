@@ -498,7 +498,8 @@ fn terminals_share_a_hub() {
     });
     let end =
         r#"{"id":"end","match":{"hasToolResult":true},"reply":[{"type":"text","text":"THE END"}]}"#;
-    let server = Server::start("hub", &format!("{},{end}", tools.join(",")));
+    let more = r#"{"id":"more","match":{"textContains":"say "},"reply":[{"type":"text","text":"THE END"}]}"#;
+    let server = Server::start("hub", &format!("{more},{},{end}", tools.join(",")));
     // Short: a socket's path may have some hundred bytes.
     let runtime = std::env::temp_dir().join(format!("harness-e2e-{}", std::process::id()));
     std::fs::create_dir(&runtime).expect("a directory");
@@ -562,5 +563,64 @@ fn terminals_share_a_hub() {
         assert!(start.elapsed() < Duration::from_secs(20), "it stays");
         std::thread::sleep(Duration::from_millis(50));
     }
+
+    // The conversation is on disk: another hub goes on with it, also after
+    // one that was killed.
+    for (nth, mark) in ["four", "five"].into_iter().enumerate() {
+        let mut next = terminal(mark, &server.dir);
+        next.type_in(b"/resume\r");
+        next.wait("just now");
+        next.type_in(b"\r");
+        let shown = next.wait("THE END");
+        assert!(shown.contains("slept"), "{shown}");
+        next.wait("\u{2500}\u{2500}");
+        next.type_in(format!("say {mark}\r").as_bytes());
+        // (What is shown of earlier turns ends the same.)
+        next.wait(&format!("say {mark}"));
+        next.wait("THE END");
+        next.wait("\u{2500}\u{2500}");
+        let calls = server.calls();
+        assert_eq!(calls.len(), 3 + nth);
+        let (users, results) = said(&calls[2 + nth]);
+        assert_eq!(users, ["go", "say four", "say five"][..2 + nth]);
+        assert!(results[0].contains("slept"));
+        #[cfg(target_os = "linux")]
+        {
+            let hub = shown.lines().find(|l| l.contains(" --hub"));
+            assert!(hub.is_some(), "what the command printed is shown");
+            kill_hub(&runtime);
+            next.wait("/resume in a new one");
+            assert_eq!(next.end(), Some(1));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            next.type_in(b"\x04");
+            assert_eq!(next.end(), Some(0));
+        }
+    }
     std::fs::remove_dir_all(&runtime).expect("nothing in use");
+}
+
+/// End the hub whose socket is in there, the hard way.
+#[cfg(target_os = "linux")]
+fn kill_hub(runtime: &Path) {
+    let ours = format!("XDG_RUNTIME_DIR={}", runtime.display());
+    let mut found = 0;
+    for entry in std::fs::read_dir("/proc").expect("processes") {
+        let dir = entry.expect("one").path();
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
+        let has = |bytes: &[u8], want: &[u8]| bytes.split(|b| *b == 0).any(|b| b == want);
+        if has(&read("cmdline"), b"--hub") && has(&read("environ"), ours.as_bytes()) {
+            let pid = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse().ok());
+            let pid = pid
+                .and_then(rustix::process::Pid::from_raw)
+                .expect("a number");
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL).expect("ours");
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1, "the hub of this test");
 }
