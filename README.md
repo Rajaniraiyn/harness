@@ -74,7 +74,11 @@ fnox exec -- mise run dev       # with all that are set; this costs money
 The nearest `AGENTS.md` (or `CLAUDE.md`) up to the repository's top is pointed
 out to the model, which reads it itself.
 
-The agent runs shell commands without asking and without a sandbox.
+The agent runs shell commands without asking and without a sandbox. A command
+that outlasts its timeout (2 minutes, or what the model says) goes on in the
+background until it ends or the session does. Output too long for the model is
+kept whole for a week, readable by you alone: in `~/.local/state/harness/output`
+on Linux, in `harness/output` in your temporary directory on macOS and Windows.
 
 ### Many terminals, one core
 
@@ -88,6 +92,8 @@ costs little, and
   terminals can be on the same one: each shows all of it and can speak.
 * Leaving while a reply is under way asks whether it goes on in the background
   or stops (`/exit background`, `/exit stop`).
+* The hub is `agent-hub` in lists of processes, so that `pkill harness` does not
+  end it by accident (on macOS it does; there only `pkill -f` passes it by).
 * The hub leaves 10 seconds after the last terminal, once nothing runs.
   Sessions are not saved: what nobody came back for by then is gone.
 

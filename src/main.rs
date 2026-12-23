@@ -98,10 +98,11 @@ fn shared(env: &os::Env) -> Option<Way> {
 /// A hub of our own: its sessions run where we do.
 fn own(env: &os::Env) -> Result<Way, String> {
     let system = system(&env.cwd);
+    let outputs = outputs(env);
     let hub = hub(env, false, move |_| {
         Ok(hub::Setup {
             config: config::config(&variable, system.clone())?,
-            tools: vec![Box::new(Shell::new(None))],
+            tools: vec![Box::new(Shell::new(None, outputs.clone()))],
         })
     })?;
     let (ours, theirs) = proto::pipe();
@@ -116,18 +117,34 @@ fn own(env: &os::Env) -> Result<Way, String> {
 /// Be the user's hub: each session runs in the place it was opened from.
 fn serve() -> Result<u8, String> {
     let listener = ipc::inherit().map_err(|e| format!("no socket to serve: {e}"))?;
-    let hub = hub(&term::env(), true, |open| {
+    let env = term::env();
+    let outputs = outputs(&env);
+    let hub = hub(&env, true, move |open| {
         let var = |name: &str| {
             let found = open.env.iter().find(|v| v.name == name);
             found.map(|v| v.value.clone())
         };
         Ok(hub::Setup {
             config: config::config(&var, system(Path::new(&open.cwd)))?,
-            tools: vec![Box::new(Shell::new(Some(open)))],
+            tools: vec![Box::new(Shell::new(Some(open), outputs.clone()))],
         })
     })?;
     let served = rt::run(hub.serve(listener, hub::IDLE));
     served.map(|()| 0).map_err(|e| e.to_string())
+}
+
+/// Where output goes that is too long for the model.
+///
+/// | OS | directory |
+/// |----|-----------|
+/// | macOS, Windows | `harness/output` in the user's temporary directory (private, on disk, in no backup) |
+/// | other Unix | `output` in the state directory: `/tmp` is everybody's, and often memory |
+fn outputs(env: &os::Env) -> Option<PathBuf> {
+    if cfg!(any(target_vendor = "apple", windows)) {
+        Some(std::env::temp_dir().join("harness").join("output"))
+    } else {
+        env.state_dir.as_ref().map(|dir| dir.join("output"))
+    }
 }
 
 fn hub(

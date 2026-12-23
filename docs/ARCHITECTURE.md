@@ -68,7 +68,7 @@ target without an OS, where no dependency could bring them back.
 | a provider with a known protocol | a `llm::Provider` value (URL, key) | |
 | a vendor users have a key for | a row in `VENDORS` (`src/config.rs`), and its name in `fnox.toml` | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
-| a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs |
+| a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs, and later what the model has to hear (`poll_news`) |
 | a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
 | what a model can be asked for, by name | `llm::Protocol::efforts` | `/effort` offers it |
 | a question in place of the input line | an `app::picker::Question`: a command, and choices for its argument | keys, search, painting |
@@ -141,6 +141,22 @@ is in the socket's name, so an updated program starts its own hub next to the
 old one. What this costs: a crash of the hub ends every session in it, and
 the HTTP stack's own variables (proxies, certificates) are those of the
 terminal that started it.
+
+**The shell tool loses no work** (`src/shell.rs`).
+
+* The model gets the first and last 16 KB of what a command says. If there is
+  more, all of it is in a file from then on (up to 64 MB), which the answer
+  names. Files older than a week go when a new one is made.
+* A command that outlasts its timeout is answered with what there is so far and
+  goes on in the background: at most 8 of a session, each with two sleeping
+  threads and 32 KB. Its output is always read, so it never blocks on a full
+  pipe. How it ended comes from `Tool::poll_news`.
+* It belongs to the `Shell` value, so to the session. On Unix a small `sh` waits
+  on a pipe for each and kills its process group when the hub is gone, also
+  after a `kill -9`; on Windows a job object does. What left its process group
+  (`setsid`) is out of reach on Unix.
+* A command inherits no file of the hub, whoever opened it, and on Linux the
+  kernel ends commands first when memory runs out (`oom_score_adj`).
 
 **Lossless.** `llm::Message` keeps everything a provider sent, signatures and
 unknown blocks included, and which server it came from. Sent back there it is

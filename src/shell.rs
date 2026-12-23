@@ -5,11 +5,20 @@
 //! asks for on one can hang it, and all it starts can be stopped at once.
 //! Two threads serve it (one waits for the process, one reads its output)
 //! and wake whoever polls. What the model gets is bounded: the start and
-//! the end of the output, and how much is missing in between.
+//! the end of the output; if that is not all of it, all of it is in a file.
+//!
+//! A command that outlasts its timeout loses nothing: it goes on in the
+//! background, its output in the file, until it ends (which is
+//! [news](Tool::poll_news)) or the [`Shell`], and so the session, does.
 
-use std::collections::VecDeque;
+#[cfg_attr(unix, path = "shell/unix.rs")]
+#[cfg_attr(windows, path = "shell/windows.rs")]
+mod group;
+mod log;
+
 use std::io::{PipeReader, Read as _};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -19,10 +28,16 @@ use agent::{Progress, Ready, Running, Tool};
 use json::{Decode, Schema};
 use llm::ToolResult;
 
-/// Seconds a command may take unless it says otherwise.
+use group::Group;
+use log::Log;
+
+/// Seconds the model waits for a command unless it says otherwise.
 const TIMEOUT: u64 = 120;
-/// Bytes of output kept from its start, and as many from its end.
-const KEEP: usize = 16 << 10;
+/// Seconds it waits for one that belongs in the background: most that cannot
+/// start say so by then.
+const START: u64 = 1;
+/// Commands in the background at once. One more is stopped by its timeout.
+const MOST: usize = 8;
 /// Output not shown yet beyond which the command has to wait.
 const AHEAD: usize = 64 << 10;
 /// Output read at once, on the reading thread's stack.
@@ -32,14 +47,18 @@ const PIECE: usize = 16 << 10;
 const GRACE: Duration = Duration::from_millis(100);
 /// The threads read into a buffer and wait; they need no more.
 const STACK: usize = 128 << 10;
+/// Bytes of a command that name it once it ended in the background.
+const NAME: usize = 200;
 
 /// What the model passes.
 #[derive(Decode, Schema)]
 struct Input {
     /// The command to run.
     command: String,
-    /// Seconds before it is stopped (120 if left out).
+    /// Seconds to wait for it (120 if left out).
     timeout: Option<u64>,
+    /// Do not wait for it: servers, watchers.
+    background: Option<bool>,
 }
 
 /// The system's shell, as a tool.
@@ -49,12 +68,16 @@ pub(crate) struct Shell {
     spec: llm::Tool,
     /// Where commands run, if not where this process does.
     place: Option<proto::Open>,
+    /// Where long output goes.
+    outputs: Option<PathBuf>,
+    background: Arc<Background>,
 }
 
 impl Shell {
-    pub(crate) fn new(place: Option<proto::Open>) -> Self {
+    /// Output that is too long for the model goes to files in `outputs`.
+    pub(crate) fn new(place: Option<proto::Open>, outputs: Option<PathBuf>) -> Self {
         let program = if cfg!(windows) {
-            "powershell"
+            if has_pwsh() { "pwsh" } else { "powershell" }
         } else if ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
             .iter()
             .any(|p| std::path::Path::new(p).exists())
@@ -68,7 +91,9 @@ impl Shell {
             description: format!(
                 "Run a {program} command and get its output (stdout and stderr) and exit status. \
                  Each call is a new shell in the working directory: `cd` and variables do not \
-                 carry over. There is no terminal and no input. Long output is cut in the middle."
+                 carry over. There is no terminal and no input. Long output is cut in the middle \
+                 and kept whole in a file. What outlasts its timeout goes on in the background; \
+                 you are told when it ends."
             )
             .into(),
             schema: Input::SCHEMA.into(),
@@ -77,6 +102,8 @@ impl Shell {
             program,
             spec,
             place,
+            outputs,
+            background: Arc::default(),
         }
     }
 
@@ -86,27 +113,39 @@ impl Shell {
     )]
     fn command(&self, script: &str) -> Command {
         let mut command = Command::new(self.program);
-        if cfg!(windows) {
-            command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
-        } else {
-            command.arg("-c");
-        }
         if let Some(place) = &self.place {
             let env = place.env.iter().map(|v| (&v.name, &v.value));
             command.current_dir(&place.cwd).env_clear().envs(env);
         }
+        if cfg!(windows) {
+            // Its output is in the system's old code page otherwise.
+            let utf8 =
+                "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}";
+            command
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("{utf8}\n{script}"));
+        } else {
+            command.arg("-c").arg(script);
+        }
         // Output is read by a model: no colors, no pagers, no editors.
         command
-            .arg(script)
             .stdin(Stdio::null())
             .env("TERM", "dumb")
             .env("NO_COLOR", "1")
             .env("PAGER", "cat")
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", "true");
-        os::detach(&mut command);
         command
     }
+}
+
+/// `PowerShell` 7 is there. (Its file may be a link only the system can
+/// follow.)
+#[expect(clippy::disallowed_methods, reason = "where programs are")]
+fn has_pwsh() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join("pwsh.exe").symlink_metadata().is_ok())
+    })
 }
 
 impl Tool for Shell {
@@ -117,54 +156,138 @@ impl Tool for Shell {
     fn start(&self, input: &str) -> Box<dyn Running + Send> {
         match json::decode::<Input>(input) {
             Ok(input) => {
-                let limit = Duration::from_secs(input.timeout.unwrap_or(TIMEOUT).max(1));
-                Box::new(Job::start(self.command(&input.command), limit))
+                let limit = match input.background {
+                    Some(true) => START,
+                    _ => input.timeout.unwrap_or(TIMEOUT).max(1),
+                };
+                let name = title(&input.command);
+                Box::new(Job {
+                    run: Some(Run::start(
+                        self.command(&input.command),
+                        Log::new(self.outputs.clone()),
+                    )),
+                    name: name[..name.floor_char_boundary(NAME)].to_owned(),
+                    background: Arc::clone(&self.background),
+                    limit,
+                    timeout: rt::sleep(Duration::from_secs(limit)),
+                    late: false,
+                    stopped: false,
+                    partial: Vec::new(),
+                    place: None,
+                    result: None,
+                })
             }
             Err(e) => Box::new(Ready::new(ToolResult::error(format!("bad input: {e}")))),
         }
     }
 
     fn title(&self, input: &str) -> String {
-        let command = json::decode::<Input>(input).map_or_else(|_| input.to_owned(), |i| i.command);
-        format!("$ {}", command.trim().replace('\n', " \u{23ce} "))
+        title(&json::decode::<Input>(input).map_or_else(|_| input.to_owned(), |i| i.command))
+    }
+
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<String> {
+        self.background.poll(cx)
     }
 }
 
-/// The start and the end of what went through, and how much did not stay.
+impl Drop for Shell {
+    fn drop(&mut self) {
+        self.background.close();
+    }
+}
+
+fn title(command: &str) -> String {
+    format!("$ {}", command.trim().replace('\n', " \u{23ce} "))
+}
+
+/// The commands nobody waits for any more.
 #[derive(Debug, Default)]
-struct Ends {
-    head: Vec<u8>,
-    tail: VecDeque<u8>,
-    cut: usize,
+struct Background {
+    list: Mutex<List>,
+    /// Each of them, and each about to be one, has a copy.
+    places: Arc<()>,
 }
 
-impl Ends {
-    fn push(&mut self, bytes: &[u8]) {
-        let (head, rest) = bytes.split_at(bytes.len().min(KEEP - self.head.len()));
-        self.head.extend_from_slice(head);
-        let rest = {
-            let skip = rest.len().saturating_sub(KEEP);
-            self.cut += skip;
-            &rest[skip..]
-        };
-        let over = (self.tail.len() + rest.len()).saturating_sub(KEEP);
-        self.cut += over;
-        self.tail.drain(..over);
-        self.tail.extend(rest);
+#[derive(Debug, Default)]
+struct List {
+    left: Vec<Left>,
+    /// Whoever waits for news.
+    waker: Option<Waker>,
+    /// The session is over.
+    closed: bool,
+}
+
+/// A command in the background. Dropping it stops the command.
+#[derive(Debug)]
+struct Left {
+    run: Run,
+    id: u32,
+    name: String,
+    _place: Arc<()>,
+}
+
+impl Background {
+    fn lock(&self) -> MutexGuard<'_, List> {
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn text(mut self) -> String {
-        if self.cut == 0 {
-            self.head.extend(self.tail);
-            return String::from_utf8_lossy_owned(self.head);
+    /// A place for one more, if there is one.
+    fn place(&self) -> Option<Arc<()>> {
+        let _list = self.lock();
+        (Arc::strong_count(&self.places) <= MOST).then(|| Arc::clone(&self.places))
+    }
+
+    fn add(&self, left: Left) {
+        let mut list = self.lock();
+        if list.closed {
+            return;
         }
-        let tail: Vec<u8> = self.tail.into();
-        format!(
-            "{}\n[\u{2026} {} bytes left out \u{2026}]\n{}",
-            String::from_utf8_lossy(&self.head),
-            self.cut,
-            String::from_utf8_lossy(&tail)
-        )
+        list.left.push(left);
+        let waker = list.waker.take();
+        drop(list);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<String> {
+        let mut list = self.lock();
+        for i in 0..list.left.len() {
+            if let Poll::Ready(exit) = list.left[i].run.poll_end(cx) {
+                let left = list.left.remove(i);
+                drop(list);
+                return Poll::Ready(left.news(&exit));
+            }
+        }
+        list.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    /// Stop them all, and whatever is still to come.
+    fn close(&self) {
+        let mut list = self.lock();
+        list.closed = true;
+        let left = std::mem::take(&mut list.left);
+        drop(list);
+        drop(left);
+    }
+}
+
+impl Left {
+    /// How it ended, for the model.
+    fn news(&self, exit: &io::Result<ExitStatus>) -> String {
+        let how = match exit {
+            Ok(status) => status.to_string(),
+            Err(e) => e.to_string(),
+        };
+        let log = self.run.shared.take_log();
+        let place = log.whereabouts();
+        let mut last = log.last();
+        if last.is_empty() {
+            "(no more output)".clone_into(&mut last);
+        }
+        let (id, name) = (self.id, &self.name);
+        format!("Background process {id} ended ({how}{place}): {name}\n{last}")
     }
 }
 
@@ -173,10 +296,10 @@ impl Ends {
 struct State {
     /// Output not reported yet.
     fresh: Vec<u8>,
-    /// All of it, for the model.
-    all: Ends,
-    /// The process, while it can be signalled.
-    pid: Option<u32>,
+    /// What it started, while it can be signalled.
+    group: Option<Group>,
+    /// Nobody watches it: it is in the background.
+    unseen: bool,
     /// The output is complete.
     eof: bool,
     /// How it ended.
@@ -191,6 +314,9 @@ struct Shared {
     state: Mutex<State>,
     /// `fresh` was taken, or nobody will.
     room: Condvar,
+    /// All output. (Written to disk under a lock of its own: whoever polls
+    /// takes it at the end only.)
+    log: Mutex<Log>,
 }
 
 impl Shared {
@@ -198,25 +324,37 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn log(&self) -> MutexGuard<'_, Log> {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_log(&self) -> Log {
+        std::mem::take(&mut *self.log())
+    }
+
     /// Change the state and wake the poller.
-    fn update(&self, change: impl FnOnce(&mut State)) {
+    fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.lock();
-        change(&mut state);
+        let r = change(&mut state);
         let waker = state.waker.take();
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
         }
+        r
     }
 
     /// Stop everything the command started.
     fn stop(&self) {
         let mut state = self.lock();
         state.stopped = true;
-        if let Some(pid) = state.pid.take() {
-            os::kill(pid);
+        let group = state.group.take();
+        if let Some(group) = &group {
+            // (Before the lock is gone, and with it the claim on its id.)
+            group.kill();
         }
         drop(state);
+        drop(group);
         self.room.notify_all();
     }
 
@@ -224,24 +362,31 @@ impl Shared {
     fn run(self: &Arc<Self>, mut command: Command) -> io::Result<ExitStatus> {
         let (output, to) = io::pipe()?;
         command.stdout(to.try_clone()?).stderr(to);
-        let mut child = {
-            let mut state = self.lock();
+        let mut child = self.update(|state| {
             if state.stopped {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let child = command.spawn()?;
-            state.pid = Some(child.id());
-            child
-        };
+            let (child, group) = Group::start(&mut command)?;
+            state.group = Some(group);
+            Ok::<_, io::Error>(child)
+        })?;
         // The command holds our copies of the pipe's writing end.
         drop(command);
         let shared = Arc::clone(self);
-        spawn("output", move || shared.read(output))?;
-        os::wait(&mut child)?;
+        let reading = spawn("output", move || shared.read(output));
+        if reading.is_err() {
+            self.stop();
+        }
+        let waited = group::wait(&mut child);
         // Not yet reaped, so the id is still this process's: from here on
         // nobody signals it.
-        self.lock().pid = None;
-        child.wait()
+        let group = self.lock().group.take();
+        if let Some(group) = group {
+            group.release();
+        }
+        waited?;
+        let status = child.wait()?;
+        reading.map(|()| status)
     }
 
     fn read(&self, mut output: PipeReader) {
@@ -253,15 +398,21 @@ impl Shared {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
+            // What a command left running says later is read, so that it goes
+            // on, and dropped.
+            if self.lock().stopped {
+                continue;
+            }
+            self.log().push(&buffer[..n]);
+            if self.lock().unseen {
+                continue;
+            }
             self.update(|s| {
-                // What a command left running says later is read, so that it
-                // goes on, and dropped.
-                if !s.stopped {
-                    s.all.push(&buffer[..n]);
+                if !s.unseen {
                     s.fresh.extend_from_slice(&buffer[..n]);
                 }
             });
-            let full = |s: &mut State| s.fresh.len() > AHEAD && !s.stopped;
+            let full = |s: &mut State| s.fresh.len() > AHEAD && !s.stopped && !s.unseen;
             drop(
                 self.room
                     .wait_while(self.lock(), full)
@@ -282,130 +433,54 @@ fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
 }
 
 /// A command under way. Dropping it stops the command.
-struct Job {
+struct Run {
     shared: Arc<Shared>,
-    limit: Duration,
-    timeout: rt::Sleep,
-    timed_out: bool,
     /// The command is done; its output has until then.
     grace: Option<rt::Sleep>,
-    /// The start of a character cut by a read.
-    partial: Vec<u8>,
-    /// What is left to report once all output is.
-    result: Option<ToolResult>,
 }
 
-impl fmt::Debug for Job {
+impl fmt::Debug for Run {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Job").finish_non_exhaustive()
+        f.debug_struct("Run").finish_non_exhaustive()
     }
 }
 
-impl Job {
-    fn start(command: Command, limit: Duration) -> Self {
-        let shared = Arc::<Shared>::default();
-        let job = Arc::clone(&shared);
+impl Run {
+    fn start(command: Command, log: Log) -> Self {
+        let shared = Arc::new(Shared {
+            log: Mutex::new(log),
+            ..Shared::default()
+        });
+        let run = Arc::clone(&shared);
         let started = spawn("command", move || {
-            let exit = job.run(command);
-            job.update(|s| s.exit = Some(exit));
+            let exit = run.run(command);
+            run.update(|s| s.exit = Some(exit));
         });
         if let Err(e) = started {
             shared.update(|s| s.exit = Some(Err(e)));
         }
         Self {
             shared,
-            limit,
-            timeout: rt::sleep(limit),
-            timed_out: false,
             grace: None,
-            partial: Vec::new(),
-            result: None,
         }
     }
 
-    /// `fresh` as text; a character it ends in the middle of waits for the
-    /// rest.
-    fn text(&mut self, fresh: Vec<u8>) -> String {
-        let mut text = std::mem::take(&mut self.partial);
-        if text.is_empty() {
-            text = fresh;
-        } else {
-            text.extend(fresh);
-        }
-        if let Err(e) = str::from_utf8(&text)
-            && e.error_len().is_none()
-        {
-            self.partial = text.split_off(e.valid_up_to());
-        }
-        String::from_utf8_lossy_owned(text)
-    }
-
-    /// How it ended, as the model reads it; and a line for the user if it
-    /// did not end well.
-    fn finish(&self, all: Ends, exit: &io::Result<ExitStatus>) -> (ToolResult, Option<String>) {
-        let note = match exit {
-            _ if self.timed_out => Some(format!("stopped after {} s", self.limit.as_secs())),
-            Ok(status) if status.success() => None,
-            Ok(status) => Some(status.to_string()),
-            Err(e) => Some(format!("could not run it: {e}")),
-        };
-        let mut text = all.text();
-        let Some(note) = note else {
-            if text.trim().is_empty() {
-                "(no output)".clone_into(&mut text);
-            }
-            return (ToolResult::ok(text), None);
-        };
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        let note = format!("[{note}]");
-        text.push_str(&note);
-        (ToolResult::error(text), Some(note))
-    }
-}
-
-impl Running for Job {
-    fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Progress> {
-        if let Some(result) = self.result.take() {
-            return Poll::Ready(Progress::Done(result));
-        }
-        if !self.timed_out && poll(&mut self.timeout, cx) {
-            self.timed_out = true;
-            self.shared.stop();
-        }
-        let shared = Arc::clone(&self.shared);
-        let mut state = shared.lock();
+    /// Its end, once the output is complete too, and taken.
+    fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<ExitStatus>> {
+        let mut state = self.shared.lock();
         if !state.fresh.is_empty() {
-            let fresh = std::mem::take(&mut state.fresh);
-            drop(state);
-            shared.room.notify_all();
-            // More may have come by now, and nobody would say so.
+            // It came just now, and nobody would say so.
             cx.waker().wake_by_ref();
-            let text = self.text(fresh);
-            return if text.is_empty() {
-                Poll::Pending
-            } else {
-                Poll::Ready(Progress::Output(text))
-            };
+            return Poll::Pending;
         }
         if state.exit.is_some() {
             let grace = self.grace.get_or_insert_with(|| rt::sleep(GRACE));
-            if state.eof || self.timed_out || matches!(state.exit, Some(Err(_))) || poll(grace, cx)
+            let whole = state.eof || matches!(state.exit, Some(Err(_)));
+            if (whole || poll(grace, cx))
+                && let Some(exit) = state.exit.take()
             {
                 state.stopped = true;
-                let all = std::mem::take(&mut state.all);
-                if let Some(exit) = state.exit.take() {
-                    drop(state);
-                    let (result, note) = self.finish(all, &exit);
-                    return match note {
-                        None => Poll::Ready(Progress::Done(result)),
-                        Some(note) => {
-                            self.result = Some(result);
-                            Poll::Ready(Progress::Output(format!("\n{note}\n")))
-                        }
-                    };
-                }
+                return Poll::Ready(exit);
             }
         }
         state.waker = Some(cx.waker().clone());
@@ -417,243 +492,166 @@ fn poll(sleep: &mut rt::Sleep, cx: &mut Context<'_>) -> bool {
     std::pin::Pin::new(sleep).poll(cx).is_ready()
 }
 
-impl Drop for Job {
+impl Drop for Run {
     fn drop(&mut self) {
         self.shared.stop();
     }
 }
 
-#[cfg(unix)]
-mod os {
-    use super::{Child, Command, io};
-    use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
-    use std::os::unix::process::CommandExt as _;
+/// A command the model waits for. Dropping it stops the command.
+#[derive(Debug)]
+struct Job {
+    /// Until it goes to the background.
+    run: Option<Run>,
+    name: String,
+    background: Arc<Background>,
+    /// Seconds until it does.
+    limit: u64,
+    timeout: rt::Sleep,
+    late: bool,
+    /// It was late, and there was no place for it.
+    stopped: bool,
+    /// The start of a character cut by a read.
+    partial: Vec<u8>,
+    /// Its id, and its place in the background: it goes there with the answer
+    /// (without one, nobody would know of it).
+    place: Option<(u32, Arc<()>)>,
+    /// What is left to report once all output is.
+    result: Option<ToolResult>,
+}
 
-    /// A session of its own: no terminal to ask or to get signals from.
-    pub(super) fn detach(command: &mut Command) {
-        // SAFETY: both are async-signal-safe system calls.
-        unsafe {
-            command.pre_exec(|| {
-                process::setsid()?;
-                // It must not outlive us, however we end. (The thread that
-                // starts it, which this is about, waits for its end.)
-                #[cfg(target_os = "linux")]
-                process::set_parent_process_death_signal(Some(Signal::KILL))?;
-                Ok(())
-            });
+impl Job {
+    /// `fresh` as text; a character it ends in the middle of waits for the
+    /// rest.
+    fn text(&mut self, fresh: Vec<u8>) -> String {
+        let mut text = std::mem::take(&mut self.partial);
+        if text.is_empty() {
+            text = fresh;
+        } else {
+            text.extend(fresh);
         }
+        self.partial = text.split_off(text.len() - log::unfinished(&text));
+        String::from_utf8_lossy_owned(text)
     }
 
-    /// Wait for its end without reaping it.
-    pub(super) fn wait(child: &mut Child) -> io::Result<()> {
-        let id = Pid::from_child(child);
-        loop {
-            match process::waitid(
-                WaitId::Pid(id),
-                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-            ) {
-                Err(rustix::io::Errno::INTR) => {}
-                r => return r.map(drop).map_err(Into::into),
+    /// The timeout is over: send it to the background, or stop it if that is
+    /// full. What to show of it, if it goes on.
+    fn outlast(&mut self) -> Option<String> {
+        let shared = Arc::clone(&self.run.as_ref()?.shared);
+        let mut state = shared.lock();
+        // It has yet to start, or it just ended: we are woken for either.
+        let group = state.group.as_mut()?;
+        let Some(place) = self.background.place() else {
+            drop(state);
+            self.stopped = true;
+            shared.stop();
+            return None;
+        };
+        group.outlast_nobody();
+        let id = group.id();
+        state.unseen = true;
+        let fresh = std::mem::take(&mut state.fresh);
+        drop(state);
+        shared.room.notify_all();
+        let (text, whereabouts) = {
+            let mut log = shared.log();
+            log.save();
+            let place = log.whereabouts();
+            (std::mem::take(&mut log.ends).text(""), place)
+        };
+        let note = format!(
+            "[still running after {} s; it goes on in the background as process {id}{whereabouts}; \
+             to stop it: {}]",
+            self.limit,
+            Group::how_to_stop(id)
+        );
+        self.place = Some((id, place));
+        self.result = Some(ToolResult::ok(noted(text, &note)));
+        Some(format!("{}\n{note}\n", self.text(fresh)))
+    }
+
+    /// How it ended, as the model reads it; and a line for the user if it
+    /// did not end well.
+    fn finish(&self, log: Log, exit: &io::Result<ExitStatus>) -> (ToolResult, Option<String>) {
+        let note = match exit {
+            _ if self.stopped => Some(format!(
+                "stopped after {} s: {MOST} commands are in the background already",
+                self.limit
+            )),
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(status.to_string()),
+            Err(e) => Some(format!("could not run it: {e}")),
+        };
+        let mut text = log.text();
+        let Some(note) = note else {
+            if text.trim().is_empty() {
+                "(no output)".clone_into(&mut text);
             }
-        }
-    }
-
-    /// Kill the session's processes (those that did not leave its group).
-    pub(super) fn kill(pid: u32) {
-        if let Some(pid) = Pid::from_raw(pid.cast_signed()) {
-            let _ = process::kill_process_group(pid, Signal::KILL);
-        }
+            return (ToolResult::ok(text), None);
+        };
+        let note = format!("[{note}]");
+        (ToolResult::error(noted(text, &note)), Some(note))
     }
 }
 
-#[cfg(windows)]
-mod os {
-    use super::{Child, Command, Stdio, io};
-    use std::os::windows::process::CommandExt as _;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    pub(super) fn detach(command: &mut Command) {
-        command.creation_flags(CREATE_NO_WINDOW);
+/// `text`, and `note` on a line of its own.
+fn noted(mut text: String, note: &str) -> String {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
+    text.push_str(note);
+    text
+}
 
-    /// (Its id stays its own while we hold a handle on it.)
-    pub(super) fn wait(child: &mut Child) -> io::Result<()> {
-        child.wait().map(drop)
-    }
-
-    /// Kill the process and all its descendants.
-    #[expect(clippy::disallowed_methods, reason = "what the OS has for it")]
-    pub(super) fn kill(pid: u32) {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+impl Running for Job {
+    fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Progress> {
+        if let Some(result) = self.result.take() {
+            if let Some((id, place)) = self.place.take()
+                && let Some(run) = self.run.take()
+            {
+                self.background.add(Left {
+                    run,
+                    id,
+                    name: std::mem::take(&mut self.name),
+                    _place: place,
+                });
+            }
+            return Poll::Ready(Progress::Done(result));
+        }
+        self.late = self.late || poll(&mut self.timeout, cx);
+        if self.late
+            && !self.stopped
+            && let Some(shown) = self.outlast()
+        {
+            return Poll::Ready(Progress::Output(shown));
+        }
+        let Some(run) = &mut self.run else {
+            return Poll::Pending;
+        };
+        let fresh = std::mem::take(&mut run.shared.lock().fresh);
+        if !fresh.is_empty() {
+            run.shared.room.notify_all();
+            let text = self.text(fresh);
+            if !text.is_empty() {
+                return Poll::Ready(Progress::Output(text));
+            }
+        }
+        let Some(run) = &mut self.run else {
+            return Poll::Pending;
+        };
+        let exit = std::task::ready!(run.poll_end(cx));
+        let log = run.shared.take_log();
+        let (result, note) = self.finish(log, &exit);
+        match note {
+            None => Poll::Ready(Progress::Done(result)),
+            Some(note) => {
+                self.result = Some(result);
+                Poll::Ready(Progress::Output(format!("\n{note}\n")))
+            }
+        }
     }
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-
-    /// Run `script`: what was shown, and the answer.
-    fn run(input: &str) -> (String, ToolResult) {
-        let mut job = Shell::new(None).start(input);
-        let mut shown = String::new();
-        rt::run(std::future::poll_fn(|cx| {
-            loop {
-                match std::task::ready!(job.poll_progress(cx)) {
-                    Progress::Output(text) => shown.push_str(&text),
-                    Progress::Done(result) => return Poll::Ready((shown.clone(), result)),
-                }
-            }
-        }))
-    }
-
-    fn script(script: &str) -> (String, ToolResult) {
-        run(&format!("{{\"command\":{}}}", json::encode(script)))
-    }
-
-    #[test]
-    fn output_and_status() {
-        let (shown, result) = script("echo out; echo err >&2; printf '\u{4e16}'");
-        assert_eq!(shown, "out\nerr\n\u{4e16}");
-        assert_eq!(result, ToolResult::ok(shown));
-        assert_eq!(script("true").1, ToolResult::ok("(no output)"));
-        let (shown, result) = script("echo oh; exit 3");
-        assert_eq!(result, ToolResult::error("oh\n[exit status: 3]"));
-        assert_eq!(shown, "oh\n\n[exit status: 3]\n");
-        assert!(run("{\"cmd\":1}").1.is_error);
-    }
-
-    #[test]
-    fn no_terminal_and_no_input() {
-        let (_, result) = script("cat; test -t 1 || echo piped; (: </dev/tty) 2>&- || echo none");
-        assert_eq!(result, ToolResult::ok("piped\nnone\n"));
-    }
-
-    /// A session's commands run in its place, not in the hub's.
-    #[test]
-    fn a_place_of_its_own() {
-        let var = |name: &str, value: &str| proto::Var {
-            name: name.into(),
-            value: value.into(),
-        };
-        let place = proto::Open {
-            version: proto::VERSION,
-            cwd: "/".into(),
-            env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
-        };
-        let script = r#"{"command":"pwd; echo $MINE; echo ${CARGO_PKG_NAME-none}"}"#;
-        let mut job = Shell::new(Some(place)).start(script);
-        let result = loop {
-            if let Progress::Done(r) = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx))) {
-                break r;
-            }
-        };
-        assert_eq!(result, ToolResult::ok("/\nyes\nnone\n"));
-    }
-
-    #[test]
-    fn long_output_loses_its_middle() {
-        let (shown, result) = script("seq 1 200000");
-        let all: Vec<String> = (1..=200_000).map(|n| n.to_string()).collect();
-        let all = format!("{}\n", all.join("\n"));
-        assert_eq!(shown, all, "all of it is shown, in order");
-        let [llm::Part::Text(text)] = &result.content[..] else {
-            panic!("{result:?}");
-        };
-        let (head, rest) = text.split_once("\n[\u{2026} ").expect("a cut");
-        let (cut, tail) = rest
-            .split_once(" bytes left out \u{2026}]\n")
-            .expect("how much");
-        assert!(all.starts_with(head) && all.ends_with(tail));
-        let cut: usize = cut.parse().expect("a number");
-        assert_eq!(head.len() + cut + tail.len(), all.len());
-        assert_eq!((head.len(), tail.len()), (KEEP, KEEP));
-    }
-
-    /// Whether a process still runs (a zombie does not).
-    #[expect(clippy::disallowed_methods, reason = "real processes")]
-    fn alive(pid: &str) -> bool {
-        let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
-        let stat = ps.expect("ps").stdout;
-        !stat.trim_ascii().is_empty() && !stat.trim_ascii().starts_with(b"Z")
-    }
-
-    #[expect(clippy::disallowed_methods, reason = "real processes in real time")]
-    fn gone(pid: &str) {
-        let start = Instant::now();
-        while alive(pid) {
-            assert!(start.elapsed() < Duration::from_secs(10), "{pid} goes on");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn a_timeout_stops_the_whole_tree() {
-        let (shown, result) = run(r#"{"command":"sleep 99 & echo $!; wait","timeout":1}"#);
-        assert!(
-            result.is_error && shown.ends_with("\n[stopped after 1 s]\n"),
-            "{shown}"
-        );
-        gone(shown.lines().next().expect("a pid"));
-    }
-
-    #[test]
-    #[expect(clippy::disallowed_methods, reason = "real processes in real time")]
-    fn what_it_leaves_running_does_not_hold_it_up() {
-        let start = Instant::now();
-        let (_, result) = script("sleep 7 & echo $!");
-        assert!(start.elapsed() < Duration::from_secs(5), "waited for it");
-        let [llm::Part::Text(pid)] = &result.content[..] else {
-            panic!("{result:?}");
-        };
-        assert!(alive(pid.trim()), "it is the user's now");
-        let _ = Command::new("kill").arg(pid.trim()).status();
-    }
-
-    #[test]
-    fn dropping_it_stops_the_tree() {
-        let mut job = Shell::new(None).start(r#"{"command":"sleep 99 & echo $!; wait"}"#);
-        let first = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx)));
-        let Progress::Output(pid) = first else {
-            panic!("{first:?}");
-        };
-        assert!(alive(pid.trim()));
-        drop(job);
-        gone(pid.trim());
-    }
-
-    #[test]
-    fn a_flood_is_held_back() {
-        let mut job = Job::start(Shell::new(None).command("yes"), Duration::from_secs(60));
-        let first = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx)));
-        assert!(matches!(first, Progress::Output(_)));
-        #[expect(clippy::disallowed_methods, reason = "real processes in real time")]
-        thread::sleep(Duration::from_millis(50));
-        let state = job.shared.lock();
-        assert!(state.fresh.len() <= AHEAD + PIECE, "{}", state.fresh.len());
-        assert!(state.all.head.len() + state.all.tail.len() <= 2 * KEEP);
-    }
-
-    #[test]
-    fn ends_keep_the_ends() {
-        bolero::check!().with_type::<Vec<u16>>().for_each(|sizes| {
-            let (mut ends, mut all) = (Ends::default(), Vec::new());
-            for &n in sizes.iter().take(12) {
-                let from = all.len();
-                all.extend((from..from + usize::from(n)).map(|i| (i % 251) as u8));
-                ends.push(&all[from..]);
-            }
-            let tail: Vec<u8> = ends.tail.iter().copied().collect();
-            assert!(all.starts_with(&ends.head) && all.ends_with(&tail));
-            assert_eq!(ends.head.len() + ends.cut + tail.len(), all.len());
-            assert_eq!(ends.head.len(), all.len().min(KEEP));
-            assert_eq!(tail.len(), (all.len() - ends.head.len()).min(KEEP));
-        });
-    }
-}
+#[expect(clippy::disallowed_methods, reason = "real processes, files and times")]
+mod tests;

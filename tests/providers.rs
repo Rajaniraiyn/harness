@@ -489,7 +489,7 @@ fn a_session_at_the_terminal() {
 #[ignore = "needs emulate: mise run e2e"]
 fn terminals_share_a_hub() {
     let tools = ["bash", "sh"].map(|shell| {
-        let run = r#"{"command":"echo at $PWD with $MARK; sleep 2; echo slept"}"#;
+        let run = r#"{"command":"echo at $PWD with $MARK; ps -o comm=,args= -p $PPID; sleep 2; echo slept"}"#;
         format!(
             r#"{{"id":"{shell}","match":{{"tool":"{shell}","hasToolResult":false}},
                 "reply":[{{"type":"tool_call","name":"{shell}","arguments":{run}}}]}}"#
@@ -533,6 +533,16 @@ fn terminals_share_a_hub() {
     let dir = server.dir.canonicalize().expect("its path");
     assert!(shown.contains("slept"), "{shown}");
     assert!(shown.contains(&*dir.to_string_lossy()), "{shown}");
+    // `pkill harness`, also with `-f`, is not to mean the hub.
+    #[cfg(target_os = "linux")]
+    {
+        let hub = shown.lines().find(|l| l.contains(" --hub"));
+        let hub = hub.expect("what the hub is called");
+        assert!(
+            hub.contains("agent-hub") && !hub.contains("harness"),
+            "{hub}"
+        );
+    }
     third.wait("\u{2500}\u{2500}");
     third.type_in(b"\x04");
     assert_eq!(third.end(), Some(0));
