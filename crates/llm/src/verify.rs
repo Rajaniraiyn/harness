@@ -561,6 +561,25 @@ mod tests {
     }
 
     #[test]
+    fn who_takes_an_effort() {
+        let claude = Provider::anthropic("k").protocol;
+        for (model, efforts) in [
+            ("claude-opus-5-6", 5),
+            ("claude-opus-5", 5),
+            ("claude-opus-4-7", 5),
+            ("claude-opus-4-6", 4),
+            ("claude-opus-4-5-20251101", 0),
+            ("claude-sonnet-4-20250514", 0),
+            // Not version 7.
+            ("claude-3-7-sonnet-20250219", 0),
+            ("claude-3-haiku-20240307", 0),
+            ("another", 0),
+        ] {
+            assert_eq!(claude.efforts(model).len(), efforts, "{model}");
+        }
+    }
+
+    #[test]
     fn append_only() {
         check!()
             .with_type::<Vec<Step>>()

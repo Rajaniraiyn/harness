@@ -213,8 +213,13 @@ fn write_messages(messages: &[Message], to: &Provider, w: &mut Writer) {
 /// such options.
 fn efforts(model: &str) -> &'static [&'static str] {
     let version = |rest: &str| {
-        // claude-<family>-<major>[-<minor>…]; older ids put the number first.
-        let mut parts = rest.split('-').skip(1).map(|p| p.parse::<u32>().ok());
+        // claude-<family>-<major>[-<minor>…]; older ids, claude-3-7-sonnet,
+        // put the number first.
+        let (family, rest) = rest.split_once('-')?;
+        if family.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut parts = rest.split('-').map(|p| p.parse::<u32>().ok());
         Some((parts.next()??, parts.next().flatten()))
     };
     match model.strip_prefix("claude-").and_then(version) {

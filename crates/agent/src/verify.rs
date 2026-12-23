@@ -419,6 +419,65 @@ fn turns() {
     check.with_type::<Input>().for_each(prop_turns);
 }
 
+/// Runs `test` once for every way to answer what it asks: `pick(n)` is each
+/// of `0..n` in turn. How often that was.
+fn every(mut test: impl FnMut(&mut dyn FnMut(usize) -> usize)) -> usize {
+    // What was picked, of how many.
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    let mut runs = 0;
+    loop {
+        let mut at = 0;
+        test(&mut |n| {
+            if at == path.len() {
+                path.push((0, n));
+            }
+            assert_eq!(path[at].1, n, "it asks the same again");
+            at += 1;
+            path[at - 1].0
+        });
+        assert_eq!(at, path.len(), "it asks the same again");
+        runs += 1;
+        // The last one that is not through goes on.
+        while path.pop_if(|(k, n)| *k + 1 == *n).is_some() {}
+        match path.last_mut() {
+            Some((k, _)) => *k += 1,
+            None => return runs,
+        }
+    }
+}
+
+/// Not a sample: every conversation of two turns with up to three answers of
+/// each kind, stopped, steered or summed up at every point that differs.
+#[test]
+fn every_small_conversation() {
+    // Under Miri one in a few hundred.
+    let mut nth = 0_u32;
+    let runs = every(|pick| {
+        let claude = pick(2) == 0;
+        // The first also decides whether the model's window is small.
+        let luck = [vec![0], vec![1, 2], vec![3, 0, 1]][pick(3)].clone();
+        let answers = (0..pick(4)).map(|_| match pick(7) {
+            0 => Answer::Refuse,
+            1 => Answer::Status(true, 12),
+            2 => Answer::Status(false, 0),
+            3 => Answer::Reply(vec!["a".into()], vec![], 3, None),
+            4 => Answer::Reply(vec!["b".into()], vec![3, 1], 3, None),
+            5 => Answer::Reply(vec![], vec![0, 3], 1, None),
+            _ => Answer::Reply(vec!["cut".into()], vec![3], 3, Some(300)),
+        });
+        let answers = answers.collect();
+        // (See `prop_turns`: not stopped, steered at once and late, stopped
+        // early and late, summed up.)
+        let turn = |k| [510, 508, 5 * 512 + 508, 2, 9, 511][k];
+        let turns = vec![turn(pick(6)), turn(pick(6))];
+        nth += 1;
+        if !cfg!(miri) || nth.is_multiple_of(977) {
+            prop_turns(&(claude, answers, luck, turns));
+        }
+    });
+    assert_eq!(runs, 2 * 3 * (1 + 7 + 49 + 343) * 36);
+}
+
 #[test]
 fn retries_give_up() {
     for claude in [true, false] {
