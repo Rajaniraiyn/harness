@@ -67,6 +67,7 @@ pub fn spawn_thread(
 #[cfg(all(test, not(loom)))]
 mod tests {
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no signal masks")]
     fn workers_do_not_take_the_process_signals() {
         fn blocked() -> [bool; 3] {
             // SAFETY: an all-zero sigset is a valid value to initialise.
