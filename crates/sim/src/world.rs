@@ -172,7 +172,7 @@ pub fn run_session(session: &Session, record: bool) -> Report {
             tools: vec![Box::new(SimTool { log: tools.clone() })],
         })
     };
-    let hub = hub::Hub::new(client, false, Box::new(prepare));
+    let hub = hub::Hub::new(client, false, None, Box::new(prepare));
     let (ours, theirs) = proto::pipe();
     let conn = |pipe, name: &str| Box::new(SimConn::new(pipe, Rng::derive(seed, name)));
     let theirs = conn(theirs, "hub");

@@ -11,6 +11,7 @@ use llm::{Message, Part, Provider, Reply, Stop};
 use proto::{Change, Event, Usage};
 
 use crate::host::{World, failed, send};
+use crate::keep::{Keeper, Loaded, texts};
 use crate::models::Models;
 use crate::sub;
 
@@ -91,6 +92,8 @@ pub(crate) struct Chat {
     ended: Option<rt::Instant>,
     /// See [`Config::compact`].
     compact: u64,
+    /// Writes it down, where there is a place for that.
+    pub(crate) keeper: Option<Keeper>,
 }
 
 impl fmt::Debug for Chat {
@@ -132,12 +135,69 @@ impl Chat {
             aside: Usage::default(),
             ended: None,
             compact: config.compact,
+            keeper: None,
         };
         if let Some(model) = &config.model {
             // (Without a provider there is no model, and the user hears it.)
             let _ = chat.select(model, true);
         }
         chat
+    }
+
+    /// Go on with this conversation, with the model it was had with if there
+    /// still is a provider for it.
+    pub(crate) fn resume(&mut self, loaded: Loaded) -> Result<(), String> {
+        if let Some((name, effort)) = loaded.model
+            && self.select(&name, true).is_ok()
+            && let Some(agent) = &mut self.agent
+        {
+            let model = agent.model().clone();
+            agent.set_model(agent::Model { effort, ..model });
+        }
+        let Some(agent) = &mut self.agent else {
+            return Err(self.no_model());
+        };
+        let turn = |&at: &usize| {
+            let texts: Vec<&str> = texts(&loaded.log[at]).collect();
+            (at, texts.join("\n"))
+        };
+        self.turns = loaded.turns.iter().map(turn).collect();
+        *agent = Agent::resume(agent.model().clone(), loaded.config, loaded.log);
+        self.begin = agent.log().len();
+        self.keeper = Some(loaded.keeper);
+        // (What it took is only known of what is left.)
+        self.aside.more = true;
+        Ok(())
+    }
+
+    /// What it is called on disk.
+    pub(crate) fn saved(&self) -> Option<store::Id> {
+        self.keeper.as_ref().and_then(Keeper::id)
+    }
+
+    /// Whether something was said that is not written down.
+    pub(crate) fn is_unsaved(&self) -> bool {
+        self.keeper.is_some() && self.agent.as_ref().is_some_and(Agent::is_fresh)
+    }
+
+    /// Write down what is new; or why that failed: then nothing is any more.
+    pub(crate) fn save(&mut self, title: &str) -> Result<(), String> {
+        let (Some(agent), Some(keeper)) = (&mut self.agent, &mut self.keeper) else {
+            return Ok(());
+        };
+        let model = agent.model();
+        let name = format!("{}/{}", model.provider.name, model.id);
+        let model = (name, model.effort.clone());
+        let turns = &self.turns;
+        let begins = |at| turns.binary_search_by_key(&at, |(at, _)| *at).is_ok();
+        let saved = keeper.save(agent, model, title, begins);
+        if cfg!(debug_assertions) && saved.is_ok() {
+            keeper.check(agent);
+        }
+        saved.map_err(|e| {
+            self.keeper = None;
+            e.to_string()
+        })
     }
 
     /// Who answers, and how.
@@ -377,6 +437,9 @@ impl Chat {
         if let Some(agent) = &mut self.agent {
             agent.clear();
         }
+        if let Some(keeper) = &mut self.keeper {
+            keeper.clear();
+        }
     }
 
     /// What each turn of the conversation began with.
@@ -404,6 +467,7 @@ impl Chat {
             begin: self.begin,
             turns: self.turns.clone(),
             compact: self.compact,
+            keeper: self.keeper.as_ref().map(Keeper::fork),
             config: self.config.clone(),
             ..Self::new(Config::default(), self.world.client.clone(), tools, subs)
         };
@@ -575,7 +639,7 @@ impl Chat {
     }
 
     /// What a call to tool `name` is about, for the user.
-    fn title(&self, name: &str, input: &str) -> String {
+    pub(crate) fn title(&self, name: &str, input: &str) -> String {
         if name == sub::NAME {
             return sub::title(input);
         }
@@ -631,7 +695,7 @@ pub(crate) fn sum(a: Usage, b: Usage) -> Usage {
     }
 }
 
-fn add(total: &mut Usage, usage: llm::Usage) {
+pub(crate) fn add(total: &mut Usage, usage: llm::Usage) {
     total.input += usage.input;
     total.cached += usage.cached;
     total.output += usage.output;
@@ -640,7 +704,7 @@ fn add(total: &mut Usage, usage: llm::Usage) {
 }
 
 /// Bytes of text.
-fn size(part: &Part) -> usize {
+pub(crate) fn size(part: &Part) -> usize {
     match part {
         Part::Text(text) => text.len(),
         _ => 0,

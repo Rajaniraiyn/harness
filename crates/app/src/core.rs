@@ -95,7 +95,11 @@ impl Core {
     /// What the hub says next; [`heard`](Self::heard) takes it in. Also
     /// sends what was asked.
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Tell>> {
-        let lost = || io::Error::other("the background process is gone, and the session with it");
+        let lost = || {
+            io::Error::other(
+                "the background process is gone: /resume in a new one goes on with the session",
+            )
+        };
         // Should this fail, reading says more.
         let _ = self.link.poll_flush(cx);
         match std::task::ready!(self.link.poll_next(cx)) {

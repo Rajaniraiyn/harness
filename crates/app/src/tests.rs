@@ -19,7 +19,9 @@ use rt::sim::Sim;
 
 use crate::testing::{MemFs, ScriptTerm, Seen};
 use crate::{Caps, run};
-use hub::{Config, Hub, Setup};
+use hub::{Config, Hub, Keep, Setup};
+use store::Store;
+use store::testing::{Memory, Op};
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -194,13 +196,17 @@ fn client(server: &Arc<Server>) -> net::Client {
 
 /// A hub whose sessions get `config`.
 fn hub(server: &Arc<Server>, config: Config, background: bool) -> Hub {
+    hub_on(None, server, config, background)
+}
+
+fn hub_on(keep: Option<Keep>, server: &Arc<Server>, config: Config, background: bool) -> Hub {
     let prepare = move |_: proto::Open| {
         Ok(Setup {
             config: config.clone(),
             tools: vec![Box::new(Count::default())],
         })
     };
-    Hub::new(client(server), background, Box::new(prepare))
+    Hub::new(client(server), background, keep, Box::new(prepare))
 }
 
 /// A front end of `hub` at `term`.
@@ -728,6 +734,143 @@ fn two_terminals(
 }
 
 const LONG: &str = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
+
+/// [`session`] on a hub of its own that keeps sessions on `disk`.
+fn kept(disk: &Memory, seed: u64, term: ScriptTerm, server: &Arc<Server>, config: Config) -> Ran {
+    let record = term.seen();
+    let sim = Sim::new(seed).time_limit(Duration::from_secs(3600));
+    // (Another process, another day.)
+    let status = sim.block_on(async {
+        rt::sleep(Duration::from_hours(48) * seed as u32 / 100).await;
+        let keep = Keep {
+            store: Store::new(Arc::new(disk.clone())),
+            clock: || rt::now().since_origin(),
+        };
+        let hub = hub_on(Some(keep), server, config, false);
+        run(caps(term, &Arc::default(), &hub), None).await
+    });
+    assert!(sim.panicked().is_empty(), "a task panicked");
+    Ran {
+        status: status.unwrap(),
+        seen: record,
+        fs: Arc::default(),
+    }
+}
+
+/// The hub is gone, and the session goes on: the model reads what it did,
+/// the user sees what they saw.
+#[test]
+fn a_session_goes_on_from_disk() {
+    let sec = Duration::from_secs(1);
+    let disk = Memory::default();
+    let server = Server::with([
+        calls(&[r#"{"to":2}"#, r#"{"to":0}"#]),
+        text("two it is"),
+        text("fine"),
+    ]);
+    let term = ScriptTerm::new(90, 30)
+        .bytes(MS, b"/model gpt-a\r")
+        .typed(sec, "count to two\r")
+        .bytes(3 * sec, b"\x04");
+    let _ = kept(&disk, 1, term, &server, config());
+    let [(_, name, _)] = &disk.files()[..] else {
+        panic!("one file");
+    };
+    let id = name
+        .trim_end_matches(".jsonl")
+        .rsplit('-')
+        .next()
+        .unwrap()
+        .to_owned();
+    let term = ScriptTerm::new(90, 40)
+        .bytes(MS, b"/resume\r")
+        .bytes(sec, b"\r")
+        .typed(sec, "and on\r")
+        .bytes(sec, b"/rewind 1\r")
+        .bytes(sec, b"\x15")
+        .typed(sec, "anew\r")
+        .bytes(sec, b"/resume nope\r")
+        .bytes(sec, b"\x04");
+    let r = kept(&disk, 2, term, &server, config());
+    assert!(r.showed("ago") && !r.has(&id), "{:?}", r.lines());
+    for want in [
+        "> count to two",
+        "count {",
+        "two it is",
+        "> and on",
+        "no session nope",
+    ] {
+        assert!(r.has(want), "{want}: {:?}", r.lines());
+    }
+    let asked = server.asked.lock().unwrap();
+    let users: Vec<_> = asked.iter().map(|a| a.1.users.join("|")).collect();
+    assert_eq!(users[2..], ["count to two|and on", "anew"]);
+    assert!(asked.iter().all(|a| a.1.model == "gpt-a"));
+    // The way not taken is still there.
+    let [(_, _, bytes)] = &disk.files()[..] else {
+        panic!("still one file");
+    };
+    assert!(str::from_utf8(bytes).unwrap().contains("and on"));
+}
+
+/// A long one goes on from its summary, which says where the rest is; and a
+/// fork from the file of the other.
+#[test]
+fn a_fork_of_a_summary_goes_on_from_disk() {
+    let sec = Duration::from_secs(1);
+    let disk = Memory::default();
+    let server = Server::with(["one", "THE GIST", "two", "three"].map(cached));
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, "first\r")
+        .bytes(sec, b"/compact\r")
+        .typed(sec, "second\r")
+        .bytes(sec, b"/fork\r")
+        .typed(sec, "third\r")
+        .bytes(sec, b"\x04");
+    let _ = kept(&disk, 1, term, &server, config());
+    let files = disk.files();
+    assert_eq!(files.len(), 2);
+    let forked = files
+        .iter()
+        .find(|f| str::from_utf8(&f.2).unwrap().contains("third"));
+    let id = forked.unwrap().1.trim_end_matches(".jsonl").to_owned();
+    let term = ScriptTerm::new(90, 40)
+        .bytes(MS, format!("/resume {id}\r").as_bytes())
+        .typed(sec, "fourth\r")
+        .bytes(sec, b"\x04");
+    let r = kept(&disk, 2, term, &server, config());
+    let asked = server.asked.lock().unwrap();
+    let users = &asked.last().unwrap().1.users;
+    assert!(
+        users[0].contains("THE GIST") && users[0].contains(".jsonl"),
+        "{users:?}"
+    );
+    assert_eq!(users[1..], ["second", "third", "fourth"]);
+    for want in ["> first", "one", "compacted", "> second", "> third"] {
+        assert!(r.has(want), "{want}: {:?}", r.lines());
+    }
+}
+
+/// The conversation goes on, and the user hears that it is not saved.
+#[test]
+fn a_full_disk_is_said_once() {
+    let sec = Duration::from_secs(1);
+    let disk = Memory::default();
+    disk.set_faults(|op| matches!(op, Op::Append(n) if n > 900).then_some(9));
+    let server = Server::with(["one", "two"].map(text));
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, &format!("{}\r", "long ".repeat(300)))
+        .typed(sec, "again\r")
+        .bytes(sec, b"\x04");
+    let r = kept(&disk, 1, term, &server, config());
+    let said = r
+        .lines()
+        .iter()
+        .filter(|l| l.contains("not saved any more"))
+        .count();
+    assert_eq!(said, 1, "{:?}", r.lines());
+    assert!(r.has("two"));
+}
 
 /// Leaving during a reply asks; it goes on in the background, and whoever
 /// resumes the session sees all of it, and can go on with it.

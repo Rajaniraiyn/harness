@@ -100,7 +100,25 @@ costs little, and
 * The hub is `agent-hub` in lists of processes, so that `pkill harness` does not
   end it by accident (on macOS it does; there only `pkill -f` passes it by).
 * The hub leaves 10 seconds after the last terminal, once nothing runs.
-  Sessions are not saved: what nobody came back for by then is gone.
+
+### Sessions are kept
+
+Every conversation is written down as it goes, a line of JSON for each message,
+in a file that only grows: `~/.local/state/harness/sessions` on Linux,
+`~/Library/Application Support/harness/sessions` on macOS,
+`%LOCALAPPDATA%\harness\sessions` on Windows, readable by you alone. `/resume`
+lists the saved ones after those that run, and goes on where they stopped, also
+after a crash; what you went back from with `/rewind` is still in the file. A
+long conversation comes back from its last summary, and the model is told where
+to search for the rest. Nothing is ever deleted: remove what you do not want
+kept. What commands printed is in there too, and so are secrets they printed.
+A question through a pipe is not kept.
+
+The model can hand a task to another agent: one with a fresh eye, or a copy of
+itself that knows the conversation (cheap, as the provider has that in its
+cache). It sees only the report. Up to eight work side by side, in the same
+directory; the model is told to never have two change the same files, but
+nothing enforces that.
 
 Through a pipe, and on Windows for now, the same hub runs inside the process
 and shares nothing.

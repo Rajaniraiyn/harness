@@ -19,6 +19,7 @@ net = { workspace = true }
 os = { workspace = true }
 proto = { workspace = true }
 rt = { workspace = true }
+store = { workspace = true }
 
 [dev-dependencies]
 llm = { workspace = true, features = ["testing"] }

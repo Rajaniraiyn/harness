@@ -79,8 +79,21 @@ target without an OS, where no dependency could bring them back.
 | a loop of your own, without sessions | `agent::Turn::next` | |
 | another runtime or HTTP client | an `agent::Host` | |
 
-Saved sessions fit between `agent` and `hub`: the log (`Agent::log`) is the whole truth, and requests are
-built from it each time.
+**The log is the truth.** Requests are built from `Agent::log` each time, and
+`hub::keep` writes it down as it grows (`Agent::fresh`): a line for each message
+in the [store](notes/store.md), a line for where a turn begins, for the model,
+and for the instructions and tools, on every byte of which the provider's cache
+and the reasoning of some models depend. Going back only adds a line that says
+so; a fork is a file that begins with a place in another. What comes back is
+read from the end up to the last summary, so its length does not matter, and up
+to 1 MB more for people to look at. In debug builds and the simulator the file
+is read again after every write and must be what the model sees. Should the
+disk fail, the conversation goes on unsaved and says so.
+
+**An agent is a conversation inside a tool call** (`hub::sub`): a `Chat` like
+any other, fresh or a fork of the one that asked, whose events are the call's
+output and whose last reply is its result. It has no agents of its own, and
+dropping the call ends it.
 
 **One hub, many front ends.** A session is a task that owns the conversation
 and one ordered log of what happened (`proto::Event`). Whoever attaches gets
@@ -169,8 +182,8 @@ settles who starts it, and lets a hub that leaves be sure that nobody is on
 the way. The hub is a session of its own (`setsid`), holds no file or
 directory of whoever started it, and leaves by itself. The version of `proto`
 is in the socket's name, so an updated program starts its own hub next to the
-old one. What this costs: a crash of the hub ends every session in it, and
-the HTTP stack's own variables (proxies, certificates) are those of the
+old one. What this costs: a crash of the hub ends every turn in it (the
+conversations are on disk), and the HTTP stack's own variables (proxies, certificates) are those of the
 terminal that started it.
 
 **The shell tool loses no work** (`src/shell.rs`).

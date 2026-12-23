@@ -63,6 +63,8 @@ struct World {
     door: Arc<Mutex<Door>>,
     client: net::Client,
     log: ServerLog,
+    /// It outlives the hubs.
+    disk: store::testing::Memory,
 }
 
 impl World {
@@ -107,7 +109,11 @@ impl World {
                 tools: vec![Box::new(SimTool { log: log.clone() })],
             })
         };
-        let hub = hub::Hub::new(self.client.clone(), true, Box::new(prepare));
+        let keep = hub::Keep {
+            store: store::Store::new(Arc::new(self.disk.clone())),
+            clock: || rt::now().since_origin(),
+        };
+        let hub = hub::Hub::new(self.client.clone(), true, Some(keep), Box::new(prepare));
         let listener = Box::new(SimListener(Arc::clone(&self.door)));
         hub.serve(listener, hub::IDLE).await.expect("a listener");
         crate::lock(&self.door).left = Some(rt::now());
@@ -140,7 +146,7 @@ struct Front {
     link: Link,
     session: SessionId,
     log: Vec<Event>,
-    others: Vec<SessionId>,
+    others: Vec<String>,
     /// One of the others was at work, when last asked.
     work: bool,
     busy: bool,
@@ -213,9 +219,10 @@ impl Front {
                 (self.busy, self.summing) = (false, Summing::No);
             }
             Tell::Sessions { sessions } => {
-                assert!(sessions.iter().all(|s| s.session != self.session));
+                let own = self.session.to_string();
+                assert!(sessions.iter().all(|s| s.name != own));
                 self.work = sessions.iter().any(|s| s.busy);
-                self.others = sessions.iter().map(|s| s.session).collect();
+                self.others = sessions.into_iter().map(|s| s.name).collect();
             }
             Tell::Event {
                 event: Event::Cleared,
@@ -269,6 +276,7 @@ impl Front {
                         let said = |e: &Event| matches!(e, Event::Said { text: t, .. } if text.split('\n').any(|l| l == t));
                         assert!(self.log.iter().any(said), "to what was said");
                     }
+                    Event::Unsaved { .. } => {}
                     Event::Retrying { .. } => assert!(self.busy, "outside a turn"),
                     _ => {
                         assert!(self.busy, "{event:?} outside a turn");
@@ -330,7 +338,7 @@ impl Front {
                 8 => self.link.send(&Ask::Clear),
                 9 | 10 => self.link.send(&Ask::Sessions),
                 11 | 12 if !self.others.is_empty() => {
-                    let session = *rng.pick(&self.others);
+                    let session = rng.pick(&self.others).clone();
                     self.link.send(&Ask::Attach { session });
                 }
                 17 | 18 => self.link.send(&Ask::Compact { focus: None }),
@@ -408,7 +416,9 @@ async fn story(world: World, seed: u64) {
     for front in &stayed {
         let mut late = Front::open(&world, &mut rng).await;
         let session = front.session;
-        late.link.send(&Ask::Attach { session });
+        late.link.send(&Ask::Attach {
+            session: session.to_string(),
+        });
         late.listen(Duration::from_secs(1)).await;
         assert_eq!(late.session, session, "a session that is watched is there");
         assert_eq!(late.log, front.log, "all see the same");
@@ -425,9 +435,11 @@ async fn story(world: World, seed: u64) {
     drop(stayed);
     // (A long reply may come byte by byte, and another after it.)
     rt::sleep(Duration::from_hours(3)).await;
-    let door = crate::lock(&world.door);
-    assert!(!door.open, "a hub nobody needs leaves");
-    let left = door.left.expect("it left");
+    let left = {
+        let door = crate::lock(&world.door);
+        assert!(!door.open, "a hub nobody needs leaves");
+        door.left.expect("it left")
+    };
     if any {
         let after = left.saturating_duration_since(last);
         let slack = Duration::from_millis(100);
@@ -435,6 +447,34 @@ async fn story(world: World, seed: u64) {
             after >= hub::IDLE && (work || after < hub::IDLE + slack),
             "it left after {after:?}"
         );
+    }
+    next_day(&world, &mut rng).await;
+}
+
+/// Another day, and another hub: every conversation goes on from disk.
+async fn next_day(world: &World, rng: &mut Rng) {
+    let mut front = Front::open(world, rng).await;
+    front.link.send(&Ask::Sessions);
+    front.listen(Duration::from_secs(1)).await;
+    for name in std::mem::take(&mut front.others).into_iter().take(4) {
+        let before = front.session;
+        front.link.send(&Ask::Attach { session: name });
+        front.listen(Duration::from_secs(1)).await;
+        assert_ne!(front.session, before, "it is there again");
+        assert!(!front.busy, "what is shown of it ends");
+        if rng.chance(1, 4) {
+            front.link.send(&Ask::Turns);
+            front.listen(Duration::from_secs(1)).await;
+            if !front.turns.is_empty() {
+                let to = rng.below(front.turns.len() as u64);
+                front.link.send(&Ask::Rewind { to });
+            }
+        }
+        let text = format!("say {}", rng.next_u64());
+        front.link.send(&Ask::Say { text });
+        front.listen(Duration::from_secs(30)).await;
+        front.link.send(&Ask::Cancel);
+        front.listen(Duration::from_secs(1)).await;
     }
 }
 
@@ -463,7 +503,16 @@ pub fn run(seed: u64) -> Report {
         door: Arc::default(),
         client,
         log: log.clone(),
+        disk: store::testing::Memory::default(),
     };
+    if seed.is_multiple_of(5) {
+        // A disk that is full now and then.
+        let mut rng = Rng::derive(seed, "disk");
+        world.disk.set_faults(move |op| match op {
+            store::testing::Op::Append(size) if rng.chance(1, 40) => Some(rng.urange(0, size - 1)),
+            _ => None,
+        });
+    }
     let ran = panic::catch_unwind(AssertUnwindSafe(|| sim.block_on(story(world, seed))));
     let mut failures = Vec::new();
     if let Err(p) = ran {

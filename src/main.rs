@@ -17,7 +17,7 @@ mod shell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use config::Args;
 use shell::Shell;
@@ -65,7 +65,8 @@ fn run(prompt: Option<String>) -> Result<u8, String> {
     };
     let (conn, open) = match shared {
         Some(shared) => shared,
-        None => own(&env)?,
+        // (A single answer leaves nothing behind.)
+        None => own(&env, os::Terminal::is_interactive(&term))?,
     };
     let caps = app::Caps {
         term: Box::new(term),
@@ -100,10 +101,10 @@ fn shared(env: &os::Env) -> Option<Way> {
 }
 
 /// A hub of our own: its sessions run where we do.
-fn own(env: &os::Env) -> Result<Way, String> {
+fn own(env: &os::Env, keep: bool) -> Result<Way, String> {
     let system = system(&env.cwd);
     let outputs = outputs(env);
-    let hub = hub(env, false, move |_| {
+    let hub = hub(env, false, keep, move |_| {
         Ok(hub::Setup {
             config: config::config(&variable, system.clone())?,
             tools: vec![Box::new(Shell::new(None, outputs.clone()))],
@@ -113,7 +114,8 @@ fn own(env: &os::Env) -> Result<Way, String> {
     hub.attach(Box::new(theirs));
     let open = proto::Open {
         version: proto::VERSION,
-        ..proto::Open::default()
+        cwd: env.cwd.to_string_lossy().into_owned(),
+        env: Vec::new(),
     };
     Ok((Box::new(ours), open))
 }
@@ -123,7 +125,7 @@ fn serve() -> Result<u8, String> {
     let listener = ipc::inherit().map_err(|e| format!("no socket to serve: {e}"))?;
     let env = term::env();
     let outputs = outputs(&env);
-    let hub = hub(&env, true, move |open| {
+    let hub = hub(&env, true, true, move |open| {
         let var = |name: &str| {
             let found = open.env.iter().find(|v| v.name == name);
             found.map(|v| v.value.clone())
@@ -154,6 +156,7 @@ fn outputs(env: &os::Env) -> Option<PathBuf> {
 fn hub(
     env: &os::Env,
     background: bool,
+    keep: bool,
     prepare: impl Fn(proto::Open) -> Result<hub::Setup, String> + Send + Sync + 'static,
 ) -> Result<hub::Hub, String> {
     let options = net::Client::builder().user_agent(USER_AGENT);
@@ -162,7 +165,18 @@ fn hub(
         options = options.alt_svc_dir(dir);
     }
     let client = options.build().map_err(|e| format!("network: {e}"))?;
-    Ok(hub::Hub::new(client, background, Box::new(prepare)))
+    let dir = env.state_dir.as_deref().filter(|_| keep);
+    let keep = dir.map(|dir| hub::Keep {
+        store: store::Store::new(Arc::new(store::Os::new(dir))),
+        clock: since_epoch,
+    });
+    Ok(hub::Hub::new(client, background, keep, Box::new(prepare)))
+}
+
+#[expect(clippy::disallowed_methods, reason = "main is where the clock is read")]
+fn since_epoch() -> Duration {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap_or_default()
 }
 
 #[expect(

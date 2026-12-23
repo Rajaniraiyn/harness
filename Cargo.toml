@@ -96,6 +96,7 @@ term = { path = "crates/term" }
 app = { path = "crates/app" }
 proto = { path = "crates/proto" }
 hub = { path = "crates/hub" }
+store = { path = "crates/store" }
 ipc = { path = "crates/ipc" }
 
 [package]
@@ -112,6 +113,7 @@ workspace = true
 [dependencies]
 agent = { workspace = true }
 app = { workspace = true }
+store = { workspace = true }
 hub = { workspace = true }
 ipc = { workspace = true }
 json = { workspace = true }

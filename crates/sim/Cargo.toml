@@ -25,4 +25,5 @@ proto = { workspace = true }
 agent = { workspace = true }
 json = { workspace = true }
 llm = { workspace = true, features = ["testing"] }
+store = { workspace = true, features = ["testing"] }
 lexopt = { workspace = true }

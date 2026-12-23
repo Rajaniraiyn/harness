@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::future::{Future as _, poll_fn};
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -11,6 +12,7 @@ use proto::{Ask, Change, Event, Link, Open, SessionId, Tell, Usage};
 
 use crate::Shared;
 use crate::chat::{Chat, Idle, Kept};
+use crate::keep::{self, Loaded};
 use crate::log::Log;
 
 /// Requests taken from one viewer, and events from the turn, before the
@@ -55,6 +57,8 @@ pub(crate) struct Session {
     quit: Option<Link>,
     /// Somebody went on elsewhere, and may come back.
     forked: bool,
+    /// Which viewers go on with a saved session, once it is here.
+    leaving: Vec<(u64, rt::JoinHandle<io::Result<Loaded>>)>,
 }
 
 impl Session {
@@ -78,6 +82,7 @@ impl Session {
             nap: None,
             quit: None,
             forked: false,
+            leaving: Vec::new(),
         };
         session.join(link, from);
         session
@@ -133,6 +138,8 @@ impl Session {
             self.say(proto::NOBODY, news);
         }
         again |= self.advance(cx);
+        self.save();
+        self.leave(cx);
         for i in (0..self.viewers.len()).rev() {
             if let Poll::Ready(Err(_)) = self.viewers[i].link.poll_flush(cx) {
                 self.viewers.swap_remove(i);
@@ -151,6 +158,7 @@ impl Session {
         if self.shared.publish(self.id, |entry| {
             entry.busy = self.is_busy();
             entry.viewers = self.viewers.len() as u64;
+            entry.saved = self.chat.saved();
             done && entry.mail.is_empty()
         }) {
             return Poll::Ready(());
@@ -252,13 +260,20 @@ impl Session {
                 self.viewers[i].link.send(&Tell::Sessions { sessions });
             }
             Ask::Warm => self.chat.warm_up(),
-            Ask::Attach { session } => {
-                if session == self.id || !self.shared.has(session) {
-                    self.answer(i, Some(format!("no other session {session}")));
-                } else {
-                    let viewer = self.viewers.swap_remove(i);
-                    self.shared.hand(session, viewer.link);
-                    return false;
+            Ask::Attach { session: name } => {
+                match (self.shared.running(&name), &self.shared.keep) {
+                    (Some(session), _) if session != self.id => {
+                        let viewer = self.viewers.swap_remove(i);
+                        self.shared.hand(session, viewer.link);
+                        return false;
+                    }
+                    (None, Some(keep)) => {
+                        let keep = keep.clone();
+                        let load = move || keep::load(&keep, keep.store.named(&name)?);
+                        let loading = rt::spawn_blocking(load);
+                        self.leaving.push((self.viewers[i].id, loading));
+                    }
+                    _ => self.answer(i, Some(format!("no other session {name}"))),
                 }
             }
             Ask::Quit => {
@@ -302,6 +317,50 @@ impl Session {
                     .send(&Tell::Answer { error: Some(why) });
                 true
             }
+        }
+    }
+
+    /// Whoever wants to go on with a saved session does, once it is read.
+    fn leave(&mut self, cx: &mut Context<'_>) {
+        for at in (0..self.leaving.len()).rev() {
+            let (viewer, loading) = &mut self.leaving[at];
+            let Poll::Ready(loaded) = Pin::new(loading).poll(cx) else {
+                continue;
+            };
+            let id = *viewer;
+            drop(self.leaving.swap_remove(at));
+            // (It may have left altogether.)
+            let Some(i) = self.viewers.iter().position(|v| v.id == id) else {
+                continue;
+            };
+            let loaded = loaded.map_err(|e| e.to_string());
+            match loaded.and_then(|l| crate::resume(&self.shared, &self.open, l)) {
+                Ok((open, title, past)) => {
+                    let link = self.viewers.swap_remove(i).link;
+                    let shared = Arc::clone(&self.shared);
+                    drop(rt::spawn(crate::begin(shared, open, title, past, link)));
+                }
+                Err(why) => self.answer(i, Some(why)),
+            }
+        }
+    }
+
+    /// Write down what is new, and make sure of it when a turn ends.
+    fn save(&mut self) {
+        if self.chat.is_unsaved() {
+            let title = self.shared.title(self.id);
+            if let Err(error) = self.chat.save(&title) {
+                self.tell(Event::Unsaved { error });
+            }
+        }
+        // (A hub of one front end ends with it, and that should not wait.)
+        if !self.chat.is_busy()
+            && self.shared.background
+            && let Some(keeper) = &mut self.chat.keeper
+            && let Some(sync) = keeper.sync()
+        {
+            // (It is written; only a power cut now would take it.)
+            drop(rt::spawn_blocking(sync));
         }
     }
 

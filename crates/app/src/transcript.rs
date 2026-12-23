@@ -180,6 +180,10 @@ impl Transcript {
                 print(&[Span::new(&line, DIM)]);
                 self.status.clear();
             }
+            Event::Unsaved { error } => {
+                let line = format!("this session is not saved any more: {error}");
+                print(&[Span::new(&line, ERROR)]);
+            }
             Event::Compacting { idle } => {
                 "compacting".clone_into(&mut self.status);
                 if idle {

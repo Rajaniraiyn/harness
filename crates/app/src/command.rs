@@ -66,8 +66,8 @@ const COMMANDS: &[Spec] = &[
     spec(
         Id::Resume,
         "resume",
-        "[number]",
-        "go on with another session",
+        "[name]",
+        "go on with another session, or a saved one",
     ),
     spec(
         Id::Rewind,
@@ -217,13 +217,11 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             let level = level.map(str::to_owned);
             change(core, Change::Effort { level })
         }
-        (Id::Resume, Some(number)) => match number.parse() {
-            Ok(session) => {
-                core.request(&Ask::Attach { session });
-                Then::Wait
-            }
-            Err(_) => Then::Failed(format!("no session {number}")),
-        },
+        (Id::Resume, Some(name)) => {
+            let session = name.to_owned();
+            core.request(&Ask::Attach { session });
+            Then::Wait
+        }
         (Id::Usage, _) => {
             core.request(&Ask::Usage);
             Then::Wait
@@ -383,18 +381,32 @@ pub(crate) fn turns(turns: &[String]) -> Vec<Suggestion> {
 }
 
 pub(crate) fn session(s: &Info) -> Suggestion {
-    let state = match (s.busy, s.viewers) {
-        (true, 0) => "running in the background",
-        (true, _) => "running",
-        (false, 0) => "done",
-        (false, _) => "open elsewhere",
+    let state = match (s.saved, s.busy, s.viewers) {
+        (Some(age), ..) => ago(age),
+        (_, true, 0) => "running in the background".to_owned(),
+        (_, true, _) => "running".to_owned(),
+        (_, false, 0) => "done".to_owned(),
+        (_, false, _) => "open elsewhere".to_owned(),
     };
     let title = match &*s.title {
         "" => "(nothing said yet)",
         title => title,
     };
     // (Where it is too long, its start goes.)
-    Suggestion::labelled(s.session.to_string(), title).detail(format!("{} \u{b7} {state}", s.cwd))
+    Suggestion::labelled(&*s.name, title).detail(format!("{} \u{b7} {state}", s.cwd))
+}
+
+/// How long ago that was.
+fn ago(seconds: u64) -> String {
+    let units = [(86_400, "day"), (3_600, "hour"), (60, "minute")];
+    let unit = units.iter().find(|(size, _)| seconds >= *size);
+    unit.map_or_else(
+        || "just now".to_owned(),
+        |(size, name)| {
+            let n = seconds / size;
+            format!("{n} {name}{} ago", if n == 1 { "" } else { "s" })
+        },
+    )
 }
 
 /// What can follow a command, and what to say about each.

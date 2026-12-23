@@ -24,10 +24,13 @@ use std::str::FromStr;
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 7;
+pub const VERSION: u64 = 8;
 
 /// Who said what no viewer did: a tool, about something it left running.
 pub const NOBODY: u64 = 0;
+
+/// Who said what was said before the session was taken up again.
+pub const EARLIER: u64 = u64::MAX;
 
 /// A session's number: no viewer's, and no count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,8 +109,8 @@ pub enum Ask {
     /// Watch this session instead; answered by [`Tell::Opened`] or
     /// [`Tell::Answer`].
     Attach {
-        /// Its number.
-        session: SessionId,
+        /// Its [name](Info::name): that of a running one or a saved one.
+        session: String,
     },
     /// Say this to the model: [`Event::Said`] once it hears it. During a
     /// reply that is before its next request.
@@ -204,12 +207,14 @@ pub struct Offer {
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Info {
-    /// Its number.
-    pub session: SessionId,
+    /// Its number while it runs, else what it is called on disk.
+    pub name: String,
     /// Its working directory.
     pub cwd: String,
     /// How it began.
     pub title: String,
+    /// How long ago it was saved, in seconds, if it does not run.
+    pub saved: Option<u64>,
     /// A reply is under way.
     pub busy: bool,
     /// How many watch it.
@@ -413,6 +418,11 @@ pub enum Event {
     },
     /// The conversation starts over.
     Cleared,
+    /// The conversation is not saved from here on.
+    Unsaved {
+        /// Why.
+        error: String,
+    },
 }
 
 /// [`Tell::Event`] with an `event` that stays where it is, encoded.

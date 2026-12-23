@@ -63,7 +63,7 @@ mod verify;
 
 pub use codec::{Decode, Encode, Raw, With, decode, encode};
 pub use json_derive::{Decode, Encode, Schema};
-pub use read::{Error, MAX_DEPTH, Reader};
+pub use read::{Error, MAX_DEPTH, Reader, from_base64};
 pub use schema::Schema;
 #[doc(hidden)]
 pub use schema::{concat as __concat, len as __len};

@@ -104,10 +104,9 @@ impl Running for Sub {
             }
             let line = match ready!(self.chat.poll_event(cx)) {
                 Some(Event::Started { title, .. }) => title,
-                Some(Event::Finished { error, .. }) => match error {
-                    Some(error) => format!("  {error}"),
-                    None => continue,
-                },
+                Some(Event::Finished {
+                    error: Some(error), ..
+                }) => format!("  {error}"),
                 Some(Event::Retrying { error, .. }) => error,
                 Some(Event::Done { error, .. }) => {
                     let report = self.chat.last_reply();
@@ -122,7 +121,7 @@ impl Running for Sub {
                 }
                 _ => continue,
             };
-            return Poll::Ready(Progress::Output(line + "\n"));
+            return Poll::Ready(Progress::Output(format!("{line}\n")));
         }
     }
 }

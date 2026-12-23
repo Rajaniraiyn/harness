@@ -47,6 +47,7 @@ dependencies = [
  "proto",
  "rt",
  "screen",
+ "store",
  "vt",
 ]
 
@@ -274,6 +275,7 @@ dependencies = [
  "proto",
  "rt",
  "rustix",
+ "store",
  "term",
  "windows-sys 0.101.0",
 ]
@@ -306,6 +308,7 @@ dependencies = [
  "os",
  "proto",
  "rt",
+ "store",
 ]
 
 [[package]]
@@ -734,6 +737,7 @@ dependencies = [
  "proto",
  "rt",
  "screen",
+ "store",
  "vt",
 ]
 
@@ -749,6 +753,18 @@ version = "0.1.0"
 dependencies = [
  "bolero",
  "memchr",
+]
+
+[[package]]
+name = "store"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "json",
+ "libc",
+ "llm",
+ "memchr",
+ "rustix",
 ]
 
 [[package]]

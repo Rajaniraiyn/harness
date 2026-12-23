@@ -2,6 +2,7 @@ use alloc::borrow::ToOwned as _;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::time::Duration;
 
 use llm::{
@@ -23,6 +24,8 @@ const MAX_SAME: usize = 10;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// What the model reads about a tool call the user stopped.
 pub const CANCELLED: &str = "The user cancelled this.";
+/// And about one that was under way when the program ended.
+const LOST: &str = "The program ended before this was done.";
 /// What the model is asked in order to [`compact`](Agent::compact).
 const COMPACT: &str = "\
 Pause the work and sum up this conversation. Your summary takes its place: you \
@@ -62,6 +65,9 @@ const GO_ON: &str = "Go on with the work from there.";
 const PICTURE: usize = 5_000;
 /// Ahead of the summary.
 const COMPACTED: &str = "The conversation so far, summed up by you to make room:";
+/// Ahead of that, or [`LEFT`], where the conversation is kept.
+const KEPT: &str = "All that was said is still in this file, a line of JSON for each message. \
+Search there for what is missing here: ";
 
 /// Which model answers, where, and how.
 #[derive(Clone, Debug)]
@@ -169,6 +175,18 @@ enum Next {
     GoOn(Vec<Part>),
 }
 
+/// What an entry of the log is there for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "whoever keeps the log keeps all")]
+pub enum Role {
+    /// It is part of the conversation.
+    Said,
+    /// The conversation begins there: all before it is summed up in it.
+    Summary,
+    /// It was only to get that summary.
+    Aside,
+}
+
 /// A conversation and where it stands. See the crate docs.
 #[derive(Debug)]
 pub struct Agent {
@@ -186,6 +204,10 @@ pub struct Agent {
     /// How many replies in a row ran into their output limit.
     lengths: u32,
     state: State,
+    /// So much of the log is as it was when [`Agent::fresh`] told.
+    told: usize,
+    /// Where else the conversation is to be found.
+    history: Option<String>,
 }
 
 impl Agent {
@@ -200,6 +222,66 @@ impl Agent {
             waiting: Vec::new(),
             lengths: 0,
             state: State::Idle,
+            told: 0,
+            history: None,
+        }
+    }
+
+    /// A conversation that was had before; `log` begins with what the model
+    /// gets to see. Calls nobody answered are answered now.
+    pub fn resume(model: Model, config: Config, mut log: Vec<Message>) -> Self {
+        let told = log.len();
+        if let Some(Message::Assistant(reply)) = log.last() {
+            let lost = reply.calls().map(|_| ToolResult::error(LOST));
+            let lost: Vec<_> = lost.collect();
+            if !lost.is_empty() {
+                log.push(Message::Tools(lost));
+            }
+        }
+        Self {
+            log,
+            told,
+            ..Self::new(model, config)
+        }
+    }
+
+    /// The conversation is also kept in this file: a summary says so.
+    pub fn set_history(&mut self, file: String) {
+        self.history = Some(file);
+    }
+
+    /// What the conversation is had with.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The part of the log that is new or changed since the last time, for
+    /// whoever keeps it. (All after its beginning was new, or is gone.)
+    pub fn fresh(&mut self) -> Range<usize> {
+        // (The last entry may only ask for a summary.)
+        let end = self.log.len() - usize::from(self.is_compacting());
+        let begin = self.told.min(end);
+        self.told = end;
+        begin..end
+    }
+
+    /// Whether there is any.
+    pub fn is_fresh(&self) -> bool {
+        self.told < self.log.len() - usize::from(self.is_compacting())
+    }
+
+    /// What entry `at` of the log is there for.
+    pub fn role(&self, at: usize) -> Role {
+        let asks = |m: &Message| {
+            matches!(m, Message::User(parts)
+                if matches!(&parts[..], [Part::Text(t)] if t.starts_with(COMPACT)))
+        };
+        if self.starts.contains(&at) {
+            Role::Summary
+        } else if asks(&self.log[at]) || at > 0 && asks(&self.log[at - 1]) {
+            Role::Aside
+        } else {
+            Role::Said
         }
     }
 
@@ -238,6 +320,8 @@ impl Agent {
     pub fn clear(&mut self) {
         self.log = Vec::new();
         self.starts = Vec::new();
+        self.told = 0;
+        self.history = None;
         self.compacting = None;
         self.waiting = Vec::new();
         self.state = State::Idle;
@@ -248,6 +332,7 @@ impl Agent {
     pub fn rewind(&mut self, to: usize) {
         self.cancel();
         self.log.truncate(to);
+        self.told = self.told.min(to);
         self.starts.retain(|&start| start < to);
     }
 
@@ -264,6 +349,8 @@ impl Agent {
         let mut fork = Self {
             log: self.log.clone(),
             starts: self.starts.clone(),
+            told: self.told,
+            history: self.history.clone(),
             ..self.anew()
         };
         if let State::Running(slots) = &self.state {
@@ -467,10 +554,10 @@ impl Agent {
     /// (Those it did see are part of what its reasoning is bound to.) Whether
     /// that changed any.
     fn cut_results(&mut self, most: usize) -> bool {
-        let new = self.log.iter_mut().rev();
-        let new = new.take_while(|m| !matches!(m, Message::Assistant(_)));
+        let seen = |m: &Message| matches!(m, Message::Assistant(_));
+        let new = self.log.iter().rposition(seen).map_or(0, |at| at + 1);
         let mut cut = false;
-        for message in new {
+        for message in &mut self.log[new..] {
             let Message::Tools(results) = message else {
                 continue;
             };
@@ -483,6 +570,9 @@ impl Agent {
                     cut = true;
                 }
             }
+        }
+        if cut {
+            self.told = self.told.min(new);
         }
         cut
     }
@@ -499,7 +589,9 @@ impl Agent {
             }
             last.push(text);
         }
-        let mut text = alloc::format!("{LEFT}\n\n");
+        let mut text = self.kept();
+        text.push_str(LEFT);
+        text.push_str("\n\n");
         text.push_str(&ends(&said(&self.context()[0]), RESULTS[0]));
         text.push_str("\n\nAnd this is the last of it:");
         for piece in last.iter().rev() {
@@ -602,7 +694,7 @@ impl Agent {
         }
         self.log.push(Message::Assistant(reply));
         self.starts.push(self.log.len());
-        let text = alloc::format!("{COMPACTED}\n\n{}", text.trim());
+        let text = alloc::format!("{}{COMPACTED}\n\n{}", self.kept(), text.trim());
         let mut summary = alloc::vec![Part::from(text)];
         let next = self.compacting.take();
         let goes_on = if let Some(Next::GoOn(content)) = next {
@@ -620,6 +712,12 @@ impl Agent {
         } else {
             Step::Done(outcome)
         }
+    }
+
+    /// Where the rest of the conversation is, ahead of a part of it.
+    fn kept(&self) -> String {
+        let file = self.history.as_ref();
+        file.map_or_else(String::new, |f| alloc::format!("{KEPT}{f}\n\n"))
     }
 
     fn send(&mut self, retries: u32) -> Step {
@@ -778,7 +876,7 @@ fn is_again(message: &Message) -> bool {
 
 /// Whether the loop itself says that in the user's place.
 pub fn is_note(text: &str) -> bool {
-    [CUT, LENGTH, AGAIN].contains(&text)
+    [CUT, LENGTH, AGAIN, GO_ON].contains(&text)
 }
 
 /// What a message says, as text.

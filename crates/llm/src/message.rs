@@ -4,6 +4,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use json::{Decode, Encode};
+
 use crate::Provider;
 
 /// One entry of a conversation. Entries are only ever appended.
@@ -109,11 +111,12 @@ impl core::fmt::Debug for Image {
 }
 
 /// A tool's answer to one call.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 pub struct ToolResult {
     /// What the model gets to see.
     pub content: Vec<Part>,
     /// The call failed (or never ran).
+    #[json(default)]
     pub is_error: bool,
 }
 
@@ -159,7 +162,10 @@ pub struct Reply {
 /// `native` is what else the provider needs to see again to take the block
 /// for its own: a signature, an item id, encrypted reasoning. It means
 /// nothing elsewhere, and is never sent to another provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// (Its JSON is that of a saved [`Message`], not any provider's.)
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[json(tag = "type")]
 #[non_exhaustive]
 pub enum Block {
     /// Prose.
@@ -167,6 +173,7 @@ pub enum Block {
         /// The text.
         text: String,
         /// See [`Block`].
+        #[json(default)]
         native: String,
     },
     /// Reasoning, or the summary of it the provider shows.
@@ -175,6 +182,7 @@ pub enum Block {
         text: String,
         /// See [`Block`]. Empty where the provider gave nothing: the
         /// first-party ones refuse such reasoning, others want it back.
+        #[json(default)]
         native: String,
     },
     /// The model wants a tool run.
@@ -186,6 +194,7 @@ pub enum Block {
         /// Its input: JSON text, exactly as it arrived (check before use).
         input: String,
         /// See [`Block`].
+        #[json(default)]
         native: String,
     },
     /// Something this crate does not interpret, kept to send back as it was.

@@ -526,3 +526,197 @@ hub 171  # panic: a front end was left alone: Ok(None)
 hub 177  # panic: a front end was left alone: Ok(None)
 hub 195  # panic: a front end was left alone: Ok(None)
 hub 199  # panic: a front end was left alone: Ok(None)
+hub 50  # panic: a front end was left alone: Ok(None)
+hub 88  # panic: a front end was left alone: Ok(None)
+hub 299  # panic: a front end was left alone: Ok(None)
+hub 2  # panic: Text { text: "r05lmkiq terminal 😀 terminal über pieces pieces back\\slash \"quoted\" stream 😀 🦀rust pieces pieces über\nthe of 😀 café naïve\nΩ\n🦀rust\nto
+hub 5  # panic: assertion `left != right` failed: it is there again  left: SessionId(1) right: SessionId(1)
+hub 18  # panic: Thinking { text: "t05kfcbq 🦀rust pieces 🦀rust the" } outside a turn
+hub 20  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 24  # panic: Text { text: "r03mfxpq 🦀rust \"quoted\" 😀\na/b pieces café" } outside a turn
+hub 40  # panic: Text { text: "r05vvwtq\nnaïve Ω of\ntokens\nback\\slash 🦀rust the 日本語 stream café 🦀rust terminal \"quoted\" terminal x über 日本語 résumé \"quoted\" of 😀 in
+hub 56  # panic: Started { nth: 0, title: "run:c00bxikq" } outside a turn
+hub 104  # panic: Text { text: "r12sulgq harness back\\slash back\\slash \"quoted\" résumé in über tokens résumé 🦀rust ok Ω \"quoted\" 😀 harness back\\slash Ω the \"quoted
+hub 114  # panic: Thinking { text: "t05wywlq back\\slash stream résumé résumé x résumé tokens café stream tokens stream ok x arrives\nback\\slash terminal in 🦀rust" } outs
+hub 117  # panic: Text { text: "r09lyolq 日本語\n日本語 naïve ok naïve" } outside a turn
+hub 123  # panic: Text { text: "r01uokhq résumé of naïve 日本語 harness \"quoted\" a/b back\\slash pieces stream Ω ok back\\slash a/b über tokens of pieces the\n🦀rust arrives
+hub 141  # panic: Text { text: "r09ajbxq naïve 日本語 back\\slash 日本語\nof in\nin 🦀rust the harness 🦀rust 😀 harness \"quoted\"\nnaïve tokens a/b terminal über Ω tokens ok term
+hub 147  # panic: Text { text: "r08ulpdq pieces \"quoted\" 日本語 ok the über 日本語 back\\slash 🦀rust harness x arrives 😀 the 🦀rust back\\slash pieces a/b terminal pieces résum
+hub 155  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 162  # panic: Text { text: "r12fhxmq über pieces terminal tokens 日本語 arrives of ok ok harness résumé arrives Ω über ok naïve 日本語 über pieces\nba" } outside a turn
+hub 172  # panic: Text { text: "r07xysnq in 日本語 harness in pieces \"quoted\" a/b back\\slash harness résumé\nstream of x back\\slash pieces résumé in pieces stream tokens 
+hub 173  # panic: Text { text: "r14lktgq\nok pieces 🦀rust 🦀rust a/b résumé a/b x stream back\\slash 日本語 \"quoted\" arrives" } outside a turn
+hub 180  # panic: Thinking { text: "t02qfuqq \"quoted\" 😀 café résumé café back\\slash the résumé 🦀rust ok 日本語 über back\\slash x the back\\slash naïve Ω naïve stream 日本語 
+hub 184  # panic: Thinking { text: "t09gapuq pieces \"quoted\" Ω x in \"quoted\"" } outside a turn
+hub 185  # panic: Thinking { text: "t03unwzq\ncafé 😀 of back\\slash the \"quoted\" naïve harness 🦀rust pieces 日本語 über\nnaïve \"quoted\" the" } outside a turn
+hub 196  # panic: Started { nth: 0, title: "run:c00glknq" } outside a turn
+hub 202  # panic: Started { nth: 0, title: "run:c00oarpq" } outside a turn
+hub 233  # panic: Started { nth: 0, title: "run:c00uelyq" } outside a turn
+hub 234  # panic: Text { text: "r01bpvrq a/b \"quoted\" the café harness stream ok \"quoted\" of 日本語 ok terminal of harness" } outside a turn
+hub 236  # panic: Started { nth: 0, title: "" } outside a turn
+hub 252  # panic: Text { text: "r06ndwyq ok back\\slash pieces tokens harness back\\slash pieces x tokens Ω back\\slash arrives a/b résumé harness ok über 日本語 Ω Ω über x n
+hub 254  # panic: Thinking { text: "t08pbsoq terminal the stream the arrives résumé naïve ok x \"quoted\" café pieces café harness 😀 arrives naïve in harness stream arrive
+hub 258  # panic: Text { text: "r06ankgq tokens café 😀 naïve arrives in résumé résumé résumé \"quoted\" naïve\nin pieces\npieces stream stream\nthe in of arrives naïve a/b
+hub 259  # panic: Text { text: "r06qgwsq \"quoted\" tokens stream stream of naïve 😀\nüber 🦀rust tokens terminal pieces the pieces x back\\slash 😀 🦀rust naïve of 🦀rust arri
+hub 260  # panic: assertion `left != right` failed: it is there again  left: SessionId(4) right: SessionId(4)
+hub 288  # panic: Text { text: "r14nccxq arrives café\nnaïve stream pieces x résumé résumé of résumé tokens résumé pieces\n日本語 stream 🦀rust ok stream über in café résumé o
+hub 294  # panic: Text { text: "r05twbxq the 日本語 über" } outside a turn
+hub 304  # panic: Text { text: "" } outside a turn
+hub 308  # panic: Thinking { text: "t04axlnq of \"quoted\" x über tokens résumé 日本語 a/b café über naïve Ω über\n😀 Ω café harness naïve\ncafé Ω of ok 🦀rust" } outside a tur
+hub 315  # panic: assertion `left != right` failed: it is there again  left: SessionId(1) right: SessionId(1)
+hub 318  # panic: Thinking { text: "t08rkpdq ok x\n\"quoted\" tokens 日本語\na/b arrives\narrives über\narrives 日本語 \"quoted\" Ω 🦀rust café Ω the tokens tokens of 😀 über of i
+hub 339  # panic: Thinking { text: "t05ghjeq 🦀rust arrives\n🦀rust a/b x harness x back\\slash résumé Ω résumé naïve 🦀rust the naïve terminal tokens x" } outside a turn
+hub 349  # panic: Text { text: "r01vfmeq arrives 日本語 🦀rust naïve ok \"quoted\" of terminal the Ω back\\slash stream a/b terminal x" } outside a turn
+hub 359  # panic: Started { nth: 0, title: "run:c00xwsyq" } outside a turn
+hub 360  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 361  # panic: Text { text: "r02rigeq terminal Ω arrives\nok terminal of back\\slash café harness pieces résumé of résumé x Ω 🦀rust \"quoted\" ok café über in tokens Ω 
+hub 372  # panic: Thinking { text: "t05wxxeq 日本語 ok ok über terminal résumé tokens tokens Ω x of stream naïve of the résumé terminal back\\slash harness ok a/b 😀" } outsid
+hub 381  # panic: Text { text: "r10wrvcq 日本語\nof résumé 日本語 🦀rust terminal ok 日本語 pieces a/b résumé tokens harness tokens x of in the harness naïve 🦀rust x" } outside a tu
+hub 395  # panic: Text { text: "r05wvwqq of 🦀rust 😀 arrives back\\slash 日本語 résumé in terminal pieces\n\"quoted\" résumé résumé terminal back\\slash ok terminal \"quoted\"
+hub 400  # panic: Text { text: "r06jqnoq résumé tokens of arrives résumé harness naïve a/b the ok café ok résumé arrives" } outside a turn
+hub 404  # panic: Thinking { text: "t13aedvq ok back\\slash 日本語 😀 日本語 tokens 🦀rust harness token" } outside a turn
+hub 406  # panic: Text { text: "r02gyunq 🦀rust back\\slash harness harness back\\slash pieces back\\slash 日本語 the arrives Ω stream\nok tokens naïve\ntokens über arrives\nü
+hub 410  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 411  # panic: Thinking { text: "t11mmtaq über back\\slash tokens résumé in über ok\nok\nback\\slash harness the über harness ok café back\\slash stream 🦀rust\nx\nok na
+hub 413  # panic: Thinking { text: "t03lanqq stream 🦀rust of arrives harness 🦀rust über terminal pieces back\\slash stream \"quoted\" terminal\n😀 terminal a/b \"quoted\" h
+hub 424  # panic: Text { text: "r09hoxdq tokens ok résumé 🦀rust in terminal harness of\n\"quoted\" arrives the\na/b\npieces\nrésumé a/b 😀 of naïve café back\\slash in a/b 
+hub 434  # panic: Thinking { text: "t08wockq tokens terminal 😀 résumé über 😀 ok stream terminal terminal\n😀 terminal résumé" } outside a turn
+hub 440  # panic: Thinking { text: "t01amfbq\nharness" } outside a turn
+hub 443  # panic: Thinking { text: "t08qmceq terminal tokens Ω arrives stream Ω x résumé \"quoted\"" } outside a turn
+hub 458  # panic: Text { text: "r07rerhq naïve a/b 😀 terminal über in pieces café résumé tokens x the harness ok of the 🦀rust harness Ω tokens résumé terminal 😀 résumé 🦀ru
+hub 471  # panic: Text { text: "r06lglhq ok back\\slash ok" } outside a turn
+hub 473  # panic: Thinking { text: "t05zyruq 😀 stream 🦀rust 🦀rust 日本語 x über 😀 ok of über naïve" } outside a turn
+hub 475  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 501  # panic: Text { text: "r07ytolq résumé über Ω of x the a/b naïve arrives\nin ok in tokens tokens harness\n😀 a/b of ok terminal\nx arrives stream Ω 🦀rust naïve Ω n
+hub 508  # panic: Text { text: "r02wxdvq stream back\\slash Ω terminal a/b tokens café pieces harness a/b back\\slash a/b terminal x harness in of stream pieces über of ha
+hub 511  # panic: Text { text: "r11mhscq 😀 the harness harness\nstream über x the back\\slash\nnaïve pieces terminal Ω terminal 日本語 日本語 the back\\slash naïve stream\nok in
+hub 524  # panic: Text { text: "r02vrkbq back\\slash\na/b café of pieces naïver04ktwkq of a/b the in pieces a/b" } outside a turn
+hub 548  # panic: Text { text: "r13uzfcq arrives\nharness naïve arrives a/b harness 日本語 arrives in \"quoted\" ok of back\\slash résumé in 🦀rust ok of" } outside a turn
+hub 549  # panic: Text { text: "r04pcdkq pieces the back\\slash terminal \"quoted\" harness tokens résumé the ok résumé harness terminal résumé über arrives" } outside a t
+hub 550  # panic: Thinking { text: "t10wtavq 🦀rust\nin the harness in \"quoted\" pieces ok in terminal tokens naïve Ω x\nΩ Ω x the\n😀 tokens 😀 résumé ok arrives naïve stre
+hub 560  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 573  # panic: Text { text: "r07giqyq x café ok 😀 café the tokens\ntokens \"quoted\" terminal café naïve\nin\nrésumé 😀" } outside a turn
+hub 582  # panic: Text { text: "r06mfqkq in résumé terminal Ω a/b über back\\slash über the pieces 日本語 🦀rust the of pieces of harness stream über 日本語 🦀rust naïve back\\sla
+hub 592  # panic: Started { nth: 0, title: "run:c00afvqq" } outside a turn
+hub 601  # panic: Thinking { text: "t12dvwpq of of stream in Ω harness the a/b\n😀 arrives" } outside a turn
+hub 606  # panic: Thinking { text: "t05izbcq 🦀rust terminal\nrésumé\ntokens résumé in of in\nthe über in café a/b ok über" } outside a turn
+hub 617  # panic: Started { nth: 0, title: "run:c00chbqq" } outside a turn
+hub 618  # panic: Text { text: "r04peclq \"quoted\" café back\\slash tokens\ncafé terminal terminal Ω pieces" } outside a turn
+hub 619  # panic: Thinking { text: "t05lvzmq \"quoted\" ok stream terminal of \"quoted\"\nterminal arrives\n日本語 résumé\narrives ok terminal stream café 🦀rust arrives café 
+hub 625  # panic: Text { text: "r04ozndq naïve\n😀 harness" } outside a turn
+hub 631  # panic: a turn that never began is over
+hub 638  # panic: Thinking { text: "t06bihcq in stream arrives in a/b of résumé Ω stream 🦀rust tokens pieces Ω café pieces x arrives\na/b café café back\\slash tokens of 🦀
+hub 639  # panic: Text { text: "r05mboaq terminal back\\slash\nthe résumé\npieces pieces of Ω arrives ok tokens of \"quoted\" in\nüber terminal in 😀 ok terminal tokens 🦀ru
+hub 648  # panic: Thinking { text: "t08mvkoq stream 😀 ok café back\\slash café naïve \"quoted\" a/b tokens back\\slash 日本語 résumé 日本語 in pieces in back\\slash" } outside a
+hub 651  # panic: Thinking { text: "t09ahxtq 😀 🦀rust \"quoted\" résumé naïve" } outside a turn
+hub 658  # panic: Thinking { text: "t03hxtiq back\\slash terminal 日本語 harness the terminal naïve stream ok arrives tokens über\npieces a/b in tokens café stream in \"quote
+hub 660  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 665  # panic: Thinking { text: "t01drupq résumé in terminal arrives harness harness Ω terminal in the x harness 🦀rust arrives 🦀rust\ncafé tokens x x arrives 日本語 naïve\
+hub 670  # panic: Thinking { text: "t09hvzaq Ω\nΩ arrives arrives über\ntokens tokens in 😀 stream ok Ω café über naïve résumé stream back\\slash 😀 arrives \"quoted\"\nnaïv
+hub 678  # panic: Text { text: "r03hjomq \"quoted\" of résumé 🦀rust Ω back\\slash naïve back\\slash Ω arrives 🦀rust stream of ok Ω harness the x\n😀 tokens résumé arrives 日
+hub 683  # panic: Text { text: "r01sqraq 🦀rust harness über pieces pieces pieces a/b" } outside a turn
+hub 686  # panic: Text { text: "r07iwgtq a/b ok café in café a/b café back\\slash pieces the 日本語 of 🦀rust pieces café résumé\nterminal ok harness arrives \"quoted\" harnes
+hub 690  # panic: Text { text: "r01vwyhq harness über über of\nback\\slash 😀 naïve\nok stream terminal x back\\slash 日本語 harness pieces 日本語 😀 café terminal\na/b the 日本語 te
+hub 703  # panic: Thinking { text: "t07tqnuq Ω harness back\\slash of of x über stream résumé arrives Ω tokens Ω 日本語 stream\nof x of café arrives pieces arrives in back\\s
+hub 712  # panic: Thinking { text: "t04vnbbq über 日本語 x harness the Ω résumé ok tokens" } outside a turn
+hub 720  # panic: Started { nth: 0, title: "run:c00eqapq" } outside a turn
+hub 725  # panic: Text { text: "r10vbhzq Ω back\\slash 日本語 🦀rust tokens\nnaïve 🦀rust \"quoted\" terminal the a/b arrives pieces naïve naïve\narrives\n😀 \"quoted\" a/b über
+hub 736  # panic: Text { text: "r10kkmcq\n🦀rust stream arrives arrives back\\slash a/b résumé back\\slash tokens pieces harness\narrives ok ok \"quoted\" tokens naïve \"qu
+hub 760  # panic: Thinking { text: "t06bwhnq\nharness terminal\nx arrives 😀 stream 日本語 a/b 日本語 ok \"quoted\" 日本語 harness\nof terminal 🦀rust 🦀rust\npieces a/b 日本語 tokens\na
+hub 761  # panic: Text { text: "r04mbvkq the in Ω back\\slash harness in arrives naïve in café pieces pieces back\\slash terminal 🦀rust x stream a/b of 🦀rust\nin Ω harness
+hub 766  # panic: Thinking { text: "t09ppzeq\n😀 tokens back\\slash back\\slash" } outside a turn
+hub 789  # panic: Text { text: "r04tpfwq café\nback\\slash terminal terminal Ω Ω a/b\narrives ok pieces pieces pieces résumé über über über pieces terminal über a/b tokens
+hub 794  # panic: Thinking { text: "t05scdqq Ω of pieces \"quoted\"\nin x 🦀rust 🦀rust über 🦀rust of \"quoted\" über über" } outside a turn
+hub 803  # panic: Thinking { text: "t13yzhkq terminal\npieces" } outside a turn
+hub 805  # panic: assertion `left != right` failed: it is there again  left: SessionId(1) right: SessionId(1)
+hub 809  # panic: Text { text: "r04nbgaq\nrésumé café a/b résumé stream terminal arrives terminal über in x Ω naïve x harness terminal x harness\ntokens Ω naïve 日本語 of a/b
+hub 811  # panic: Thinking { text: "t05vbzsq\na/b" } outside a turn
+hub 816  # panic: Started { nth: 0, title: "run:c00suwlq" } outside a turn
+hub 820  # panic: Text { text: "r06dxtsq résumé of\nin the the Ω 日本語 😀 \"quoted\" ok 🦀rust in back\\slash in the \"quoted\" terminal résumé terminal pieces" } outside a tu
+hub 822  # panic: Text { text: "r02nxwzq\nrésumé pieces ok tokens \"quoted\" naïve tokens of harness back\\slash in tokens terminal\n😀 naïve 😀 日本語 🦀rust of über naïve 日本語 
+hub 845  # panic: Thinking { text: "t03oxvrq Ω résumé in résumé 日本語 pieces terminal 日本語\npieces harness ok a/b the in back\\slash" } outside a turn
+hub 846  # panic: Text { text: "r12ucnfq résumé\nof \"quoted\" in terminal café résumé of tokens in 😀 of über terminal arrives naïve harness\n\"quoted\" arrives t" } outsi
+hub 858  # panic: Text { text: "r04igqgq terminal 😀 terminal stream the über of ok\nback\\slash 🦀rust résumé harness the in" } outside a turn
+hub 872  # panic: Thinking { text: "t09elbhq terminal tokens x the a/b résumé pieces 🦀rust Ω back\\slash über café café back\\slash ok naïve über 🦀rust naïve 日本語 in in of 
+hub 874  # panic: Text { text: "r01ghemq résumé the harness back\\slash\nterminal naïve of café tokens harness ok back\\slash résumé a/b harness in\nx stream the café ok Ω
+hub 876  # panic: Thinking { text: "t07ppngq the 日本語 in \"quoted\"" } outside a turn
+hub 882  # panic: Thinking { text: "t07thcvq ok café arrives Ω\nterminal 🦀rust ok a/b résumé café \"quoted\" harness of ok 🦀rust café \"quoted\" of terminal pieces harness
+hub 892  # panic: Text { text: "r10tlbiq résumé terminal back\\slash 日本語" } outside a turn
+hub 893  # panic: Text { text: "r11eeicq\narrives 😀 🦀rust ok 🦀rust Ω 🦀rust" } outside a turn
+hub 906  # panic: Thinking { text: "t03dcopq 🦀rust 😀 harness the Ω of \"quoted\" naïve a/b harness résumé a/b Ω \"quoted\" terminal the résumé pieces über stream 😀\npieces
+hub 908  # panic: Text { text: "r09bvlrq\na/b of résumé tokens x a/b" } outside a turn
+hub 915  # panic: assertion `left != right` failed: it is there again  left: SessionId(3) right: SessionId(3)
+hub 916  # panic: Text { text: "r07xxvsq über in stream über 日本語 \"quoted\" in in\nrésumé 🦀rust tokens tokens terminal ok\nnaïve \"quoted\" café Ω Ω ok harness café harnes
+hub 917  # panic: Text { text: "r02cdsaq \"quoted\"\nok harness naïve of \"quoted\" pieces 😀 tokens tokens café\n😀 harness naïve the über x x" } outside a turn
+hub 918  # panic: Thinking { text: "t05vcwnq \"quoted\" 😀 stream über stream Ω café résumé" } outside a turn
+hub 924  # panic: Thinking { text: "t02tkdxq ok pieces\ntokens 日本語 harness 日本語 the café stream x" } outside a turn
+hub 927  # panic: Text { text: "r02oonvq back\\slash x\nnaïve tokens pieces in 🦀rust back\\slash back\\slash Ω terminal \"quoted\" in 🦀rust arrives stream über\na/b über \
+hub 937  # panic: Text { text: "r06zmlkq \"quoted\" a/" } outside a turn
+hub 948  # panic: Text { text: "r04btiuq 🦀rust x 🦀rust Ω 😀\nof a/b a/b tokens über naïve 😀 harness ok of\npieces pieces ok ok arrives" } outside a turn
+hub 953  # panic: Text { text: "r11blidq in \"quoted\" 日本語 Ω" } outside a turn
+hub 958  # panic: Text { text: "r08dycqq 😀 tokens harness in of x terminal" } outside a turn
+hub 960  # panic: Text { text: "r01jiypq naïve 日本語 ok café café terminal naïve ok über pieces x café harness naïve in in a/b in arrives back\\slash résumé back\\slash piec
+hub 962  # panic: Thinking { text: "t07frwhq arrives the the in tokens x back\\slash\nback\\slash in arrives pieces the 😀 stream " } outside a turn
+hub 963  # panic: Text { text: "r07taegq back\\slash \"quoted\" arrives arrives the naïve résumé back\\slash the terminal ok ok stream 🦀rust harness über of über café 😀 ha
+hub 969  # panic: Started { nth: 0, title: "run:c00trknq" } outside a turn
+hub 979  # panic: Thinking { text: "t06ecgzq café Ω 日本語 the of résumé\nharness pieces\nthe 😀 ok back\\slash über résumé tokens 😀 terminal ok \"quoted\" ok café 日本語 naïve a
+hub 985  # panic: assertion `left != right` failed: it is there again  left: SessionId(3) right: SessionId(3)
+hub 1002  # panic: Text { text: "r01xfcjq x résumé the stream stream tokens naïve terminal\nok ok pieces résumé pieces harness terminal ok terminal über naïve\npieces arriv
+hub 1022  # panic: Thinking { text: "t01pvfaq 😀 naïve ok \"quoted\" a/b pieces terminal pieces\nx" } outside a turn
+hub 1031  # panic: Text { text: "r03mkmgq in naïve\n🦀rust tokens harness arrives pieces" } outside a turn
+hub 1034  # panic: Text { text: "r08mbdgq arrives x arrives tokens Ω stream ok 😀\n\"quoted\"\n\"quoted\" stream pieces 🦀rust pieces x über stream of stream 😀 🦀rust ok x Ω b
+hub 1036  # panic: Text { text: "r05ptnsq the café" } outside a turn
+hub 1038  # panic: Thinking { text: "t06txsyq ok back\\slash in the Ω Ω tokens tokens in a/b über in 日本語 naïve café back\\slash a/b 🦀rust über terminal ok terminal résumé" 
+hub 1058  # panic: Thinking { text: "t03kptiq café 😀 résumé a/b a/b naïve ok the the tokens über Ω a/b\n日本語 stream Ω\nharness\npieces \"quoted\" ok\nharness 日本語\nback\\slas
+hub 1072  # panic: Started { nth: 0, title: "run:c00zpjlq" } outside a turn
+hub 1079  # panic: Text { text: "r09jttgq résumé pieces résumé 🦀rust 😀\narrives of 🦀rust tokens café stream" } outside a turn
+hub 1085  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 1089  # panic: Thinking { text: "t12ajxmq a/b terminal café \"quoted\" harness naïve tokens tokens ok ok x tokens tokens pieces arrives arrives arrives in 日本語 arrives 🦀
+hub 1094  # panic: Thinking { text: "t07wiynq 日本語 pieces harness über of café naïve \"quoted\" stream x harness" } outside a turn
+hub 1114  # panic: Text { text: "r02ljwfq in \"quoted\" 日本語 back\\slash résumé\n日本語 pieces a/b x Ω 😀 terminal terminal in pieces ok arrives 😀 über ok x pieces back\\slash n
+hub 1120  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 1122  # panic: Text { text: "r12vnrnq in x arrives \"quoted\" a/b stream 日本語 back\\slash résumé stream\nback\\slash Ω ok harness 🦀rust back\\slash ok résumé the of x ar
+hub 1126  # panic: Thinking { text: "t06xpjfq harness résumé harness \"quoted\"\nrésumé x x café harness\nin\nstream\n🦀rust stream 😀 stream the" } outside a turn
+hub 1140  # panic: assertion `left != right` failed: it is there again  left: SessionId(4) right: SessionId(4)
+hub 1144  # panic: Text { text: "r08adqgq \"quoted\" 日本語\nüber Ω harness harness\nthe tokens stream pieces résumé of\na/b naïve \"quoted\" tokens naïve naïve 🦀rust stream ü
+hub 1147  # panic: Text { text: "r04jjpxq arrives pieces harness stream café über naïve\n日本語 harness harness back\\slash stream \"quoted\" résumé tokens" } outside a turn
+hub 1148  # panic: Text { text: "r13motzq a/b résumé" } outside a turn
+hub 1154  # panic: Text { text: "r01lquqq ok naïve of über the \"quoted\" résumé \"quoted\" Ω tokens tokens the of tokens " } outside a turn
+hub 1160  # panic: assertion `left != right` failed: it is there again  left: SessionId(1) right: SessionId(1)
+hub 1161  # panic: Text { text: "r01waorq 🦀rust über 日本語 tokens of\nüber harness x tokens\nin\nok 😀 terminal\n😀 in 🦀rust pieces ok stream back\\slash\narrives Ω in naïve ok
+hub 1168  # panic: Thinking { text: "t06mjsbq harness résumé back\\slash naïve terminal tokens ok 日本語 Ω terminal a/b a/b the 日本語 \"quoted\" 😀 stream\n日本語 of 🦀rust naïve arr
+hub 1172  # panic: Text { text: "r02abpuq of 🦀rust 日本語 résumé the in terminal back\\slash \"quoted\" of back\\slash stream harness back\\slash arrives terminal café ok café
+hub 1175  # panic: assertion `left != right` failed: it is there again  left: SessionId(1) right: SessionId(1)
+hub 1178  # panic: Text { text: "r12bebaq x\n\"quoted\" stream terminal in arrives pieces \"quoted\" arrives the of a/b of pieces über 🦀rust a/b 😀" } outside a turn
+hub 1193  # panic: Text { text: "r01hcygq über \"quoted\"" } outside a turn
+hub 1194  # panic: Text { text: "r05spypq of terminal tokens arrives \"quoted\" of" } outside a turn
+hub 1203  # panic: Thinking { text: "t07kxouq Ω\n\"quoted\" back\\slash ok harness a/b 😀 terminal\nin\nΩ a/b \"quoted\" pieces café 日本語 日本語 harness 😀 the the\nΩ pieces back
+hub 1223  # panic: Started { nth: 0, title: "run:c00cxqdq" } outside a turn
+hub 1230  # panic: Thinking { text: "t05iziuq tokens stream\nrésumé of 日本語 😀 a/b 🦀rust of résumé stream 日本語 x ok 😀 arrives x\nΩ" } outside a turn
+hub 1252  # panic: Thinking { text: "t12lkthq naïve in x 日本語 über\n🦀rust \"quoted\" résumé in 😀 of tokens 🦀rust stream of 😀 😀 café\na/b x café back\\slash arrives Ω 😀 the" 
+hub 1254  # panic: Started { nth: 0, title: "run:c00xkqtq" } outside a turn
+hub 1257  # panic: Text { text: "r05evvoq a/b pieces über x back\\slash 日本語\na/b the tokens résumé a/b 🦀rust résumé in tokens in stream 日本語 the résumé" } outside a turn
+hub 1264  # panic: Text { text: "r02tukzq tokens the of terminal\nthe \"quoted\" résumé \"quoted\" harness naïve x a/b résumé in tokens\n\"quoted\" harness 🦀rust back\\slas
+hub 1265  # panic: assertion `left != right` failed: it is there again  left: SessionId(2) right: SessionId(2)
+hub 1271  # panic: Text { text: "r01xeriq the \"quoted\" stream harness in x 🦀rust x x\n😀 über \"quoted\" of café terminal arrives back\\slash naïve 😀 the 😀\nback\\slash ré
+hub 1276  # panic: Thinking { text: "t07phcoq\npieces 😀 terminal naïve 日本語 a/b \"quoted\" résumé a/b café a/b of\n\"qu" } outside a turn
+hub 1278  # panic: Text { text: "r04gettq naïve back\\slash 🦀rust résumé résumé x über naïve the naïve ok harness stream in\nnaïve\nstream in 🦀rust pieces ok über résumé ha
+hub 1279  # panic: Text { text: "r08mpnmq of über ok in 😀 terminal" } outside a turn
+hub 1291  # panic: Started { nth: 0, title: "run:c00ktqzq" } outside a turn
+hub 1296  # panic: Text { text: "r09zzoqq tokens über terminal résumé terminal the terminal \"quoted\" 🦀rust café 🦀rust in 日本語 of Ω" } outside a turn
+hub 1300  # panic: Text { text: "r01xvfqq harness" } outside a turn
+hub 1312  # panic: Thinking { text: "t05xzysq terminal stream back\\slash tokens \"quoted\" ok ok terminal 😀 arrives terminal the in Ω\narrives harness Ω a/b 日本語 naïve of 🦀
+hub 1337  # panic: Started { nth: 0, title: "run:c00ysvpq" } outside a turn
+hub 1339  # panic: Text { text: "r08dmzyq ok back\\slash\nx naïve in of a/b 🦀rust résumé Ω naïve x the\ntokens café café stream über über résumé\nnaïve harness Ω" } outside
+hub 1340  # panic: assertion `left != right` failed: it is there again  left: SessionId(3) right: SessionId(3)
+hub 1385  # panic: Text { text: "r03luroq harness Ω in harness üb" } outside a turn
+hub 1409  # panic: Started { nth: 0, title: "run:c00dgfqq" } outside a turn
+hub 1455  # panic: assertion `left != right` failed: it is there again  left: SessionId(1) right: SessionId(1)
+hub 1456  # panic: Thinking { text: "t05nsgcq arrives of ok 日本語 ok arrives résumé résumé Ω ok Ω résumé ok ok in arrives über" } outside a turn
+hub 1458  # panic: Started { nth: 0, title: "run:c00dewaq" } outside a turn
+hub 1460  # panic: Text { text: "r17xgreq the arrives\n日本語 😀 😀\n日本語 日本語 stream harness harness café x 日本語 stream 🦀rust tokens\nin of 😀 pieces 😀 stream a/b 😀 pieces über übe
+hub 1467  # panic: Text { text: "r11hwapq café stream Ω back\\slash Ω résumé x café the x stream stream ok\ntokens harness ok naïve" } outside a turn
+hub 1479  # panic: Text { text: "r10kuopq\nnaïve back\\slash tokens ok of arrives" } outside a turn
+hub 1480  # panic: Text { text: "r03ovwxq x \"quoted\" the stream tokens the über a/b back\\slash 😀 café résumé Ω in über café 😀 Ω ok terminal x back\\slash naïve \"quoted\
+hub 1485  # panic: Text { text: "r04wfvnq of terminal naïve\nrésumé 🦀rust 🦀rust of arrives ok über a/b in" } outside a turn
+hub 1487  # panic: Text { text: "r05nqmcq 😀 back\\slash résumé the terminal in\narrives arrives the 日本語 日本語 naïve harness terminal the über harness café arrives \"quoted\" 

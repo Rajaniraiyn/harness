@@ -29,3 +29,4 @@ llm = { workspace = true, features = ["testing"] }
 net = { workspace = true }
 rt = { workspace = true, features = ["sim"] }
 screen = { workspace = true }
+store = { workspace = true, features = ["testing"] }
