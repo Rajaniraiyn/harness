@@ -7,16 +7,15 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
-use proto::{Ask, Event, Link, Open, SessionId, Tell, Usage};
+use proto::{Ask, Choice, Event, Link, Open, SessionId, Tell, Usage, words};
 
 use crate::Shared;
 use crate::chat::{Change, Chat, Idle, Kept};
 use crate::command::{self, About, Command, Id};
 use crate::keep::{self, Loaded};
 use crate::log::Log;
-use crate::mention::{Place, mention};
+use crate::mention::{Place, Stamp, mention};
 
 /// Requests taken from one viewer, and events from the turn, before the
 /// others get their turn.
@@ -26,8 +25,6 @@ const BURST: usize = 32;
 const BEHIND: usize = 1 << 20;
 /// Bytes of the first message that name the session.
 const TITLE: usize = 80;
-/// How long who leaves may take to hear that they can.
-const GOODBYE: Duration = Duration::from_secs(2);
 
 /// What somebody is typing.
 struct Typing {
@@ -41,14 +38,15 @@ struct Typing {
 /// A front end. It may move from one session to another.
 pub(crate) struct Viewer {
     id: u64,
-    link: Link,
+    pub(crate) link: Link,
     /// Lines that wait for the turn to end: commands, and what comes after
     /// them.
     queue: VecDeque<String>,
     /// How much of what it asked the next [`Tell::State`] is about,
     seen: u64,
-    /// and what the last one said.
-    told: Option<(u64, bool, Vec<String>)>,
+    /// and what the last one said: that, whether the session works, and how
+    /// many lines wait. (Others cannot, without its asking for something.)
+    told: Option<(u64, bool, usize)>,
     /// How many questions it was asked, and what the last one is about while
     /// it is open.
     asked: u64,
@@ -56,6 +54,9 @@ pub(crate) struct Viewer {
     /// It waits for the models.
     wants_offers: bool,
     typing: Option<Typing>,
+    /// It did not hear yet what fits there. (Keys may come faster than
+    /// answers are found: only the last counts.)
+    wondering: bool,
     /// Where the mention begins for which git's index was looked at.
     mention: Option<u64>,
     recalling: Option<rt::JoinHandle<Vec<String>>>,
@@ -75,9 +76,19 @@ impl Viewer {
             question: None,
             wants_offers: false,
             typing: None,
+            wondering: false,
             mention: None,
             recalling: None,
             leaving: None,
+        }
+    }
+
+    /// It is somewhere else now: what it typed is of no more interest, once
+    /// that is answered.
+    fn typed(&mut self) {
+        self.mention = None;
+        if !self.wondering {
+            self.typing = None;
         }
     }
 
@@ -91,7 +102,7 @@ impl Viewer {
     }
 
     /// Its command did not work.
-    fn failed(&mut self, why: impl Into<String>) {
+    pub(crate) fn failed(&mut self, why: impl Into<String>) {
         let text = why.into();
         self.link.send(&Tell::Note { text, failed: true });
     }
@@ -111,6 +122,9 @@ impl Viewer {
 
 /// What a session begins with.
 pub(crate) struct Past {
+    /// Where it runs, and what it is called.
+    pub(crate) open: Arc<Open>,
+    pub(crate) title: String,
     pub(crate) chat: Chat,
     pub(crate) log: Log,
     /// Whoever comes first has the log from this one.
@@ -135,21 +149,21 @@ pub(crate) struct Session {
     quit: Option<Link>,
     /// Somebody went on elsewhere, and may come back.
     forked: bool,
-    /// The files here, once somebody typed a mention, and how many listings
-    /// of them were looked at.
+    /// The files here, once somebody typed a mention, and which listing
+    /// of them was looked at.
     place: Option<Arc<Place>>,
-    listings: u64,
+    listing: Option<Stamp>,
 }
 
 impl Session {
-    pub(crate) fn new(
-        id: SessionId,
-        open: Arc<Open>,
-        shared: Arc<Shared>,
-        past: Past,
-        viewer: Viewer,
-    ) -> Self {
-        let Past { chat, log, from } = past;
+    pub(crate) fn new(id: SessionId, shared: Arc<Shared>, past: Past, viewer: Viewer) -> Self {
+        let Past {
+            open,
+            chat,
+            log,
+            from,
+            ..
+        } = past;
         let mut session = Self {
             id,
             open,
@@ -163,7 +177,7 @@ impl Session {
             quit: None,
             forked: false,
             place: None,
-            listings: 0,
+            listing: None,
         };
         session.join(viewer, from);
         session
@@ -176,8 +190,8 @@ impl Session {
         if let Some(recall) = &self.shared.recall {
             recall.written().await;
         }
-        if let Some(mut link) = self.quit {
-            let _ = rt::timeout(GOODBYE, poll_fn(|cx| link.poll_flush(cx))).await;
+        if let Some(link) = self.quit {
+            crate::part(link).await;
         }
     }
 
@@ -187,13 +201,18 @@ impl Session {
         viewer.id = self.next_viewer;
         self.next_viewer += 1;
         viewer.told = None;
-        viewer.typing = None;
-        viewer.mention = None;
+        viewer.typed();
+        let note = match from {
+            Some(from) => format!("forked; /resume {from} gets back"),
+            // (Whoever begins may have meant to go on.)
+            None if self.log.is_empty() => self.shared.left(&self.open.cwd),
+            None => String::new(),
+        };
         let link = &mut viewer.link;
         link.send(&Tell::Opened {
             session: self.id,
             viewer: viewer.id,
-            left: self.shared.left(self.id),
+            note,
             from,
         });
         link.send(&Tell::Model {
@@ -225,6 +244,12 @@ impl Session {
         }
         again |= self.advance(cx);
         self.save();
+        // (In this order: a listing asked for wakes us when it is there.)
+        for i in 0..self.viewers.len() {
+            if std::mem::take(&mut self.viewers[i].wondering) {
+                self.suggest(i);
+            }
+        }
         self.look(cx);
         for i in (0..self.viewers.len()).rev() {
             again |= self.go_on(i, cx);
@@ -288,7 +313,7 @@ impl Session {
             Ask::Open { .. } => viewer.failed("already open"),
             Ask::Enter { text } => {
                 viewer.seen += 1;
-                (viewer.typing, viewer.mention) = (None, None);
+                viewer.typed();
                 if let Some(recall) = &self.shared.recall
                     && !text.trim().is_empty()
                 {
@@ -331,7 +356,7 @@ impl Session {
             }
             Ask::Suggest { nth, text, at } => {
                 viewer.typing = Some(Typing { nth, text, at });
-                self.suggest(i);
+                viewer.wondering = true;
             }
             Ask::Took { value } => {
                 if let Some(place) = &self.place {
@@ -345,14 +370,14 @@ impl Session {
                 None => viewer.link.send(&Tell::History { lines: Vec::new() }),
             },
             Ask::Warm => self.chat.warm_up(),
-            Ask::Leave => {
-                let goes_on = self.shared.background && self.is_busy();
-                let how = if goes_on {
-                    command::BACKGROUND
-                } else {
-                    command::STOP
+            Ask::Leave { ask } => {
+                viewer.seen += 1;
+                let how = match ask {
+                    true => None,
+                    false if self.is_busy() => Some(command::BACKGROUND),
+                    false => Some(command::STOP),
                 };
-                return self.exit(i, Some(how));
+                return self.exit(i, how);
             }
         }
         true
@@ -423,29 +448,13 @@ impl Session {
             }),
             (Id::Exit, how) => return self.exit(i, how),
             (Id::Usage, _) => {
-                let (context, usage) = (self.chat.context(), self.chat.usage());
-                viewer.link.send(&Tell::Usage { context, usage });
+                viewer.note(words::usage(self.chat.context(), self.chat.usage()));
             }
-            (Id::Model, None) => {
-                viewer.wants_offers = self.chat.discover();
-                self.ask_model(i);
-            }
-            (Id::Effort, None) => {
-                let now = self.chat.model().effort;
-                let choices = command::levels(self.chat.efforts(), now.as_deref());
-                let now = command::level(now.as_deref());
-                let question = command::question(id, choices, now, false);
-                viewer.ask(About::Command(id), question);
-            }
-            (Id::Resume, None) => {
-                let sessions = self.shared.sessions(self.id);
-                let question = command::question(id, sessions, "", false);
-                viewer.ask(About::Command(id), question);
-            }
-            (Id::Rewind, None) => {
-                let turns = command::turns(self.chat.turns().map(title));
-                let question = command::question(id, turns, "", false);
-                viewer.ask(About::Command(id), question);
+            (Id::Model | Id::Effort | Id::Resume | Id::Rewind, None) => {
+                if id == Id::Model {
+                    viewer.wants_offers = self.chat.discover();
+                }
+                self.complete(i, id);
             }
             (Id::Model, Some(name)) => self.change(i, Change::Model(name.to_owned()), false),
             // What a model takes is for its server to say: names tell only so
@@ -488,14 +497,11 @@ impl Session {
     /// Viewer `i` leaves, or is asked how. Whether it is still here.
     fn exit(&mut self, i: usize, how: Option<&str>) -> bool {
         let goes_on = self.shared.background && self.is_busy();
-        let viewer = &mut self.viewers[i];
         let background = match how {
             Some(command::STOP) => false,
             Some(command::BACKGROUND) if self.shared.background => true,
             _ if goes_on => {
-                let id = Id::Exit;
-                let question = command::question(id, command::exits(), "", false);
-                viewer.ask(About::Command(id), question);
+                self.complete(i, Id::Exit);
                 return true;
             }
             _ => false,
@@ -503,9 +509,7 @@ impl Session {
         let mut link = self.viewers.swap_remove(i).link;
         link.send(&Tell::Bye { background });
         if background || !self.viewers.is_empty() {
-            drop(rt::spawn(async move {
-                let _ = rt::timeout(GOODBYE, poll_fn(|cx| link.poll_flush(cx))).await;
-            }));
+            drop(rt::spawn(crate::part(link)));
         } else {
             self.queue.clear();
             self.chat.cancel();
@@ -533,39 +537,51 @@ impl Session {
         true
     }
 
-    /// Let viewer `i` choose a model.
-    fn ask_model(&mut self, i: usize) {
+    /// What there is to complete command `id` with, and what is set.
+    fn choices(&self, id: Id) -> (Vec<Choice>, String) {
+        let model = || self.chat.model();
+        match id {
+            Id::Model => (self.chat.models.offers(), model().name.unwrap_or_default()),
+            Id::Effort => {
+                let now = model().effort;
+                let levels = command::levels(self.chat.efforts(), now.as_deref());
+                (levels, command::level(now.as_deref()).to_owned())
+            }
+            Id::Resume => (self.shared.sessions(self.id, &self.open.cwd), String::new()),
+            Id::Rewind => (command::turns(self.chat.turns().map(title)), String::new()),
+            _ => (command::exits(), String::new()),
+        }
+    }
+
+    /// Let viewer `i` choose the rest of command `id`.
+    fn complete(&mut self, i: usize, id: Id) {
+        let (choices, now) = self.choices(id);
         let viewer = &mut self.viewers[i];
-        let now = self.chat.model().name.unwrap_or_default();
-        let choices = self.chat.models.offers();
-        let question = command::question(Id::Model, choices, &now, viewer.wants_offers);
-        viewer.ask(About::Command(Id::Model), question);
+        let more = id == Id::Model && viewer.wants_offers;
+        let question = command::question(id, choices, &now, more);
+        viewer.ask(About::Command(id), question);
     }
 
     /// Tell viewer `i` what fits where it types.
     fn suggest(&mut self, i: usize) {
-        let viewer = &mut self.viewers[i];
-        let Some(Typing { nth, text, at }) = &viewer.typing else {
+        let Some(typing) = self.viewers[i].typing.take() else {
             return;
         };
-        let (nth, at) = (*nth, *at);
+        let Typing { nth, ref text, at } = typing;
         let mut found = None;
         if at == 0 {
-            found = command::suggest(text, |id| match id {
-                Id::Model => {
-                    // (With none, it would only be asked again.)
-                    if !self.chat.models.asked {
-                        viewer.wants_offers = self.chat.discover();
-                    }
-                    self.chat.models.offers()
+            found = command::suggest(text, |id| {
+                // (With none, it would only be asked again.)
+                if id == Id::Model && !self.chat.models.asked {
+                    self.viewers[i].wants_offers = self.chat.discover();
                 }
-                Id::Effort => {
-                    let now = self.chat.model().effort;
-                    command::levels(self.chat.efforts(), now.as_deref())
+                match id {
+                    Id::Model | Id::Effort => self.choices(id).0,
+                    _ => Vec::new(),
                 }
-                _ => Vec::new(),
             });
         }
+        let viewer = &mut self.viewers[i];
         if found.is_none() {
             let typed = mention(text);
             let start = typed.map(|(start, ..)| at + start as u64);
@@ -586,12 +602,13 @@ impl Session {
             start: at + start as u64,
             choices,
         });
+        viewer.typing = Some(typing);
     }
 
     /// There may be other files than before.
     fn look(&mut self, cx: &mut Context<'_>) {
         if let Some(place) = &self.place
-            && place.changed(&mut self.listings, cx.waker())
+            && place.changed(&mut self.listing, cx.waker())
         {
             for i in 0..self.viewers.len() {
                 if self.viewers[i].mention.is_some() {
@@ -616,18 +633,22 @@ impl Session {
             viewer.leaving = None;
             let loaded = loaded.map_err(|e| e.to_string());
             match loaded.and_then(|l| crate::resume(&self.shared, &self.open, l)) {
-                Ok((open, title, past)) => {
-                    let viewer = self.viewers.swap_remove(i);
-                    let shared = Arc::clone(&self.shared);
-                    drop(rt::spawn(crate::begin(shared, open, title, past, viewer)));
-                    return false;
-                }
+                Ok(past) => return self.move_on(i, past),
                 Err(why) => viewer.failed(why),
             }
         }
         // The turn may be over, for which its commands wait.
         let waited = self.viewers[i].queue.len();
         waited > 0 && (!self.next_lines(i) || self.viewers[i].queue.len() < waited)
+    }
+
+    /// Viewer `i` leaves for a session that begins like this. (It is not
+    /// here any more.)
+    fn move_on(&mut self, i: usize, past: Past) -> bool {
+        let viewer = self.viewers.swap_remove(i);
+        let shared = Arc::clone(&self.shared);
+        drop(rt::spawn(crate::begin(shared, past, viewer)));
+        false
     }
 
     /// Tell everybody where things are, if that is news.
@@ -640,12 +661,10 @@ impl Session {
             }
             let said = self.queue.iter().filter(|(by, _)| *by == v.id);
             let waits = said.map(|(_, text)| text).chain(&v.queue);
-            let same = v.told.as_ref().is_some_and(|(seen, was, waited)| {
-                (*seen, *was) == (v.seen, busy) && waits.clone().eq(waited)
-            });
-            if !same {
-                let waits: Vec<String> = waits.cloned().collect();
-                v.told = Some((v.seen, busy, waits.clone()));
+            let now = Some((v.seen, busy, waits.clone().count()));
+            if v.told != now {
+                let waits = waits.cloned().collect();
+                v.told = now;
                 v.link.send(&Tell::State {
                     seen: v.seen,
                     busy,
@@ -658,19 +677,17 @@ impl Session {
     /// Viewer `i` goes on in a session of its own that begins like this one.
     /// Whether it is still here.
     fn fork(&mut self, i: usize) -> bool {
-        match (self.shared.prepare)((*self.open).clone()) {
+        match (self.shared.prepare)(Arc::clone(&self.open)) {
             Ok(setup) => {
                 let past = Past {
+                    open: Arc::clone(&self.open),
+                    title: self.shared.title(self.id),
                     chat: self.chat.fork(setup.tools),
                     log: self.log.clone(),
                     from: Some(self.id),
                 };
-                let viewer = self.viewers.swap_remove(i);
-                let title = self.shared.title(self.id);
-                let (open, shared) = (Arc::clone(&self.open), Arc::clone(&self.shared));
                 self.forked = true;
-                drop(rt::spawn(crate::begin(shared, open, title, past, viewer)));
-                false
+                self.move_on(i, past)
             }
             Err(why) => {
                 self.viewers[i].failed(why);
@@ -713,6 +730,7 @@ impl Session {
             self.begin();
         }
         let viewer = &mut self.viewers[i];
+        viewer.seen += 1;
         // Those before are taken, if not told yet.
         let taken = self.queue.len() - self.chat.waiting();
         let (mut at, mut texts) = (0, Vec::new());
@@ -806,9 +824,9 @@ impl Session {
                 viewer.failed(&**error);
             }
             if viewer.question == Some(About::Command(Id::Model)) {
-                self.ask_model(i);
+                self.complete(i, Id::Model);
             } else {
-                self.suggest(i);
+                viewer.wondering = true;
             }
         }
     }
@@ -827,7 +845,14 @@ impl Session {
                 continue;
             }
             match self.chat.poll_event(cx) {
-                Poll::Ready(Some(event)) => self.tell(event),
+                Poll::Ready(Some(event)) => {
+                    let summed_up = matches!(event, Event::Compacted { .. });
+                    self.tell(event);
+                    if summed_up && !self.chat.is_busy() {
+                        let usage = self.chat.turn_usage();
+                        self.tell(Event::Done { error: None, usage });
+                    }
+                }
                 Poll::Ready(None) => self.heard(self.chat.waiting()),
                 Poll::Pending if self.doze(cx) => {}
                 Poll::Pending => return false,

@@ -4,7 +4,7 @@ use std::future::poll_fn;
 use std::io;
 
 use os::{TermEvent, Terminal};
-use proto::{Ask, Choice, Event, Tell, words};
+use proto::{Choice, Event, Tell, words};
 
 use crate::Caps;
 use crate::core::Core;
@@ -24,7 +24,7 @@ pub(crate) async fn run(caps: Caps, first: Option<&str>) -> io::Result<u8> {
     let mut core = Core::open(hub, open).await?;
     let status = answer_all(&mut *term, &mut core, first).await;
     if status.is_ok() {
-        core.ask(&Ask::Leave);
+        core.leave(false);
         // (It is not there any more if the last line said to leave.)
         while !matches!(core.next().await, Ok(Tell::Bye { .. }) | Err(_)) {}
         core.gone().await;
@@ -107,8 +107,8 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
     let mut asked = false;
     // A line of the reply is not finished.
     let mut open = false;
-    // An idle conversation is summed up: nobody asked for that.
-    let mut idle = false;
+    // This turn sums the conversation up; nobody asked for that if it is idle.
+    let mut summing = None;
     let mut ok = true;
     loop {
         out.clear();
@@ -141,7 +141,6 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                     say(&["  ", label, "  ", detail]);
                 }
             }
-            Tell::Usage { context, usage } => say(&[&words::usage(context, usage)]),
             Tell::Question { nth, question } => {
                 asked = question.more;
                 let mut answer = None;
@@ -166,9 +165,11 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                     plain(&text, &mut out);
                     open = out.chars().last().map_or(open, |c| c != '\n');
                 }
-                Event::Compacting { idle: by_itself } => idle = by_itself,
-                Event::Compacted { .. } | Event::Done { .. } if std::mem::take(&mut idle) => {}
-                Event::Compacted { from, to, .. } => say(&[&words::compacted(from, to)]),
+                Event::Compacting { idle } => summing = Some(idle),
+                Event::Compacted { from, to } if summing == Some(false) => {
+                    say(&[&words::compacted(from, to)]);
+                }
+                Event::Done { .. } if summing.take() == Some(true) => {}
                 Event::Rewound { text, .. } => say(&[&words::rewound(&text)]),
                 Event::Done {
                     error: Some(why), ..

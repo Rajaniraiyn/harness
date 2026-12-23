@@ -9,8 +9,8 @@ use os::Conn;
 
 /// The longest line taken: more is no message but a mistake.
 const MAX_LINE: usize = 64 << 20;
-/// Buffer kept from one message to the next.
-const KEEP: usize = 64 << 10;
+/// Buffer kept from one message to the next: what is read at once.
+const KEEP: usize = 8 << 10;
 
 /// A stream of messages, both ways.
 ///

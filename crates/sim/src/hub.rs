@@ -100,7 +100,7 @@ impl World {
 
     async fn serve(&self) {
         let log = self.log.clone();
-        let prepare = move |_: Open| {
+        let prepare = move |_: Arc<Open>| {
             Ok(hub::Setup {
                 config: hub::Config {
                     providers: [true, false].map(forgetful).into(),
@@ -175,6 +175,8 @@ struct Front {
     turns: usize,
     /// What was asked to be suggested, and whether that was.
     typed: (u64, bool),
+    /// How many files the last answer had.
+    files: usize,
 }
 
 impl Front {
@@ -198,6 +200,7 @@ impl Front {
             asked: 0,
             turns: 0,
             typed: (0, true),
+            files: 0,
         };
         while front.session == SessionId::default() {
             front.hear().await;
@@ -259,7 +262,7 @@ impl Front {
                 self.others = choices.iter().map(|c| c.value.clone()).collect();
             }
             "rewind" => self.turns = question.choices.len(),
-            "sure" => assert_eq!(question.choices.len(), 3, "yes, first, no"),
+            proto::SURE => assert_eq!(question.choices.len(), 3, "yes, first, no"),
             _ => {}
         }
         self.question = Some((nth, question));
@@ -298,8 +301,9 @@ impl Front {
             } => {
                 assert!(nth <= self.typed.0);
                 self.typed.1 |= nth == self.typed.0;
-                let word = |c: &proto::Choice| c.value.starts_with(['/', '@']);
-                assert!(start > 4 || choices.iter().all(word));
+                let having = |mark| choices.iter().filter(|c| c.value.starts_with(mark)).count();
+                self.files = having('@');
+                assert!(start > 4 || self.files + having('/') == choices.len());
             }
             Tell::Question { nth, question } => self.asked(nth, question),
             Tell::Event {
@@ -326,19 +330,17 @@ impl Front {
                         assert!(!self.busy, "in the middle of a turn");
                         (self.busy, self.calls, self.summing) = (true, 0, Summing::Turn);
                     }
-                    Event::Done { .. } | Event::Cancelled { .. } | Event::Compacted { .. } => {
+                    Event::Done { .. } | Event::Cancelled { .. } => {
                         assert!(self.busy, "a turn that never began is over");
-                        let made = matches!(event, Event::Compacted { .. });
-                        assert!(!made || self.summing == Summing::Turn, "nobody began that");
                         (self.busy, self.summing) = (false, Summing::No);
                     }
                     Event::Shortening => {
-                        assert!(self.busy && self.calls == 0);
-                        assert_eq!(self.summing, Summing::No);
+                        assert!(self.busy && self.calls == 0 && self.summing == Summing::No);
                         self.summing = Summing::Step;
                     }
-                    Event::Shortened { from, .. } => {
-                        assert!(self.summing == Summing::Step && from > 0);
+                    Event::Compacted { from, .. } => {
+                        assert!(self.busy && from > 0);
+                        assert_ne!(self.summing, Summing::No, "nobody began that");
                         self.summing = Summing::No;
                     }
                     Event::Rewound { ref text, .. } => {
@@ -360,10 +362,9 @@ impl Front {
                 }
                 push(&mut self.log, event);
             }
-            Tell::Unsaid { texts } => {
+            Tell::Unsaid { mut texts } => {
                 // (Commands wait as well.)
-                let texts = texts.into_iter().filter(|t| !t.starts_with('/'));
-                let texts: Vec<_> = texts.collect();
+                texts.retain(|t| !t.starts_with('/'));
                 self.unheard.retain(|t| !texts.contains(t));
                 self.unsaid.extend(texts);
             }
@@ -412,7 +413,10 @@ impl Front {
                     self.unheard.push_back(text.clone());
                     self.enter(text);
                 }
-                16 => self.link.send(&Ask::Unsay),
+                16 => {
+                    self.sent += 1;
+                    self.link.send(&Ask::Unsay);
+                }
                 6 | 7 => self.cancel(),
                 8 => self.enter("/clear"),
                 9 | 10 => self.enter("/resume"),
@@ -435,7 +439,7 @@ impl Front {
                 13 => self.enter("/model"),
                 14 if rng.chance(1, 2) => return None,
                 15 if rng.chance(1, 2) => {
-                    self.link.send(&Ask::Leave);
+                    self.link.send(&Ask::Leave { ask: false });
                     let link = &mut self.link;
                     // It says goodbye and closes, whatever it said before.
                     let _ = poll_fn(|cx| link.poll_flush(cx)).await;
@@ -518,6 +522,15 @@ async fn story(world: World, seed: u64) {
         front.listen(Duration::from_secs(1)).await;
         assert_eq!(front.seen, front.sent, "all of it was taken care of");
         assert!(front.typed.1, "it was answered");
+        // The listing may be new to the hub: it says so when it is there.
+        front.link.send(&Ask::Suggest {
+            nth: front.typed.0 + 1,
+            text: "@".to_owned(),
+            at: 0,
+        });
+        front.typed = (front.typed.0 + 1, false);
+        front.listen(Duration::from_secs(1)).await;
+        assert!(front.files > 0, "there are files here");
         let mut late = Front::open(&world, &mut rng).await;
         late.enter(format!("/resume {}", front.session));
         late.listen(Duration::from_secs(1)).await;
@@ -612,7 +625,9 @@ pub fn run(seed: u64) -> Report {
     let client = server.client(|o| o.idle_timeout(Duration::from_secs(30)));
     let mut rng = Rng::derive(seed, "files");
     let fs = SimFs::new(Rng::derive(seed, "fs"), FsFaults::default());
-    fs.repo(std::path::Path::new("/a"), 20, &mut rng);
+    for place in ["/a", "/b"] {
+        fs.repo(std::path::Path::new(place), 20, &mut rng);
+    }
     let world = World {
         door: Arc::default(),
         client,

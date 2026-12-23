@@ -78,7 +78,7 @@ fn choice(m: &find::Match, quote: &str) -> Choice {
     let base = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
     let (folder, name) = path.split_at(base);
     let split = m.positions.partition_point(|&p| p < base);
-    let marks = |at: &[usize], from| at.iter().map(|&p| (p - from) as u64).collect();
+    let marks = |at: &[usize], from| at.iter().map(|&p| p - from).collect();
     Choice {
         value: mention_text(path, quote),
         label: name.to_owned(),
@@ -91,7 +91,7 @@ fn choice(m: &find::Match, quote: &str) -> Choice {
 }
 
 /// When the index was read: `(len, mtime)`.
-type Stamp = (u64, Option<u128>);
+pub(crate) type Stamp = (u64, Option<u128>);
 
 #[derive(Default)]
 struct Listing {
@@ -100,8 +100,6 @@ struct Listing {
     stamp: Option<Stamp>,
     files: Option<find::Files>,
     loading: bool,
-    /// How many were read so far.
-    count: u64,
     /// Who waits for the next.
     waiting: Vec<Waker>,
 }
@@ -153,7 +151,6 @@ impl Place {
         if let Some((stamp, newer)) = read {
             listing.stamp = Some(stamp);
             listing.files.get_or_insert_default().update(newer);
-            listing.count += 1;
         }
         // (Those it is not for look again and wait on.)
         listing.waiting.drain(..).for_each(Waker::wake);
@@ -171,14 +168,14 @@ impl Place {
         Some((stamp, files))
     }
 
-    /// Whether there is another listing than number `seen`; `waker` hears of
+    /// Whether there is another listing than the one of `seen`; `waker` hears of
     /// it if one is being read.
-    pub(crate) fn changed(&self, seen: &mut u64, waker: &Waker) -> bool {
+    pub(crate) fn changed(&self, seen: &mut Option<Stamp>, waker: &Waker) -> bool {
         let mut listing = self.lock();
         if listing.loading && !listing.waiting.iter().any(|w| w.will_wake(waker)) {
             listing.waiting.push(waker.clone());
         }
-        std::mem::replace(seen, listing.count) != listing.count
+        std::mem::replace(seen, listing.stamp) != listing.stamp
     }
 
     /// The best files for `query`.

@@ -212,23 +212,25 @@ inside the process.
 | A front end asks | and is told |
 |---|---|
 | `Open` (version, directory, environment), first | `Opened`, then the log so far as `Event`s and what follows |
-| `Enter`: a line the user entered, a message or a `/` command | `Event`s, `Ran`, `Note`, `Help`, `Usage`, or a `Question` |
+| `Enter`: a line the user entered, a message or a `/` command | `Event`s, `Ran`, `Note`, `Help`, or a `Question` |
 | `Answer`: a choice's value, or none | what the command would have been told |
 | `Suggest`: a text and where the cursor is; `Took`: what was picked | `Suggestions`: what fits there |
 | `Unsay`: take back what waits | `Unsaid` |
 | `Cancel`, `History`, `Warm`, `Leave` | `State`, `History`, —, `Bye` or a `Question` |
 
-`State` comes whenever it changes: whether the session works, what waits, and
+A front end need ask what fits only for an input that begins with a `/`, or
+behind an `@`; of several asks at once the hub answers the last. `State` comes
+whenever it changes: whether the session works, what waits, and
 how many of this front end's asks are done with (`seen`). So a front end knows
 when a line has had its effect without a request having an id. A message taken
 during a turn steers it; `Event::Said` tells when the model got it. A
 `Question` is a prompt and `Choice`s; `SURE` marks one whose first choice is
-yes. `words` has the sentences every front end needs: tokens, usage, what a
-compaction did.
+yes. `words` has the sentences the hub and every front end
+need: tokens, usage, what a compaction did.
 
 ## hub
 
-`Hub::new(client, fs, background, keep, prepare)`; `fs` is where `@` looks,
+`Hub::new(client, fs, background, keep, prepare)`: `fs` is where `@` looks,
 `keep` where conversations and entered lines are written down, if anywhere; `prepare` makes a session's model
 configuration and tools from what its front end said of its place. `attach`
 serves one connection, `serve` a listener until nobody has been connected and

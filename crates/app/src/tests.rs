@@ -214,7 +214,7 @@ fn hub_on(
     config: Config,
     background: bool,
 ) -> Hub {
-    let prepare = move |_: proto::Open| {
+    let prepare = move |_: Arc<proto::Open>| {
         Ok(Setup {
             config: config.clone(),
             tools: vec![Box::new(Count::default())],

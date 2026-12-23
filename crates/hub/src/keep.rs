@@ -471,15 +471,17 @@ impl Replay {
             Message::User(parts) if summary => {
                 let (from, to) = (self.input, parts.iter().map(size).sum::<usize>() as u64 / 4);
                 if from > 0 {
-                    let usage = proto::Usage::default();
-                    self.events.extend(if self.turn.is_some() {
-                        [Event::Shortening, Event::Shortened { from, to }]
+                    let (within, made) = (self.turn.is_some(), Event::Compacted { from, to });
+                    if within {
+                        self.events.extend([Event::Shortening, made]);
                     } else {
-                        [
-                            Event::Compacting { idle: false },
-                            Event::Compacted { from, to, usage },
-                        ]
-                    });
+                        let begun = Event::Compacting { idle: false };
+                        let over = Event::Done {
+                            error: None,
+                            usage: proto::Usage::default(),
+                        };
+                        self.events.extend([begun, made, over]);
+                    }
                 }
                 self.said(texts(message).skip(1), false);
             }

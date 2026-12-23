@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use llm::{Error, Provider};
+use llm::Provider;
 
-use crate::host::{failed, send};
+use crate::host::fetch;
 
 /// Pages of a model list worth reading.
 const MAX_PAGES: usize = 20;
@@ -153,12 +153,8 @@ async fn list(
     let pages = async {
         let mut after = None;
         for _ in 0..MAX_PAGES {
-            let response = send(&client, provider.models(after.as_deref())).await?;
-            let status = response.status;
-            let body = response.bytes_limited(MAX_PAGE).await.map_err(failed)?;
-            if !status.is_success() {
-                return Err(Error::status(status.as_u16(), None, &body));
-            }
+            let request = provider.models(after.as_deref());
+            let body = fetch(&client, request, MAX_PAGE).await?;
             let page = provider.model_page(&body)?;
             offers.extend(page.models.into_iter().map(|model| Offer {
                 provider: index,
@@ -169,7 +165,7 @@ async fn list(
                 break;
             }
         }
-        Ok(())
+        Ok::<_, llm::Error>(())
     };
     let error = match rt::timeout(LIST_TIMEOUT, pages).await {
         Ok(Ok(())) => None,

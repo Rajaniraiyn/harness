@@ -160,8 +160,6 @@ struct Session {
     answered: u64,
     /// and how often we asked what fits.
     queries: u64,
-    /// We said that we are gone.
-    leaving: bool,
     /// It is over, and this is how.
     quit: Option<Exit>,
 }
@@ -246,7 +244,6 @@ impl Session {
             transcript: Transcript::default(),
             answered: 0,
             queries: 0,
-            leaving: false,
             quit: None,
         })
     }
@@ -290,12 +287,15 @@ impl Session {
 
     fn banner(&mut self) {
         self.say(&format!("harness \u{b7} {}", self.core.model), DIM);
-        let left = match self.core.left {
-            0 => return,
-            1 => "another session is still here: /resume".to_owned(),
-            n => format!("{n} other sessions are still here: /resume"),
-        };
-        self.say(&left, DIM);
+        let note = std::mem::take(&mut self.core.note);
+        self.remark(&note);
+    }
+
+    /// What the hub has to say about a session that was just opened.
+    fn remark(&mut self, note: &str) {
+        if !note.is_empty() {
+            self.say(note, DIM);
+        }
     }
 
     /// Assert the editor's and painter's invariants (debug builds, tests, sim).
@@ -471,10 +471,9 @@ impl Session {
             self.impatient = false;
             self.do_input(input)?;
         }
-        if self.closed.is_some() && self.quit.is_none() && !self.leaving && !self.core.owes() {
+        if self.closed.is_some() && self.quit.is_none() && !self.core.owes() {
             // Nobody is left to ask.
-            self.leaving = true;
-            self.core.ask(&Ask::Leave);
+            self.core.leave(false);
         }
         Ok(())
     }
@@ -548,17 +547,13 @@ impl Session {
                 self.editor.new_line();
                 self.dirty = true;
             }
-            Outcome::Eof => self.exit(),
+            // The hub asks how, when that makes a difference.
+            Outcome::Eof => self.core.leave(true),
             Outcome::Suspend => self.suspend()?,
             Outcome::ClearScreen => self.clear_screen(),
             _ => self.dirty = true,
         }
         Ok(())
-    }
-
-    /// Leave; the hub asks how, when that makes a difference.
-    fn exit(&mut self) {
-        self.core.enter("/exit".to_owned(), true);
     }
 
     // ── choosing ─────────────────────────────────────────────────────────
@@ -612,7 +607,7 @@ impl Session {
         if !self.term.has_job_control() {
             // Ctrl+Z on an empty line ends input, as on a console.
             if self.picker.is_none() && self.editor.text().is_empty() {
-                self.exit();
+                self.core.leave(true);
             }
             return Ok(());
         }
@@ -695,7 +690,6 @@ impl Session {
                 }
                 self.done(KEYS);
             }
-            Tell::Usage { context, usage } => self.done(&words::usage(context, usage)),
             Tell::Question { nth, question } => match &mut self.picker {
                 // (One that was left does not come back.)
                 Some(picker) if picker.nth == nth => picker.ask(question),
@@ -736,11 +730,9 @@ impl Session {
                 });
             }
             // Another session: its model follows, then all that was said.
-            Tell::Opened { from, .. } => {
+            Tell::Opened { note, .. } => {
                 self.transcript = Transcript::default();
-                if let Some(from) = from {
-                    self.say(&format!("forked; /resume {from} gets back"), DIM);
-                }
+                self.remark(&note);
                 self.painter.command_done(Some(0));
             }
         }
@@ -785,7 +777,6 @@ impl Session {
                     self.transcript = Transcript::default();
                 }
                 let ended = match &event {
-                    Event::Compacted { usage, .. } => Some((0, *usage)),
                     Event::Done { error, usage } => Some((i32::from(error.is_some()), *usage)),
                     _ => None,
                 };
@@ -835,7 +826,7 @@ impl Session {
             return false;
         }
         // (The model may hear it just now: the hub knows.)
-        self.core.ask(&Ask::Unsay);
+        self.core.unsay();
         true
     }
 
@@ -901,7 +892,8 @@ impl Session {
         let before = &self.editor.text()[..self.editor.cursor()];
         let at = before.floor_char_boundary(before.len().saturating_sub(TYPED));
         let typed = &before[at..];
-        if !typed.contains(proto::TRIGGERS) {
+        // (Else there is nothing.)
+        if !before.starts_with('/') && !typed.contains('@') {
             self.asked = None;
             self.editor.set_suggestions(key, 0, Vec::new());
             return;

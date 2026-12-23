@@ -30,11 +30,7 @@ use std::str::FromStr;
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 9;
-
-/// Without one of these before the cursor there is nothing to
-/// [suggest](Ask::Suggest).
-pub const TRIGGERS: [char; 2] = ['/', '@'];
+pub const VERSION: u64 = 10;
 
 /// Who said what no viewer did: a tool, about something it left running.
 pub const NOBODY: u64 = 0;
@@ -126,7 +122,7 @@ pub enum Ask {
         text: String,
     },
     /// Take back what you entered and nobody did anything about yet; answered
-    /// by [`Tell::Unsaid`].
+    /// by [`Tell::Unsaid`]. A [`Tell::State`] follows.
     Unsay,
     /// Stop the reply; nothing if there is none. What it did not hear begins
     /// the next one. A [`Tell::State`] follows.
@@ -140,7 +136,9 @@ pub enum Ask {
         value: Option<String>,
     },
     /// What could be entered here? Answered by [`Tell::Suggestions`], again
-    /// whenever more is known, until the next of these.
+    /// whenever more is known, until the next of these or a line is entered;
+    /// of several at once, the last is. There is something only for an input
+    /// that begins with a `/`, and behind an `@`: else, no need to ask.
     Suggest {
         /// To tell the answers apart: they have the same.
         nth: u64,
@@ -158,9 +156,14 @@ pub enum Ask {
     History,
     /// The user is up to something: get ready.
     Warm,
-    /// The user is gone and cannot be asked. A reply under way goes on if it
-    /// can, else the session ends, unless others watch it: [`Tell::Bye`].
-    Leave,
+    /// Leave: [`Tell::Bye`], and then the stream closes. The session ends,
+    /// unless others watch it. A [`Tell::State`] follows if it does not come
+    /// to that.
+    Leave {
+        /// The user can be asked how, should a reply be under way. (Else it
+        /// goes on without them, if it can.)
+        ask: bool,
+    },
 }
 
 /// Something to choose.
@@ -175,9 +178,9 @@ pub struct Choice {
     /// And what to show less of, beside it.
     pub detail: String,
     /// Where characters of the label are that the user typed,
-    pub marks: Vec<u64>,
+    pub marks: Vec<usize>,
     /// and of the detail.
-    pub detail_marks: Vec<u64>,
+    pub detail_marks: Vec<usize>,
     /// Shown in place of the inserted text, which stays in one piece.
     pub token: Option<String>,
 }
@@ -274,8 +277,8 @@ pub enum Tell {
         session: SessionId,
         /// Your number in it (see [`Event::Said`]).
         viewer: u64,
-        /// Sessions in the same place that nobody watches.
-        left: u64,
+        /// What there is to know about it, if anything.
+        note: String,
         /// It goes on from this one, whose log you have: only what is new
         /// follows.
         from: Option<SessionId>,
@@ -287,8 +290,8 @@ pub enum Tell {
     },
     /// Where things are, after all that was told before.
     State {
-        /// How many [`Ask::Enter`], [`Ask::Cancel`] and [`Ask::Answer`] of
-        /// yours that takes into account.
+        /// How many of your asks that takes into account: [`Ask::Enter`],
+        /// [`Ask::Unsay`], [`Ask::Cancel`], [`Ask::Answer`], [`Ask::Leave`].
         seen: u64,
         /// A reply is under way.
         busy: bool,
@@ -311,13 +314,6 @@ pub enum Tell {
     Help {
         /// They, and what they do.
         commands: Vec<Choice>,
-    },
-    /// The tokens used.
-    Usage {
-        /// Input tokens of the last request: how long the conversation is.
-        context: u64,
-        /// All of the conversation's.
-        usage: Usage,
     },
     /// The user is to decide something. What they enter meanwhile waits.
     Question {
@@ -432,21 +428,13 @@ pub enum Event {
         /// cache about to forget the conversation.
         idle: bool,
     },
-    /// That turn is over, and the conversation is its summary.
-    Compacted {
-        /// About how many tokens the conversation was long,
-        from: u64,
-        /// and is.
-        to: u64,
-        /// Tokens of the turn.
-        usage: Usage,
-    },
     /// In the middle of a turn: the conversation is about as long as the model
     /// can read, and is summed up before it goes on.
     Shortening,
-    /// It was, and the turn goes on.
-    Shortened {
-        /// About how many tokens it was long,
+    /// The conversation is its summary now. The turn goes on, or is
+    /// [over](Self::Done) if it was for that.
+    Compacted {
+        /// About how many tokens the conversation was long,
         from: u64,
         /// and is.
         to: u64,

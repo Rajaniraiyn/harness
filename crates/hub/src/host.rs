@@ -92,10 +92,7 @@ const PACK: usize = 16 << 10;
 
 /// Send it, compressed if it is long and the server is known to take that:
 /// all of a conversation goes out with every request, and uploads are slow.
-pub(crate) async fn send(
-    client: &net::Client,
-    mut request: Request,
-) -> Result<net::Response, Error> {
+async fn send(client: &net::Client, mut request: Request) -> Result<net::Response, Error> {
     let body = request
         .body
         .take()
@@ -114,6 +111,22 @@ pub(crate) async fn send(
         }
     }
     post(client, &request, body, "").await
+}
+
+/// Send it, and get all of a short answer.
+pub(crate) async fn fetch(
+    client: &net::Client,
+    request: Request,
+    max: u64,
+) -> Result<bytes::Bytes, Error> {
+    let response = send(client, request).await?;
+    let status = response.status;
+    let body = response.bytes_limited(max).await.map_err(failed)?;
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(Error::status(status.as_u16(), None, &body))
+    }
 }
 
 async fn post(
@@ -137,7 +150,7 @@ async fn post(
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "it is what `map_err` passes")]
-pub(crate) fn failed(e: net::NetError) -> Error {
+fn failed(e: net::NetError) -> Error {
     use net::NetError::{Invalid, Tls, Unsupported};
     Error {
         transient: !matches!(e, Invalid(_) | Tls(_) | Unsupported(_)),

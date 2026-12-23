@@ -157,6 +157,22 @@ impl<'a> Decode<'a> for u64 {
     }
 }
 
+/// (Like `u64`.)
+impl Encode for usize {
+    fn encode(&self, w: &mut Writer) {
+        (*self as u64).encode(w);
+    }
+}
+
+impl<'a> Decode<'a> for usize {
+    fn decode(r: &mut Reader<'a>) -> Result<Self, Error> {
+        let at = *r;
+        let n = u64::decode(r)?;
+        n.try_into()
+            .or_else(|_| at.fail("expected a smaller number"))
+    }
+}
+
 impl<T: Encode> Encode for Option<T> {
     fn encode(&self, w: &mut Writer) {
         match self {

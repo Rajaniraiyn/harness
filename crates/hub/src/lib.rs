@@ -31,12 +31,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use proto::{Ask, Choice, Link, Open, SessionId, Tell};
+use proto::{Ask, Choice, Link, Open, SessionId};
 use rt::sync::AtomicWaker;
 
 use mention::Place;
 use recall::Recall;
-use session::Viewer;
+use session::{Past, Session, Viewer};
 
 pub use chat::Config;
 pub use discover::{Repo, discover};
@@ -46,6 +46,8 @@ pub use keep::Keep;
 pub const IDLE: Duration = Duration::from_secs(10);
 /// How long a new connection may take to say what it wants.
 const GREETING: Duration = Duration::from_secs(10);
+/// How long who leaves may take to hear that they can.
+const GOODBYE: Duration = Duration::from_secs(2);
 
 /// Saved sessions in a list: of the same place, and of others.
 const SAVED: usize = 20;
@@ -68,7 +70,7 @@ impl fmt::Debug for Setup {
 
 /// Makes a session's [`Setup`] from what its front end said of its place;
 /// or says what is missing.
-pub type Prepare = Box<dyn Fn(Open) -> Result<Setup, String> + Send + Sync>;
+pub type Prepare = Box<dyn Fn(Arc<Open>) -> Result<Setup, String> + Send + Sync>;
 
 /// A session, as the others see it.
 struct Entry {
@@ -108,12 +110,6 @@ struct State {
 impl State {
     fn session(&mut self, id: SessionId) -> Option<&mut Entry> {
         self.sessions.iter_mut().find(|e| e.id == id)
-    }
-
-    /// Where session `id` runs.
-    fn cwd(&self, id: SessionId) -> Option<&str> {
-        let session = self.sessions.iter().find(|e| e.id == id);
-        session.map(|e| &*e.cwd)
     }
 
     fn is_idle(&self) -> bool {
@@ -169,9 +165,7 @@ impl Shared {
         let changed = before != (entry.busy, entry.viewers);
         if ends {
             // Nobody finds it from here on.
-            if let Some(at) = state.sessions.iter().position(|e| e.id == id) {
-                state.sessions.remove(at);
-            }
+            state.sessions.retain(|e| e.id != id);
         }
         drop(state);
         if ends || changed {
@@ -224,16 +218,14 @@ impl Shared {
         }
     }
 
-    /// Every session but `id`: those of its place first, the newest first.
-    fn sessions(&self, id: SessionId) -> Vec<Choice> {
+    /// Every session but `id`: those at `cwd` first, the newest first.
+    fn sessions(&self, id: SessionId, cwd: &str) -> Vec<Choice> {
         let state = self.lock();
-        let cwd = state.cwd(id);
-        let place = cwd.unwrap_or_default().to_owned();
         let running: Vec<_> = state.sessions.iter().filter_map(|e| e.saved).collect();
         let mut list = Vec::new();
         for here in [true, false] {
             for e in state.sessions.iter().rev() {
-                if e.id != id && (Some(&*e.cwd) == cwd) == here {
+                if e.id != id && (e.cwd == cwd) == here {
                     let state = match (e.busy, e.viewers) {
                         (true, 0) => "running in the background",
                         (true, _) => "running",
@@ -245,7 +237,7 @@ impl Shared {
             }
         }
         drop(state);
-        list.extend(self.saved(&place, &running));
+        list.extend(self.saved(cwd, &running));
         list
     }
 
@@ -271,12 +263,14 @@ impl Shared {
         saved.iter().map(about).collect()
     }
 
-    /// How many sessions in the place of `id` nobody watches.
-    fn left(&self, id: SessionId) -> u64 {
-        let state = self.lock();
-        let cwd = state.cwd(id);
-        let left = |e: &&Entry| e.id != id && e.viewers == 0 && Some(&*e.cwd) == cwd;
-        state.sessions.iter().filter(left).count() as u64
+    /// What to say of the sessions at `cwd` that nobody watches.
+    fn left(&self, cwd: &str) -> String {
+        let left = |e: &&Entry| e.viewers == 0 && e.cwd == cwd;
+        match self.lock().sessions.iter().filter(left).count() {
+            0 => String::new(),
+            1 => "another session is still here: /resume".to_owned(),
+            n => format!("{n} other sessions are still here: /resume"),
+        }
     }
 }
 
@@ -321,7 +315,13 @@ impl Hub {
     pub fn attach(&self, conn: Box<dyn os::Conn>) {
         let shared = Arc::clone(&self.0);
         shared.update(|s| s.greeting += 1);
-        drop(rt::spawn(greet(shared, Link::new(conn))));
+        drop(rt::spawn(async move {
+            let begun = greet(&shared, Link::new(conn)).await;
+            shared.update(|s| s.greeting -= 1);
+            if let Some((past, viewer)) = begun {
+                begin(shared, past, viewer).await;
+            }
+        }));
     }
 
     /// Serve everybody who connects, until nobody has been connected and
@@ -365,69 +365,65 @@ impl Hub {
     }
 }
 
-/// Hear what a new connection wants, and begin its session.
-async fn greet(shared: Arc<Shared>, mut link: Link) {
+/// Hear what a new connection wants: a session that begins like this.
+async fn greet(shared: &Arc<Shared>, mut link: Link) -> Option<(Past, Viewer)> {
     let first = rt::timeout(GREETING, poll_fn(|cx| link.poll_next::<Ask>(cx))).await;
     let begun = match first {
         Ok(Ok(Some(Ask::Open { open }))) if open.version == proto::VERSION => {
             let open = Arc::new(open);
-            (shared.prepare)((*open).clone()).map(|setup| (open, setup))
+            (shared.prepare)(Arc::clone(&open)).map(|setup| (open, setup))
         }
         Ok(Ok(Some(Ask::Open { .. }))) => Err("another version of harness is running".to_owned()),
         Ok(Ok(Some(_))) => Err("the session has to be opened first".to_owned()),
-        _ => {
-            shared.update(|s| s.greeting -= 1);
-            return;
-        }
+        _ => return None,
     };
-    let (open, setup) = match begun {
-        Ok(begun) => begun,
+    let mut viewer = Viewer::new(link);
+    match begun {
+        Ok((open, setup)) => {
+            let mut chat = converse(shared, &open, setup);
+            chat.keeper = shared.keep.clone().map(|k| keep::Keeper::new(k, &open.cwd));
+            let past = Past {
+                open,
+                title: String::new(),
+                chat,
+                log: log::Log::default(),
+                from: None,
+            };
+            Some((past, viewer))
+        }
         Err(why) => {
-            link.send(&Tell::Note {
-                text: why,
-                failed: true,
-            });
-            let _ = rt::timeout(GREETING, poll_fn(|cx| link.poll_flush(cx))).await;
-            shared.update(|s| s.greeting -= 1);
-            return;
+            viewer.failed(why);
+            part(viewer.link).await;
+            None
         }
-    };
-    let mut chat = converse(&shared, &open, setup);
-    chat.keeper = shared.keep.clone().map(|k| keep::Keeper::new(k, &open.cwd));
-    shared.update(|s| s.greeting -= 1);
-    let past = session::Past {
-        chat,
-        log: log::Log::default(),
-        from: None,
-    };
-    begin(shared, open, String::new(), past, Viewer::new(link)).await;
+    }
+}
+
+/// Close `link` once the other end has heard all, or takes too long.
+async fn part(mut link: Link) {
+    let _ = rt::timeout(GOODBYE, poll_fn(|cx| link.poll_flush(cx))).await;
 }
 
 /// A new conversation on that.
 fn converse(shared: &Arc<Shared>, open: &Arc<Open>, setup: Setup) -> chat::Chat {
     let subs: sub::Tools = {
         let (shared, open) = (Arc::clone(shared), Arc::clone(open));
-        Arc::new(move || (shared.prepare)((*open).clone()).map(|setup| setup.tools))
+        Arc::new(move || (shared.prepare)(Arc::clone(&open)).map(|setup| setup.tools))
     };
     let client = shared.client.clone();
     chat::Chat::new(setup.config, client, setup.tools, Some(subs))
 }
 
 /// What a saved session goes on with, for whoever has `open`.
-fn resume(
-    shared: &Arc<Shared>,
-    open: &Open,
-    loaded: keep::Loaded,
-) -> Result<(Arc<Open>, String, session::Past), String> {
+fn resume(shared: &Arc<Shared>, open: &Open, loaded: keep::Loaded) -> Result<Past, String> {
     if !shared.background && loaded.cwd != open.cwd {
         return Err(format!("that session is in {}: go on there", loaded.cwd));
     }
-    let open = Open {
+    let open = Arc::new(Open {
         cwd: loaded.cwd.clone(),
         ..open.clone()
-    };
-    let setup = (shared.prepare)(open.clone())?;
-    let open = Arc::new(open);
+    });
+    let setup = (shared.prepare)(Arc::clone(&open))?;
     let mut chat = converse(shared, &open, setup);
     let mut log = log::Log::default();
     let events = loaded.events(|name, input| chat.title(name, input));
@@ -436,29 +432,24 @@ fn resume(
     }
     let title = loaded.title.clone();
     chat.resume(loaded)?;
-    let past = session::Past {
+    Ok(Past {
+        open,
+        title,
         chat,
         log,
         from: None,
-    };
-    Ok((open, title, past))
+    })
 }
 
 /// Run a session that begins with this past, for `viewer`.
-async fn begin(
-    shared: Arc<Shared>,
-    open: Arc<Open>,
-    title: String,
-    past: session::Past,
-    viewer: Viewer,
-) {
+async fn begin(shared: Arc<Shared>, past: Past, viewer: Viewer) {
     let id = shared.update(|s| {
         s.next += 1;
         let id = SessionId(s.next);
         let entry = Entry {
             id,
-            cwd: open.cwd.clone(),
-            title,
+            cwd: past.open.cwd.clone(),
+            title: past.title.clone(),
             busy: false,
             viewers: 1,
             saved: past.chat.saved(),
@@ -468,6 +459,6 @@ async fn begin(
         s.sessions.push(entry);
         id
     });
-    let session = session::Session::new(id, open, Arc::clone(&shared), past, viewer);
+    let session = Session::new(id, Arc::clone(&shared), past, viewer);
     session.run().await;
 }

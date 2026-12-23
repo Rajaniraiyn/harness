@@ -17,8 +17,8 @@ pub(crate) struct Core {
     link: Link,
     /// Our number among those who watch the session.
     me: u64,
-    /// Sessions of this place nobody watches.
-    pub(crate) left: u64,
+    /// What the hub said when the session was opened.
+    pub(crate) note: String,
     pub(crate) model: Model,
     /// A turn is under way.
     busy: bool,
@@ -41,7 +41,7 @@ impl Core {
         Self {
             link: Link::new(conn),
             me: 0,
-            left: 0,
+            note: String::new(),
             model: Model::default(),
             busy: false,
             waits: Vec::new(),
@@ -60,6 +60,7 @@ impl Core {
         loop {
             match core.next().await? {
                 Tell::Note { text, failed: true } => return Err(io::Error::other(text)),
+                Tell::Opened { note, .. } => core.note = note,
                 Tell::Model { .. } => return Ok(core),
                 _ => {}
             }
@@ -97,8 +98,8 @@ impl Core {
     /// here now, and no longer in it; so are the lines that wait.)
     pub(crate) fn heard(&mut self, mut tell: Tell) -> Option<Tell> {
         match &mut tell {
-            Tell::Opened { viewer, left, .. } => {
-                (self.me, self.left) = (*viewer, *left);
+            Tell::Opened { viewer, .. } => {
+                self.me = *viewer;
                 (self.busy, self.stopping) = (false, false);
             }
             Tell::Model { model } => self.model = std::mem::take(model),
@@ -118,10 +119,8 @@ impl Core {
                     let event = Event::Cancelled { usage: *usage };
                     return Some(Tell::Event { event });
                 }
-                Event::Cancelled { .. } | Event::Compacted { .. } | Event::Cleared => {
-                    self.stopping = false;
-                }
-                Event::Said { .. } => {}
+                Event::Cancelled { .. } | Event::Cleared => self.stopping = false,
+                Event::Said { .. } | Event::Compacted { .. } => {}
                 _ => return None,
             },
             _ => {}
@@ -133,6 +132,12 @@ impl Core {
         self.link.send(ask);
     }
 
+    /// Ask for something the hub [takes care of](Tell::State::seen).
+    fn want(&mut self, ask: &Ask) {
+        self.sent += 1;
+        self.ask(ask);
+    }
+
     /// Whether the hub has yet to take care of something we asked.
     pub(crate) fn owes(&self) -> bool {
         self.seen < self.sent
@@ -141,15 +146,23 @@ impl Core {
     /// The user entered `text`. `shown`: it is on the screen already (only
     /// when nothing is under way).
     pub(crate) fn enter(&mut self, text: String, shown: bool) {
-        self.sent += 1;
         self.shown |= shown;
-        self.ask(&Ask::Enter { text });
+        self.want(&Ask::Enter { text });
     }
 
     /// Answer question `nth`, or leave it.
     pub(crate) fn answer(&mut self, nth: u64, value: Option<String>) {
-        self.sent += 1;
-        self.ask(&Ask::Answer { nth, value });
+        self.want(&Ask::Answer { nth, value });
+    }
+
+    /// Have our lines back that nobody did anything about yet.
+    pub(crate) fn unsay(&mut self) {
+        self.want(&Ask::Unsay);
+    }
+
+    /// Leave. `ask`: the user is there to say how.
+    pub(crate) fn leave(&mut self, ask: bool) {
+        self.want(&Ask::Leave { ask });
     }
 
     /// Those of our lines that wait without being on the screen.
@@ -182,8 +195,7 @@ impl Core {
     pub(crate) fn cancel(&mut self) {
         if self.is_running() {
             self.stopping = true;
-            self.sent += 1;
-            self.ask(&Ask::Cancel);
+            self.want(&Ask::Cancel);
         }
     }
 

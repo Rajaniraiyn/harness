@@ -10,7 +10,7 @@ use agent::{Agent, Outcome, Tool, Turn};
 use llm::{Message, Part, Provider, Reply, Stop};
 use proto::{Event, Usage};
 
-use crate::host::{World, failed, send};
+use crate::host::{World, fetch};
 use crate::keep::{Keeper, Loaded, texts};
 use crate::models::Models;
 use crate::sub;
@@ -233,7 +233,7 @@ impl Chat {
         if self.models.providers().is_empty() {
             "no provider: set an API key first".to_owned()
         } else {
-            "no model (choose one with /model)".to_owned()
+            proto::Model::default().to_string()
         }
     }
 
@@ -377,12 +377,16 @@ impl Chat {
     /// then. For a while it is kept there, for whoever comes back soon; then
     /// a long one is summed up. `None`: that is not worth it.
     pub(crate) fn idle(&self) -> Option<(rt::Instant, Idle)> {
-        if self.compact == 0 || self.warming.is_some() || self.cached() == 0 {
+        if self.compact == 0 || self.warming.is_some() {
             return None;
         }
         // During a turn, only while tools run: the next request will come.
         let busy = self.is_busy();
         if busy && !matches!(self.seen().last(), Some(Message::Assistant(_))) {
+            return None;
+        }
+        // (That looks through the replies.)
+        if self.cached() == 0 {
             return None;
         }
         let context = self.context();
@@ -408,15 +412,7 @@ impl Chat {
             self.world.sent = None;
             return;
         };
-        let warming = async move {
-            let response = send(&client, request).await?;
-            let status = response.status;
-            let body = response.bytes_limited(MAX_WARMED).await.map_err(failed)?;
-            if !status.is_success() {
-                return Err(llm::Error::status(status.as_u16(), None, &body));
-            }
-            provider.warmed(&body)
-        };
+        let warming = async move { provider.warmed(&fetch(&client, request, MAX_WARMED).await?) };
         self.warming = Some((rt::now(), Box::pin(warming)));
     }
 
@@ -581,7 +577,8 @@ impl Chat {
 
     /// The next thing that happens in the turn; pending without one. `None`:
     /// it took what was said meanwhile, but for what is
-    /// [`waiting`](Self::waiting).
+    /// [`waiting`](Self::waiting). (A turn that was to sum up ends with
+    /// [`Event::Compacted`].)
     pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
         let (Some(Running { turn, compacting }), Some(agent)) = (&mut self.turn, &mut self.agent)
         else {
@@ -599,7 +596,6 @@ impl Chat {
                     return Poll::Ready(Some(Event::Compacted {
                         from,
                         to: self.context(),
-                        usage: self.turn_usage(),
                     }));
                 }
             }
@@ -628,7 +624,7 @@ impl Chat {
                 error,
             },
             E::Compacting => Event::Shortening,
-            E::Compacted => Event::Shortened {
+            E::Compacted => Event::Compacted {
                 from: self.summed_up(),
                 to: self.context(),
             },

@@ -121,6 +121,12 @@ fn own(env: &os::Env, keep: bool) -> Result<Way, String> {
 
 /// Be the user's hub: each session runs in the place it was opened from.
 fn serve() -> Result<u8, String> {
+    // Large buffers go back to the system when they are done with, for good.
+    // (glibc keeps ever larger ones after the first: a listing of 100,000
+    // files would cost 15 MB more from then on.)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: a setting of the allocator; there are no other threads yet.
+    let _ = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10) };
     let env = term::env();
     let dir = ipc::directory(env.state_dir.as_deref()).ok_or("no place for a socket")?;
     let listener = ipc::inherit(&dir, proto::VERSION);
@@ -166,7 +172,7 @@ fn hub(
     env: &os::Env,
     background: bool,
     keep: bool,
-    prepare: impl Fn(proto::Open) -> Result<hub::Setup, String> + Send + Sync + 'static,
+    prepare: impl Fn(Arc<proto::Open>) -> Result<hub::Setup, String> + Send + Sync + 'static,
 ) -> Result<hub::Hub, String> {
     let options = net::Client::builder().user_agent(USER_AGENT);
     let mut options = options.idle_timeout(SILENCE);

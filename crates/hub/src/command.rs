@@ -280,7 +280,7 @@ pub(crate) fn suggest(
         }
         let hit = |c: Choice| {
             let at = c.label.find(typed)?;
-            let marks = (at as u64..(at + typed.len()) as u64).collect();
+            let marks = (at..at + typed.len()).collect();
             Some(Choice { marks, ..c })
         };
         let hits = values(command.id).into_iter().filter_map(hit);
@@ -305,7 +305,7 @@ pub(crate) fn suggest(
             (" ", "  ")
         };
         Choice {
-            marks: (1..=word.len() as u64).collect(),
+            marks: (1..=word.len()).collect(),
             ..Choice::new(format!("/{}{space}", c.name), format!("/{}", c.name))
                 .detail(format!("{}{gap}{}", c.args, c.help))
         }

@@ -132,7 +132,9 @@ fn messages_are_plain_json() {
     };
     assert_eq!(crate::event_line(event), text);
     assert_eq!(json::decode(text), Ok(tell));
-    assert_eq!(json::encode(&Ask::Leave), r#"{"ask":"leave"}"#);
+    assert_eq!(json::encode(&Ask::Unsay), r#"{"ask":"unsay"}"#);
+    let leave = json::encode(&Ask::Leave { ask: true });
+    assert_eq!(leave, r#"{"ask":"leave","ask":true}"#);
 }
 
 #[test]

@@ -71,7 +71,7 @@ pub(crate) struct Shell {
     program: &'static str,
     spec: llm::Tool,
     /// Where commands run, if not where this process does.
-    place: Option<proto::Open>,
+    place: Option<Arc<proto::Open>>,
     /// Where long output goes.
     outputs: Option<PathBuf>,
     background: Arc<Background>,
@@ -79,7 +79,7 @@ pub(crate) struct Shell {
 
 impl Shell {
     /// Output that is too long for the model goes to files in `outputs`.
-    pub(crate) fn new(place: Option<proto::Open>, outputs: Option<PathBuf>) -> Self {
+    pub(crate) fn new(place: Option<Arc<proto::Open>>, outputs: Option<PathBuf>) -> Self {
         let program = if cfg!(windows) {
             if has_pwsh() { "pwsh" } else { "powershell" }
         } else if ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]

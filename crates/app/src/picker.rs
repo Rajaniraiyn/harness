@@ -105,12 +105,11 @@ impl Picker {
 
 /// What the editor makes of `choice`.
 pub(crate) fn suggestion(choice: Choice) -> Suggestion {
-    let marks = |at: Vec<u64>| at.into_iter().map(|at| at as usize).collect();
     let mut suggestion = Suggestion::labelled(choice.value, choice.label);
     suggestion.token = choice.token;
     suggestion
         .detail(choice.detail)
-        .marks(marks(choice.marks), marks(choice.detail_marks))
+        .marks(choice.marks, choice.detail_marks)
 }
 
 /// Where `typed` is in `text`; ASCII letters match in either case.

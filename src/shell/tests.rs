@@ -106,7 +106,7 @@ fn a_place_of_its_own() {
         env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
     };
     let script = r#"{"command":"pwd; echo $MINE; echo ${CARGO_PKG_NAME-none}"}"#;
-    let mut job = Shell::new(Some(place), None).start(script);
+    let mut job = Shell::new(Some(Arc::new(place)), None).start(script);
     let result = loop {
         if let Progress::Done(r) = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx))) {
             break r;
