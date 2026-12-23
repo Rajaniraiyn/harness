@@ -102,13 +102,27 @@ would be nothing to read. If anything goes wrong nothing has changed. The hub
 does it by itself when a conversation is idle, long and about to drop out of
 the cache (`Chat::idle`).
 
-**It is also a step.** When the next request would take more than 85% of what
-the model reads (`agent::Model::window`), the agent sums up first and the same
-turn goes on from there; what the user just said is not summed up but follows
-as it is. The last reply says how long the conversation was, the rest is
-guessed from its size. The window is what the provider's list of models says,
-else what the model's name tells; where neither does, nothing happens ahead of
-time.
+**It is also a step.** When the next request would be longer than
+`agent::Model::full`, the agent sums up first and the same turn goes on from
+there; what the user just said is not summed up but follows as it is. That is
+a quarter of what the model reads, but no less than 100,000 tokens and no more
+than 80% of it, and always before the length from which each token costs more:
+all of a conversation is read again with every request, and read worse the
+longer it is. The last reply says how long the conversation was, the rest is
+guessed from its size.
+
+**What fails goes on.** A turn ends when the work does, or when nothing helps:
+
+* A request that failed in passing is sent again, eight times over two minutes.
+  Of a reply that was cut, what it said stays, and the model goes on from
+  there (`agent::CUT`); so it does after one that ran into its output limit
+  (`agent::LENGTH`), three times in a row. A server silent for five minutes
+  counts as cut.
+* Where the server says that the prompt is too long, results the model did not
+  see yet are cut to their ends. If that does not help, the conversation starts
+  over with how it began and the last of it. The window is known from then on.
+* The same calls with the same results five times in a row: the model is told;
+  after ten the turn ends.
 
 **The cache is the budget.** What a conversation costs is mostly how often it
 is read anew, so:
@@ -189,7 +203,7 @@ What sits at which layer:
 | `sse` | | ✓ any cuts, same events | ✓ | |
 | `json` | strings, escapes and skipping stay in bounds | ✓ both ways | ✓ | |
 | `llm` | | ✓ any cuts; replies survive the round trip | ✓ | fake servers in `llm::testing`; e2e checks those |
-| `agent` | | ✓ random hosts: calls and results pair up, retries only before anything was said | ✓ | |
+| `agent` | | ✓ random hosts: calls and results pair up, what was said is not said again | ✓ | |
 | `altsvc` | parse/serialize round-trip, merge commutative | ✓ | ✓ | |
 | `rt` | task state word; lane consumer counts (inductive: any number of consumers); alarm window and leeway; batch share | | loom, exhaustive lane model | the one place with real concurrency |
 | `net` types | status codes, URL authority, id table | ✓ | | `http` crate as oracle |

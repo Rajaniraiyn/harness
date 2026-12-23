@@ -197,7 +197,7 @@ fn exchanges(o: &Outcome<'_>, t: usize, turn: &Turn, bad: &mut Vec<String>) {
     let from = turns[..=t].iter().rposition(|t| t.cleared_before);
     let said = &turns[from.unwrap_or(0)..=t];
     let mut before: Option<&Exchange> = None;
-    let mut retries = 0;
+    let (mut retries, mut lengths) = (0, 0);
     for e in o.exchanges.iter().filter(|e| e.turn == t) {
         let i = e.index;
         let asked = match &e.asked {
@@ -235,21 +235,26 @@ fn exchanges(o: &Outcome<'_>, t: usize, turn: &Turn, bad: &mut Vec<String>) {
             Some(b) if b.delivered() => {
                 let calls = &b.plan.calls;
                 let answered = calls.iter().zip(results).all(|(c, r)| c.answered_by(r));
-                if calls.is_empty() {
+                if b.plan.script.cut {
+                    lengths += 1;
+                    if lengths > agent::MAX_LENGTHS || e.note.as_deref() != Some(agent::LENGTH) {
+                        bad.push(format!("exchange {i}: {:?} after {lengths} cut", e.note));
+                    }
+                } else if calls.is_empty() {
                     bad.push(format!("exchange {i}: nothing was left to ask"));
                 } else if calls.len() != results.len() || !answered {
                     bad.push(format!("exchange {i}: results {results:?} for {calls:?}"));
                 }
+                if !b.plan.script.cut {
+                    lengths = 0;
+                }
                 retries = 0;
             }
             Some(b) => {
-                if b.pushed >= b.spoken && b.status == Some(200) {
-                    bad.push(format!("exchange {i}: asks again after half a reply"));
-                }
                 if !b.transient() {
                     bad.push(format!("exchange {i}: asks again after {:?}", b.end));
                 }
-                if b.asked != e.asked {
+                if !carries_on(b, e, results.is_empty()) {
                     bad.push(format!("exchange {i}: a retry asks something else"));
                 }
                 retries += 1;
@@ -274,9 +279,21 @@ fn exchanges(o: &Outcome<'_>, t: usize, turn: &Turn, bad: &mut Vec<String>) {
     if last.delivered() && !last.plan.calls.is_empty() {
         bad.push(format!("exchange {i}: its tool calls were not answered"));
     }
-    let silent = last.pushed < last.silent || last.status != Some(200);
-    if !last.delivered() && silent && last.transient() && retries < agent::MAX_RETRIES {
+    if last.delivered() && last.plan.script.cut && lengths < agent::MAX_LENGTHS {
+        bad.push(format!("exchange {i}: stopped after {lengths} cut replies"));
+    }
+    if !last.delivered() && last.transient() && retries < agent::MAX_RETRIES {
         bad.push(format!("exchange {i}: gave up after {retries} retries"));
+    }
+}
+
+/// Whether `e` is the failed `b` once more. What was said is not asked for
+/// again: it goes on from there.
+fn carries_on(b: &Exchange, e: &Exchange, no_results: bool) -> bool {
+    if b.said() {
+        e.note.as_deref() == Some(agent::CUT) && no_results
+    } else {
+        (&b.asked, &b.note) == (&e.asked, &e.note)
     }
 }
 

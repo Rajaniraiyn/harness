@@ -8,7 +8,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 use crate::encode::{Turn, answers, capacity, input, items, list, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
 use crate::price::Price;
-use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
+use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
 use crate::stream::{Draft, Show};
 
 /// Anthropic's Messages API.
@@ -561,6 +561,7 @@ impl Protocol for Anthropic {
             Event::MessageStop => draft.done(),
             Event::Error { error } => {
                 return Err(Error {
+                    too_long: is_too_long(&error.message),
                     message: error.message,
                     transient: matches!(
                         &*error.kind,

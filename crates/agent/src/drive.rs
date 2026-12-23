@@ -248,6 +248,7 @@ impl<H: Host> Turn<H> {
     /// Carry on with what is under way; ready if something came of it.
     fn advance(&mut self, agent: &mut Agent, host: &mut H, cx: &mut Context<'_>) -> Poll<()> {
         let (waiting, compacting) = (agent.waiting(), agent.is_compacting());
+        let start = agent.start();
         let step = match &mut self.io {
             Io::None => return Poll::Pending,
             Io::Sending(sending) => match core::task::ready!(Pin::new(sending).poll(cx)) {
@@ -330,6 +331,10 @@ impl<H: Host> Turn<H> {
             match (compacting, agent.is_compacting()) {
                 (false, true) => self.events.push_back(Event::Compacting),
                 (true, false) if agent.is_busy() => self.events.push_back(Event::Compacted),
+                // (It was too long even for that, and is cut.)
+                (false, false) if agent.start() != start => {
+                    self.events.extend([Event::Compacting, Event::Compacted]);
+                }
                 _ => {}
             }
             self.step(agent, host, step);

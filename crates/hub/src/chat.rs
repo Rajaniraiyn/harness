@@ -178,6 +178,7 @@ impl Chat {
             window: model.window.or(provider.protocol.window(&model.id)),
             id: model.id,
             max_output: model.max_output,
+            dear: None,
             provider,
         };
         if self.agent.is_none() {

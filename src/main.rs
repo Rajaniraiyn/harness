@@ -17,10 +17,14 @@ mod shell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use config::Args;
 use shell::Shell;
 
+/// How long a server may be silent before the request is sent again. (One
+/// that thinks for long says so, or sends signs of life.)
+const SILENCE: Duration = Duration::from_mins(5);
 const USER_AGENT: &str = concat!("harness/", env!("CARGO_PKG_VERSION"));
 
 #[expect(clippy::print_stdout, reason = "help and version are the CLI's output")]
@@ -135,7 +139,8 @@ fn hub(
     background: bool,
     prepare: impl Fn(proto::Open) -> Result<hub::Setup, String> + Send + Sync + 'static,
 ) -> Result<hub::Hub, String> {
-    let mut options = net::Client::builder().user_agent(USER_AGENT);
+    let options = net::Client::builder().user_agent(USER_AGENT);
+    let mut options = options.idle_timeout(SILENCE);
     if let Some(dir) = &env.state_dir {
         options = options.alt_svc_dir(dir);
     }

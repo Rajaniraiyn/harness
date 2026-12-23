@@ -513,3 +513,16 @@ app 590  # run:c00onyrq not shown in order after its message: missing "run:c00on
 app 592  # run:c00nsfpq not shown in order after its message: missing "run:c00nsfpq"
 app 596  # run:c00uiokq not shown in order after its message: missing "run:c00uiokq"
 app 598  # run:c00gqovq not shown in order after its message: missing "run:c00gqovq"
+hub 29  # panic: a front end was left alone: Ok(None)
+hub 41  # panic: a front end was left alone: Ok(None)
+hub 57  # panic: a front end was left alone: Ok(None)
+hub 85  # panic: a front end was left alone: Ok(None)
+hub 95  # panic: a front end was left alone: Ok(None)
+hub 111  # panic: a front end was left alone: Ok(None)
+hub 143  # panic: a front end was left alone: Ok(None)
+hub 159  # panic: a front end was left alone: Ok(None)
+hub 163  # panic: a front end was left alone: Ok(None)
+hub 171  # panic: a front end was left alone: Ok(None)
+hub 177  # panic: a front end was left alone: Ok(None)
+hub 195  # panic: a front end was left alone: Ok(None)
+hub 199  # panic: a front end was left alone: Ok(None)

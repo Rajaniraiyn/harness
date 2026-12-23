@@ -5,12 +5,20 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use llm::{
-    Call, Delta, Error, Message, Part, Prompt, Provider, Reply, Request, Stop, Stream, Tool,
+    Block, Call, Delta, Error, Message, Part, Prompt, Provider, Reply, Request, Stop, Stream, Tool,
     ToolResult,
 };
 
-/// How often a request is sent again after a passing failure.
-pub const MAX_RETRIES: u32 = 4;
+/// How often a request is sent again after a passing failure: for two minutes,
+/// if the server does not say how long to wait.
+pub const MAX_RETRIES: u32 = 8;
+/// How often in a row a reply that ran into its output limit is continued.
+pub const MAX_LENGTHS: u32 = 3;
+/// How often in a row the same calls may have the same results before the
+/// model is told,
+const SAME: usize = 5;
+/// and before the turn ends.
+const MAX_SAME: usize = 10;
 /// The longest a server may make us wait.
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// What the model reads about a tool call the user stopped.
@@ -27,6 +35,22 @@ errors, numbers, exactly as they are;
 - where the work stands, and the next step.
 Leave out what no longer matters, and never repeat passwords or keys. Call no \
 tools; answer with the summary alone.";
+/// Behind a reply the connection cut.
+pub const CUT: &str = "The connection broke there; calls you were making were not run. Go on from \
+where your text stops.";
+/// Behind one that reached the output limit.
+pub const LENGTH: &str = "Your reply ran into its output limit; calls you were making were not run. \
+Go on from where your text stops, writing less at a time.";
+/// Said once the same calls had the same results [`SAME`] times.
+const AGAIN: &str = "You made the same calls several times now, and nothing changed. Try \
+something else, or say what is in the way.";
+/// Ahead of what is left of a conversation that was too long even to be
+/// summed up.
+const LEFT: &str = "The conversation so far was too long to read. This is how it began:";
+/// Bytes left of a tool's result that was too long, at first and then.
+const RESULTS: [usize; 2] = [8 << 10, 1 << 10];
+/// Bytes of the last of such a conversation that stay.
+const LAST: usize = 16 << 10;
 /// Behind the summary, in the middle of a turn.
 const GO_ON: &str = "Go on with the work from there.";
 /// What a picture counts for, in bytes of text.
@@ -43,11 +67,27 @@ pub struct Model {
     pub id: String,
     /// The most tokens it generates, if known.
     pub max_output: Option<u64>,
-    /// The most tokens it reads, if known. Before the conversation gets there
-    /// it is summed up.
+    /// The most tokens it reads, if known.
     pub window: Option<u64>,
+    /// How long a prompt may be, in tokens, before each of them costs more.
+    pub dear: Option<u64>,
     /// How hard it thinks; its default if `None`.
     pub effort: Option<String>,
+}
+
+impl Model {
+    /// From how many tokens on the conversation is summed up. All of it is
+    /// read again with every request, and read worse the longer it is, so
+    /// that is well before the window ends where that is large.
+    pub fn full(&self) -> u64 {
+        const ENOUGH: u64 = 100_000;
+        let most = |limit: u64, percent: u64| limit.saturating_mul(percent) / 100;
+        // (Where nobody knows, the server says when it is too much.)
+        let full = self.window.map_or(ENOUGH, |window| {
+            (window / 4).max(ENOUGH).min(most(window, 80))
+        });
+        self.dear.map_or(full, |dear| full.min(most(dear, 90)))
+    }
 }
 
 /// What stays the same for a whole conversation (changing it would void
@@ -138,6 +178,8 @@ pub struct Agent {
     compacting: Option<Next>,
     /// Said during the turn, for the next request.
     waiting: Vec<Part>,
+    /// How many replies in a row ran into their output limit.
+    lengths: u32,
     state: State,
 }
 
@@ -151,6 +193,7 @@ impl Agent {
             start: 0,
             compacting: None,
             waiting: Vec::new(),
+            lengths: 0,
             state: State::Idle,
         }
     }
@@ -163,6 +206,11 @@ impl Agent {
     /// The part of the log the model gets to see.
     pub fn context(&self) -> &[Message] {
         &self.log[self.start..]
+    }
+
+    /// Where in the log that begins.
+    pub(crate) fn start(&self) -> usize {
+        self.start
     }
 
     /// The model that answers next.
@@ -193,6 +241,7 @@ impl Agent {
     /// Say something: the turn begins. A turn still under way is cancelled.
     pub fn prompt(&mut self, content: Vec<Part>) -> Step {
         self.cancel();
+        self.lengths = 0;
         self.go_on(content)
     }
 
@@ -208,20 +257,17 @@ impl Agent {
         self.send(0)
     }
 
-    /// Whether the conversation, with `more`, takes most of what the model
-    /// reads: the last reply says how much there was, the rest is guessed.
+    /// Whether the conversation, with `more`, is [as long as it should
+    /// get](Model::full): the last reply says how much there was, the rest is guessed.
     /// (Without a reply since the last summary, another would not help.)
     fn is_full(&self, more: &[Part]) -> bool {
-        let Some(window) = self.model.window else {
-            return false;
-        };
         let mut new = size(more) + size(&self.waiting);
         for message in self.context().iter().rev() {
             match message {
                 Message::Assistant(reply) if reply.usage.input > 0 => {
                     let known = reply.usage.input + reply.usage.output;
                     // (Code has fewer bytes to a token than prose.)
-                    return known + new as u64 / 3 > window / 100 * 85;
+                    return known + new as u64 / 3 > self.model.full();
                 }
                 Message::User(parts) => new += size(parts),
                 Message::Tools(results) => {
@@ -307,9 +353,17 @@ impl Agent {
         let Some(error) = error else {
             return self.replied(reply);
         };
-        // Once something was said, asking again would say it twice.
-        let silent = self.is_compacting() || reply.content.is_empty();
-        if silent && error.transient && retries < MAX_RETRIES {
+        if error.too_long
+            && let Some(step) = self.too_long()
+        {
+            return step;
+        }
+        if error.transient && retries < MAX_RETRIES {
+            // What was said is not said again; it goes on from there.
+            let said = |b: &Block| matches!(b, Block::Text { text, .. } if !text.trim().is_empty());
+            if !self.is_compacting() && reply.content.iter().any(said) {
+                self.interrupted(reply);
+            }
             let wait = error
                 .retry_after
                 .unwrap_or(Duration::from_millis(500 << retries));
@@ -323,9 +377,94 @@ impl Agent {
     /// The wait is over.
     pub fn retry(&mut self) -> Step {
         match self.state {
-            State::Waiting { retries } => self.send(retries + 1),
+            State::Waiting { retries } => {
+                if self.is_cut() && !self.is_compacting() {
+                    self.log.push(Message::user(CUT));
+                }
+                self.send(retries + 1)
+            }
             _ => Step::Done(Outcome::Stopped("out of turn".to_owned())),
         }
+    }
+
+    /// Whether the last thing said is a reply that was cut.
+    fn is_cut(&self) -> bool {
+        matches!(self.log.last(), Some(Message::Assistant(r)) if r.stop == Stop::Unfinished)
+    }
+
+    /// The model cannot read that much: ask with less. `None`: there is no
+    /// less.
+    fn too_long(&mut self) -> Option<Step> {
+        // It reads less than it was thought to: less than this.
+        let known = self.context().iter().rev().find_map(|m| match m {
+            Message::Assistant(r) if r.usage.input > 0 => Some(r.usage.input + r.usage.output),
+            _ => None,
+        });
+        if let Some(known) = known {
+            self.model.window = Some(self.model.window.map_or(known, |w| w.min(known)));
+        }
+        if self.is_compacting() {
+            let goes_on = matches!(self.compacting, Some(Next::GoOn(_)));
+            self.not_compacted();
+            if !goes_on {
+                return None;
+            }
+        } else if RESULTS.iter().any(|&most| self.cut_results(most)) {
+            return Some(self.send(0));
+        }
+        if self.context().len() < 2 {
+            return None;
+        }
+        let left = self.left();
+        self.start = self.log.len();
+        self.log.push(Message::user(left));
+        Some(self.send(0))
+    }
+
+    /// Cut the results the model did not see yet to `most` bytes of text.
+    /// (Those it did see are part of what its reasoning is bound to.) Whether
+    /// that changed any.
+    fn cut_results(&mut self, most: usize) -> bool {
+        let new = self.log.iter_mut().rev();
+        let new = new.take_while(|m| !matches!(m, Message::Assistant(_)));
+        let mut cut = false;
+        for message in new {
+            let Message::Tools(results) = message else {
+                continue;
+            };
+            for part in results.iter_mut().flat_map(|r| &mut r.content) {
+                if let Part::Text(text) = part
+                    // (With room for the line that says so.)
+                    && text.len() > most + 100
+                {
+                    *text = ends(text, most);
+                    cut = true;
+                }
+            }
+        }
+        cut
+    }
+
+    /// How the conversation began and the last of it, as text.
+    fn left(&self) -> String {
+        let mut last = Vec::new();
+        let mut size = 0;
+        for message in self.context()[1..].iter().rev() {
+            let text = ends(&said(message), RESULTS[1]);
+            size += text.len();
+            if size > LAST {
+                break;
+            }
+            last.push(text);
+        }
+        let mut text = alloc::format!("{LEFT}\n\n");
+        text.push_str(&ends(&said(&self.context()[0]), RESULTS[0]));
+        text.push_str("\n\nAnd this is the last of it:");
+        for piece in last.iter().rev() {
+            text.push_str("\n\n");
+            text.push_str(piece);
+        }
+        text
     }
 
     /// The calls whose results are still missing, each with its number. Their
@@ -508,6 +647,11 @@ impl Agent {
             })
             .collect();
         self.log.push(Message::Assistant(reply));
+        if outcome == Outcome::Length && self.lengths < MAX_LENGTHS {
+            self.lengths += 1;
+            return self.go_on(alloc::vec![LENGTH.into()]);
+        }
+        self.lengths = 0;
         if slots.is_empty() {
             return Step::Done(outcome);
         }
@@ -525,7 +669,38 @@ impl Agent {
         }
         let results = slots.drain(..).flatten().collect();
         self.log.push(Message::Tools(results));
-        Some(self.go_on(Vec::new()))
+        self.state = State::Idle;
+        Some(match self.same() {
+            MAX_SAME.. => Step::Done(Outcome::Stopped(
+                "it made the same calls over and over".to_owned(),
+            )),
+            SAME => self.go_on(alloc::vec![AGAIN.into()]),
+            _ => self.go_on(Vec::new()),
+        })
+    }
+
+    /// How often in a row the model made the last calls and got the last
+    /// results.
+    fn same(&self) -> usize {
+        let steps = self.context().iter().rev().filter(|m| !is_again(m));
+        let steps = steps.map(|m| match m {
+            Message::Assistant(reply) => Some((Some(reply), None)),
+            Message::Tools(results) => Some((None, Some(results))),
+            _ => None,
+        });
+        let mut steps = steps.map_while(|m| m);
+        let mut next = || Some((steps.next()?.1?, steps.next()?.0?));
+        let Some((results, reply)) = next() else {
+            return 0;
+        };
+        let is_same = |(r, other): &(&Vec<ToolResult>, &Reply)| {
+            let calls = |reply: &Reply| reply.calls().count();
+            let mut pairs = reply.calls().zip(other.calls());
+            calls(reply) == calls(other)
+                && pairs.all(|(a, b)| (a.name, a.input) == (b.name, b.input))
+                && *r == results
+        };
+        1 + core::iter::from_fn(next).take_while(is_same).count()
     }
 
     /// Assert that the conversation is one a provider takes: each reply with
@@ -553,6 +728,61 @@ impl Agent {
         assert!(!matches!(self.context().first(), Some(Message::Tools(_))));
         assert!(!self.is_compacting() || self.is_busy(), "a summary to come");
     }
+}
+
+fn is_again(message: &Message) -> bool {
+    matches!(message, Message::User(parts) if matches!(&parts[..], [Part::Text(t)] if t == AGAIN))
+}
+
+/// Whether the loop itself says that in the user's place.
+pub fn is_note(text: &str) -> bool {
+    [CUT, LENGTH, AGAIN].contains(&text)
+}
+
+/// What a message says, as text.
+fn said(message: &Message) -> String {
+    let mut text = String::new();
+    let mut add = |more: &str| {
+        if !text.is_empty() && !more.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(more);
+    };
+    let mut parts = |parts: &[Part]| {
+        for part in parts {
+            if let Part::Text(more) = part {
+                add(more);
+            }
+        }
+    };
+    match message {
+        Message::User(content) => parts(content),
+        Message::Tools(results) => results.iter().for_each(|r| parts(&r.content)),
+        Message::Assistant(reply) => {
+            add(&reply.text());
+            for call in reply.calls() {
+                add(call.name);
+                add(call.input);
+            }
+        }
+        _ => {}
+    }
+    text
+}
+
+/// The start and the end of `text`, `most` bytes of it.
+fn ends(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_owned();
+    }
+    let head = text.floor_char_boundary(most / 2);
+    let tail = text.ceil_char_boundary(text.len() - most / 2);
+    alloc::format!(
+        "{}\n[\u{2026} {} bytes left out: too long to read \u{2026}]\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
 }
 
 /// About how many bytes of text that is.

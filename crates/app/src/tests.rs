@@ -1037,17 +1037,20 @@ fn switching_asks_before_it_breaks_the_cache() {
     let sec = Duration::from_secs(1);
     // What answers the question, and the models asked before and after.
     for (answer, want) in [
-        ("\r", &["claude-opus-5-6", "gpt-a"][..]),
+        ("\r", &["claude-opus-5-6", "gpt-6-sol"][..]),
         ("\x1b", &["claude-opus-5-6", "claude-opus-5-6"]),
         ("\x1b[A\r", &["claude-opus-5-6", "claude-opus-5-6"]),
-        ("\x1b[B\r", &["claude-opus-5-6", "claude-opus-5-6", "gpt-a"]),
+        (
+            "\x1b[B\r",
+            &["claude-opus-5-6", "claude-opus-5-6", "gpt-6-sol"],
+        ),
     ] {
         let server = Server::with(["one", "two", "three"].map(cached));
         let term = ScriptTerm::new(90, 30)
             .typed(MS, "/model claude-opus-5-6\r") // nothing said yet
             .typed(MS, "hi\r")
             .typed(sec, "/model claude-opus-5-6\r") // no change
-            .typed(MS, "/model gpt-a\r")
+            .typed(MS, "/model gpt-6-sol\r")
             .bytes(sec, answer.as_bytes())
             .typed(sec, "so\r")
             .bytes(sec, b"\x04");
@@ -1056,7 +1059,10 @@ fn switching_asks_before_it_breaks_the_cache() {
         assert!(r.showed("this breaks the prompt cache: "));
         assert!(r.showed("reads 120.0k tokens again"));
         assert!(r.showed("keep anthropic/claude-opus-5-6"));
-        assert_eq!(r.has("model: openai/gpt-a"), want.last() == Some(&"gpt-a"));
+        assert_eq!(
+            r.has("model: openai/gpt-6-sol"),
+            want.last() == Some(&"gpt-6-sol")
+        );
     }
 }
 

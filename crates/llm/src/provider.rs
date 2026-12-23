@@ -210,6 +210,8 @@ pub struct Error {
     pub transient: bool,
     /// The server asked to wait this long first.
     pub retry_after: Option<Duration>,
+    /// The prompt is longer than the model can read.
+    pub too_long: bool,
 }
 
 impl fmt::Display for Error {
@@ -227,6 +229,7 @@ impl Error {
             message: message.to_owned(),
             transient: false,
             retry_after: None,
+            too_long: false,
         }
     }
 
@@ -236,6 +239,7 @@ impl Error {
             message,
             transient: true,
             retry_after: None,
+            too_long: false,
         }
     }
 
@@ -253,6 +257,7 @@ impl Error {
             message.push_str(why);
         }
         Self {
+            too_long: matches!(status, 400 | 413 | 422) && is_too_long(&body),
             message,
             // Waiting does not fill an account.
             transient: matches!(status, 408 | 409 | 429 | 500..)
@@ -269,6 +274,25 @@ impl Error {
                 .map(Duration::from_secs),
         }
     }
+}
+
+/// Whether an error says that the prompt is longer than the model can read.
+/// There is no common code for it, so this is how servers put it.
+pub(crate) fn is_too_long(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "prompt is too long",
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "context size",
+        "maximum prompt length",
+        "input is too long",
+        "input length",
+        "too many tokens",
+    ]
+    .iter()
+    .any(|says| error.contains(says))
 }
 
 /// An error document's message: `error.message`, a plain `error`, or

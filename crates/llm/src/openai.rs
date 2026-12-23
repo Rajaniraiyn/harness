@@ -8,7 +8,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop};
 use crate::price::Price;
-use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
+use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
 use crate::stream::{Draft, Show};
 
 /// OpenAI's Responses API, which other servers speak too (vLLM, Ollama,
@@ -419,6 +419,7 @@ fn failure(code: &str, message: String) -> Error {
             || ["server", "overloaded", "rate_limit", "timeout"]
                 .iter()
                 .any(|k| code.contains(k)),
+        too_long: is_too_long(code) || is_too_long(&message),
         message,
         retry_after: None,
     }

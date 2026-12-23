@@ -166,11 +166,10 @@ pub struct Exchange {
     pub asked: Result<Asked, String>,
     /// The body of the response, as planned.
     pub body: Arc<[u8]>,
-    /// Bytes up to the end of the first event: before them nothing was said.
-    pub silent: usize,
-    /// Bytes up to the first words: after them something was.
-    pub spoken: usize,
-    /// It failed and the client will ask again, or the reply calls tools.
+    /// What the client itself said last, in the user's place, if it did.
+    pub note: Option<String>,
+    /// It failed and the client will ask again, or the reply calls tools or
+    /// was too long.
     /// Set at the end.
     pub goes_on: bool,
     /// The plan it followed.
@@ -204,16 +203,16 @@ impl Exchange {
         }
     }
 
-    /// Whether the client noticed the reply's beginning, by its own reading
-    /// of the bytes (between `silent` and `spoken` that is its choice).
-    fn heard_nothing(&self) -> bool {
+    /// The reply, or what there is of it, has words in it, by the client's
+    /// own reading of the bytes.
+    pub fn said(&self) -> bool {
         if self.status != Some(200) {
-            return true;
+            return false;
         }
         let provider = provider(self.request.contains(CLAUDE));
         let mut stream = provider.stream();
         let _ = stream.push(&self.body[..self.pushed], &mut |_| {});
-        stream.into_reply().content.is_empty()
+        !stream.into_reply().text().trim().is_empty()
     }
 }
 
@@ -243,6 +242,18 @@ struct LogState {
     tools: Vec<ToolRun>,
     /// Shapes of all exchanges of a turn.
     fixed: BTreeMap<usize, Shape>,
+}
+
+impl LogState {
+    /// How many whole replies right before exchange `i`, in its turn, were
+    /// cut at the output limit.
+    fn lengths(&self, i: usize) -> usize {
+        let turn = self.exchanges[i].turn;
+        let before = self.exchanges[..i].iter().rev();
+        let before = before.take_while(|e| e.turn == turn);
+        let whole = before.filter(|e| e.delivered());
+        whole.take_while(|e| e.plan.script.cut).count()
+    }
 }
 
 /// The servers' record, shared with the world.
@@ -526,14 +537,12 @@ fn quote(rng: &mut Rng, s: &str) -> String {
     out
 }
 
-/// The event stream of a reply, and where its silence and its first words
-/// end.
-fn sse_body(plan: &Plan, claude: bool, rng: &mut Rng) -> (Vec<u8>, usize, usize) {
+/// The event stream of a reply.
+fn sse_body(plan: &Plan, claude: bool, rng: &mut Rng) -> Vec<u8> {
     let nl = if plan.crlf { "\r\n" } else { "\n" };
     let protocol = if claude { "anthropic" } else { "openai" };
     let events = testing::events(protocol, &plan.script, &mut |s| quote(rng, s));
     let mut out = String::new();
-    let (mut silent, mut spoken) = (None, None);
     for event in &events {
         if plan.keepalive && rng.chance(1, 6) {
             out.extend([": keep-alive", nl, nl]);
@@ -542,13 +551,8 @@ fn sse_body(plan: &Plan, claude: bool, rng: &mut Rng) -> (Vec<u8>, usize, usize)
             out.extend(["event: message", nl]);
         }
         out.extend(["data: ", event, nl, nl]);
-        silent.get_or_insert(out.len());
-        if event.contains("delta") {
-            spoken.get_or_insert(out.len());
-        }
     }
-    let spoken = spoken.unwrap_or(out.len());
-    (out.into_bytes(), silent.unwrap_or(0), spoken)
+    out.into_bytes()
 }
 
 /// The models a server offers.
@@ -599,7 +603,12 @@ impl Transport for SimTransport {
             self.list(claude, tx);
             return Ok(());
         }
-        let asked = read_request(req.body.as_deref());
+        let mut asked = read_request(req.body.as_deref());
+        let mut note = None;
+        if let Ok(asked) = &mut asked {
+            note = asked.users.last().filter(|u| agent::is_note(u)).cloned();
+            asked.users.retain(|u| !agent::is_note(u));
+        }
         if let Ok(asked) = asked.as_ref()
             && asked.warm
         {
@@ -618,16 +627,16 @@ impl Transport for SimTransport {
             let fixed = st.fixed.get(&turn).cloned();
             let mut rng = crate::lock(&self.rng);
             let plan = self.plan(&mut rng, fixed, index, rounds);
-            let (body, silent, spoken) = match &plan.shape {
+            let body = match &plan.shape {
                 Shape::Status(code) => {
                     let error = format!(
                         r#"{{"error":{{"message":"sim: status {code}","type":"sim_error"}}}}"#
                     );
-                    (error.into_bytes(), 0, 0)
+                    error.into_bytes()
                 }
                 Shape::Bulk(n) => {
                     let line = format!("data: {}\n\n", "x".repeat(1000));
-                    (line.repeat(n.div_ceil(line.len())).into_bytes(), 0, 0)
+                    line.repeat(n.div_ceil(line.len())).into_bytes()
                 }
                 _ => sse_body(&plan, claude, &mut rng),
             };
@@ -638,8 +647,7 @@ impl Transport for SimTransport {
                 request: format!("{} {}", req.method, req.url),
                 asked,
                 body: Arc::clone(&body),
-                silent,
-                spoken,
+                note,
                 goes_on: false,
                 plan: plan.clone(),
                 status: None,
@@ -768,14 +776,16 @@ impl Server {
         let retries = before
             .take_while(|e| e.turn == turn && !e.delivered())
             .count();
+        let lengths = st.lengths(self.index);
         let e = &mut st.exchanges[self.index];
         if e.end.is_none() {
             e.end = Some(end);
             e.ended = Some(at);
             e.goes_on = if e.delivered() {
                 !e.plan.calls.is_empty()
+                    || e.plan.script.cut && lengths < agent::MAX_LENGTHS as usize
             } else {
-                e.transient() && retries < agent::MAX_RETRIES as usize && e.heard_nothing()
+                e.transient() && retries < agent::MAX_RETRIES as usize
             };
         }
         drop(st);

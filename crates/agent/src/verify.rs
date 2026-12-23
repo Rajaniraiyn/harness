@@ -193,6 +193,7 @@ fn agent(claude: bool) -> Agent {
         id: "claude-opus-5-6".into(),
         max_output: Some(100),
         window: None,
+        dear: None,
         effort: None,
     };
     let tool = Tool {
@@ -513,7 +514,7 @@ fn retries_give_up() {
 }
 
 #[test]
-fn a_cut_reply_is_kept_but_not_continued() {
+fn a_cut_reply_goes_on_without_its_calls() {
     // In the middle of a call.
     let whole = stream(true, &["half a".into()], &[3], 3);
     let cut = whole.find("input_json").map(|at| at as u16);
@@ -528,12 +529,15 @@ fn a_cut_reply_is_kept_but_not_continued() {
     };
     let mut agent = agent(true);
     let out = turn(&mut agent, &mut world, 999, None);
+    // (Then the server refuses.)
     assert!(matches!(out, Some(Outcome::Failed(_))), "{out:?}");
-    let Some(Message::Assistant(r)) = agent.log().last() else {
+    let [_, Message::Assistant(r), Message::User(on)] = agent.log() else {
         panic!("{:?}", agent.log());
     };
     assert_eq!((r.text().as_str(), &r.stop), ("half a", &Stop::Unfinished));
-    assert_eq!((world.started, world.slept.len()), (0, 0));
+    assert_ne!(on[0], "hi".into());
+    assert_eq!((world.started, world.slept.len()), (0, 1));
+    assert!(world.sent[1].contains("half a") && !world.sent[1].contains("tool_use"));
 }
 
 /// What is said while tools run goes along with their results; what is said
@@ -696,5 +700,119 @@ fn a_full_window_is_summed_up_in_the_turn() {
         assert!(matches!(out, Some(Outcome::Failed(_))));
         assert_eq!(agent.log().last(), Some(&Message::user("hi")));
         assert_eq!(world.started, 1);
+    }
+}
+
+fn world(claude: bool, answers: Vec<Answer>) -> World {
+    World {
+        claude,
+        answers,
+        luck: vec![],
+        turn: 0,
+        sent: vec![],
+        slept: vec![],
+        started: 0,
+    }
+}
+
+/// From how much on a conversation is summed up, for windows of all sizes.
+#[test]
+fn a_conversation_is_full_well_before_the_window_is() {
+    let full = |window, dear| {
+        let model = agent(true).model().clone();
+        Model {
+            window,
+            dear,
+            ..model
+        }
+        .full()
+    };
+    assert_eq!(full(Some(1_000_000), None), 250_000);
+    assert_eq!(full(Some(1_050_000), Some(272_000)), 244_800);
+    assert_eq!(full(Some(1_000_000), Some(100_000)), 90_000);
+    assert_eq!(full(Some(200_000), None), 100_000);
+    assert_eq!(full(Some(32_000), None), 25_600);
+    assert_eq!(full(None, None), 100_000);
+    assert_eq!(full(Some(u64::MAX), Some(u64::MAX)), u64::MAX / 100);
+}
+
+/// A reply that ran into its limit goes on, but not for ever.
+#[test]
+fn long_replies_go_on() {
+    for claude in [true, false] {
+        let long = |calls: &[u8]| Answer::Reply(vec!["and".into()], calls.to_vec(), 1, None);
+        let end = Answer::Reply(vec!["end".into()], vec![], 3, None);
+        let mut host = world(claude, vec![long(&[]), long(&[]), long(&[0]), end]);
+        let mut talk = agent(claude);
+        let out = turn(&mut talk, &mut host, 999, None);
+        assert_eq!((out, host.started), (Some(Outcome::Finished), 0));
+        assert_eq!(host.sent.len(), 4);
+        for calls in [&[][..], &[3, 0]] {
+            let mut host = world(claude, vec![long(calls); 9]);
+            let out = turn(&mut talk, &mut host, 999, None);
+            assert_eq!((out, host.sent.len()), (Some(Outcome::Length), 4));
+            assert_eq!(host.started, 0, "half a reply does nothing");
+        }
+    }
+}
+
+/// The same calls with the same results: the model is told, then stopped.
+#[test]
+fn going_in_circles_ends() {
+    let same = || Answer::Reply(vec![], vec![3], 3, None);
+    let mut host = world(true, (0..99).map(|_| same()).collect());
+    let mut talk = agent(true);
+    let out = turn(&mut talk, &mut host, 9999, None);
+    assert!(matches!(out, Some(Outcome::Stopped(_))), "{out:?}");
+    assert_eq!(host.started, 10);
+    let told = talk.log()[1..].iter();
+    let told = told.filter(|m| matches!(m, Message::User(_)));
+    assert_eq!(told.count(), 1);
+    // Another call in between, and it counts anew.
+    let mut answers: Vec<_> = (0..4).map(|_| same()).collect();
+    answers.push(Answer::Reply(vec![], vec![1], 3, None));
+    answers.extend((0..4).map(|_| same()));
+    answers.push(Answer::Reply(vec!["done".into()], vec![], 3, None));
+    let mut host = world(true, answers);
+    let mut talk = agent(true);
+    let out = turn(&mut talk, &mut host, 9999, None);
+    assert_eq!((out, host.started), (Some(Outcome::Finished), 8));
+}
+
+/// More than the model reads: the new results are cut, then all is; the
+/// conversation goes on, and the window is known from then on.
+#[test]
+fn a_conversation_too_long_is_cut() {
+    let mut show = |_: llm::Delta<'_>| {};
+    for claude in [true, false] {
+        let mut talk = agent(claude);
+        let replies = |text: &str, calls: &[u8]| stream(claude, &[text.into()], calls, 3);
+        assert!(matches!(talk.prompt(vec!["hi".into()]), Step::Send(_)));
+        let step = talk.bytes(replies("look", &[3]).as_bytes(), &mut show);
+        assert!(matches!(step, Some(Step::Run)));
+        let huge = format!("{}end", "\u{e9}".repeat(50_000));
+        let step = talk.result(0, ToolResult::ok(&*huge));
+        assert!(matches!(step, Some(Step::Send(_))));
+        let refuse = || {
+            let body = br#"{"error":{"message":"prompt is too long: 9 tokens > 8 maximum"}}"#;
+            Some(Error::status(400, None, body))
+        };
+        let mut sizes = Vec::new();
+        for _ in 0..3 {
+            let Step::Send(request) = talk.ended(refuse()) else {
+                panic!("it asks again");
+            };
+            talk.check();
+            let body = request.body.unwrap();
+            assert!(body.contains("end") && body.contains("hi"));
+            sizes.push(body.len());
+        }
+        assert!(sizes[0] < 10_000 && sizes[1] < 3_000, "{sizes:?}");
+        assert_eq!(talk.context().len(), 1, "it starts over");
+        assert!(talk.model().window.is_some());
+        let Step::Done(Outcome::Failed(e)) = talk.ended(refuse()) else {
+            panic!("there is nothing left to cut");
+        };
+        assert!(e.too_long && !talk.is_busy());
     }
 }
