@@ -74,7 +74,7 @@ priv fn files_of(paths: Vec<str>) -> Files {
     Files.new(move s)
 }
 
-priv fn found(f: Files, q: str) -> Vec<str> { [m.path.clone() for m in f.search(q, [], 50)] }
+priv fn found(mut f: Files, q: str) -> Vec<str> { [m.path.clone() for m in f.search(q, [], 50)] }
 
 priv fn fits(path: str, q: str) -> bool { Query.of(q).place(path, 0) is .Some(_) }
 priv fn marked(m: Match, q: str) -> bool {
@@ -101,14 +101,31 @@ test "a search finds all that have the letters in that order, and marks them" {
     }
 }
 
+test "typing on finds the same as asking for all of it" {
+    verify.property(trials: 1000, name: "typing") { mut t =>
+        let paths = made_up(mut t, 20)
+        let typed = files_of(paths)
+        let from = ["m", "a", "s", "r", "/", "D", "1", "."]
+        let (q, ok) = ("", true)
+        for _ in 0..6 {
+            // Sometimes the last one goes again.
+            if t.pick(4) == 0 && !q.is_empty() { q = q[..q.len() - 1].clone() } else { q.push(from[t.pick(from.len())]) }
+            let fresh = files_of(paths)
+            ok = ok && found(mut typed, q) == found(mut fresh, q)
+        }
+        t.show("query", q)
+        ok
+    }
+}
+
 test "what somebody means comes first" {
     let f = files_of(["crates/app/main.rs", "crates/app/src/domain.rs", "crates/app/src/main.rs", "docs/maintain.md", "main/a.rs", "src/lib.rs", "src/main_loop.rs"])
-    assert found(f, "") == ["crates/", "docs/", "main/", "src/"]
-    assert found(f, "main")[0] == "main/"
-    assert found(f, "main.rs")[0] == "crates/app/main.rs"
-    assert found(f, "ml")[0] == "src/main_loop.rs"
-    assert found(f, "src/") == ["src/", "src/lib.rs", "src/main_loop.rs"]
-    assert found(f, "xyz").is_empty()
+    assert found(mut f, "") == ["crates/", "docs/", "main/", "src/"]
+    assert found(mut f, "main")[0] == "main/"
+    assert found(mut f, "main.rs")[0] == "crates/app/main.rs"
+    assert found(mut f, "ml")[0] == "src/main_loop.rs"
+    assert found(mut f, "src/") == ["src/", "src/lib.rs", "src/main_loop.rs"]
+    assert found(mut f, "xyz").is_empty()
     assert f.search("mai", ["docs/maintain.md"], 1)[0].path == "docs/maintain.md"
 }
 

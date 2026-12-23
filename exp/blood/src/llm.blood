@@ -27,7 +27,7 @@ const MINUTE: u64 = 60_000
 pub fn Provider.new(api: Api, name: str, base: str, key: str) -> Provider {
     let url = base.trim().clone()
     while url.ends_with("/") { url = url[..url.len() - 1].clone() }
-    if !url.contains("://") { url = "https://$url" }
+    if !harness.text.has(url, "://") { url = "https://$url" }
     let p = Provider { api, name: name.clone(), base: move url, key: key.clone() }
     if p.is_first_party() { p.keeps = match api { .Anthropic => 5 * MINUTE, .OpenAi => 30 * MINUTE } }
     p
@@ -227,11 +227,16 @@ pub fn efforts(api: Api, model: str) -> Vec<str> {
 
 /// `claude-opus-4-7` is 407; without a second number (or with a date there), 500.
 priv fn claude_version(model: str) -> u64 {
-    let parts = model.split("-")
-    if parts.len() < 3 { return 0 }
-    let major = std.num.parse_u64(parts[2]) ?? 0
-    let minor = if parts.len() > 3 { std.num.parse_u64(parts[3]) ?? 0 } else { 0 }
-    if major > 99 { 0 } else { major * 100 + (if minor > 99 { 0 } else { minor }) }
+    let b: [u8] = model
+    let at: u64 = 7
+    // The name; before Claude 4 the version was there, and there was no effort.
+    while at < b.len() && b[at] != '-' { at += 1 }
+    if at > 7 && b[7] <= '9' { return 0 }
+    let major = leading(model, at + 1)
+    if major == 0 || major > 99 { return 0 }
+    at += if major > 9 { 3 } else { 2 }
+    let minor = if at < b.len() && b[at] == '-' { leading(model, at + 1) } else { 0 }
+    major * 100 + (if minor > 99 { 0 } else { minor })
 }
 
 priv fn leading(s: str, from: u64) -> u64 {
@@ -302,6 +307,7 @@ pub fn page(api: Api, body: [u8]) -> (Vec<Model>, str) fails { Error } {
     try { read_page(api, body)? } catch { std.json.Bad { .. } => fail Error { message: UNREADABLE } }
 }
 
+@inline(never)
 priv fn read_page(api: Api, body: [u8]) -> (Vec<Model>, str) fails { std.json.Bad } {
     let doc = std.json.Cursor.new(body)
     let out: Vec<Model> = []
@@ -325,6 +331,7 @@ priv fn read_page(api: Api, body: [u8]) -> (Vec<Model>, str) fails { std.json.Ba
 }
 
 /// What keeping a prompt warm took: the response to that is a whole reply, not a stream.
+@inline(never)
 pub fn warmed(to: Provider, body: [u8]) -> Usage fails { Error } {
     let d = Draft.new(to)
     try {
@@ -588,6 +595,7 @@ priv fn openai_message(mut w: std.bytes.Bytes, role: str, text: str) {
     w.push_byte('}')
 }
 
+@inline(never)
 priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
     if known && b.native.len() > 0 && (!(b.kind is .Call) || is_object(b.text)) {
         // Reasoning the server cannot read again it refuses.
@@ -713,6 +721,7 @@ priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { c.
 
 priv fn raw_of(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
 
+@inline(never)
 priv fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
     let e = std.json.Cursor.new(data)
     match text_of(e, "type")? {
@@ -795,6 +804,7 @@ priv fn Draft.anthropic_usage(mut d: Draft, e: std.json.Cursor) fails { std.json
     }
 }
 
+@inline(never)
 priv fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
     let e = std.json.Cursor.new(data)
     let kind = text_of(e, "type")?
@@ -856,7 +866,7 @@ priv fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Err
 
 priv fn openai_error(c: std.json.Cursor) fails { Error, std.json.Bad } {
     let code = text_of(c, "code")?
-    let passing = code.len() == 0 || code.contains("server") || code.contains("overloaded") || code.contains("rate_limit") || code.contains("timeout")
+    let passing = code.len() == 0 || ["server", "overloaded", "rate_limit", "timeout"].any { w => harness.text.has(code, w) }
     fail Error { message: text_of(c, "message")?, transient: passing }
 }
 
@@ -882,6 +892,7 @@ priv fn said(body: [u8]) -> str fails { std.json.Bad } {
 }
 
 /// What a response other than a stream says went wrong.
+@inline(never)
 pub fn refusal(status: u64, body: [u8], wait_ms: u64) -> Error {
     let all = std.text.from_utf8_lossy(body)
     let why = said(body) ?? ""
@@ -892,7 +903,7 @@ pub fn refusal(status: u64, body: [u8], wait_ms: u64) -> Error {
         if end <= 300 && !line.starts_with("<") { why = line[..end].clone() }
     }
     // Waiting does not fill an account.
-    let is_empty = all.contains("insufficient_quota") || all.contains("credit_balance") || all.contains("spend_limit") || all.contains("usage_limit")
+    let is_empty = ["insufficient_quota", "credit_balance", "spend_limit", "usage_limit"].any { w => harness.text.has(all, w) }
     let transient = (status == 408 || status == 409 || status == 429 || status >= 500) && !is_empty
     Error { message: if why.is_empty() { "HTTP $status" } else { "HTTP $status: $why" }, transient, wait_ms }
 }

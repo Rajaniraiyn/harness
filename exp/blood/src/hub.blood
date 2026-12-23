@@ -743,7 +743,7 @@ priv fn Session.resolve(s: Session, name: str) -> (u64, harness.llm.Model) {
         if found is .None || (now is .Some(n) && n == p) { found = .Some((p, m.clone())) }
     }
     if move found is .Some(f) { return f }
-    let cut = name.find("/") ?? 0
+    let cut = harness.text.find(name, "/") ?? 0
     for i in 0..s.providers.len() { if cut > 0 && s.providers[i].name == name[..cut] { return (i, harness.llm.Model { id: name[cut + 1..].clone() }) } }
     let at = now ?? 0
     if !(now is .Some(n) && s.providers[n].serves(name)) {

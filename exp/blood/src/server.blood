@@ -124,6 +124,6 @@ pub fn Server.happened(mut s: Server, fds: Vec<harness.os.Wait>, from: u64, now:
         let at = children - 1 - i
         if s.children[at].step(fds[from + 1 + links + at].ready != 0, mut s.hub, mut s.buf, now) { let _ = s.children.try_remove(at) }
     }
-    s.net.perform(mut s.hub, mut s.buf, now)
+    s.net.perform(mut s.hub, now)
     if now >= s.hub.deadline() { s.hub.tick(now) }
 }

@@ -32,7 +32,7 @@ pub fn start(id: u64, command: str, seconds: u64, cwd: str, env: Vec<str>, now: 
     // Nobody pages, edits or paints here.
     let ours = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true"]
     for v in env {
-        let name = v[..(v.find("=") ?? v.len())]
+        let name = v[..(harness.text.find(v, "=") ?? v.len())]
         if !(name == "TERM" || name == "NO_COLOR" || name == "PAGER" || name == "GIT_PAGER" || name == "GIT_EDITOR") { all.push(v.clone()) }
     }
     for v in ours { all.push(v.clone()) }

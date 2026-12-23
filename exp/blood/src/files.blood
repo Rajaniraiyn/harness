@@ -96,6 +96,9 @@ pub struct Files {
     priv entries: Vec<Entry> = []
     /// Which kinds of characters each has: most need no other look.
     priv masks: Vec<u32> = []
+    /// What was searched for last, and all that had it: what is typed behind it fits no others.
+    priv last: str = ""
+    priv hits: Vec<u32> = []
 }
 
 priv fn kind_of(c: u8) -> u32 {
@@ -242,7 +245,7 @@ priv fn better(a: Hit, b: Hit) -> bool {
 pub struct Match { pub path: str, pub marks: Vec<u64> }
 
 /// The best ones, best first; one of `taken` is more likely wanted again. For nothing, what is at the top; behind a `/`, only what is in there.
-pub fn Files.search(f: Files, query: str, taken: Vec<str>, limit: u64) -> Vec<Match> {
+pub fn Files.search(mut f: Files, query: str, taken: Vec<str>, limit: u64) -> Vec<Match> {
     if query.is_empty() {
         let top: Vec<Match> = []
         for i in 0..f.entries.len() {
@@ -258,16 +261,24 @@ pub fn Files.search(f: Files, query: str, taken: Vec<str>, limit: u64) -> Vec<Ma
     let best: Vec<Hit> = []
     let none: Vec<u64> = []
     let bytes: [u8] = f.paths
-    for i in 0..f.masks.len() {
+    // (Behind a `/` only what is in there counts, which is less than what has it somewhere.)
+    let narrow = !f.last.is_empty() && query.starts_with(f.last) && (within || !f.last.ends_with("/"))
+    let before = std.mem.take(mut f.hits)
+    let hits: Vec<u32> = []
+    for n in 0..if narrow { before.len() } else { f.masks.len() } {
+        let i = if narrow { before[n].to_u64() } else { n }
         if q.mask & f.masks[i] != q.mask { continue }
         let e = f.entries[i]
         let h = bytes[e.start.to_u64()..e.start.to_u64() + e.len.to_u64()]
         if within && !std.bytes.starts_with(h, q.q) { continue }
         if q.score(h, e.base.to_u64(), mut none, false) is .Some(score) {
+            hits.push(i.to_u32())
             if taken.any({ t => std.bytes.starts_with(h, t) && t.len() == h.len() }) { score += TAKEN }
             best.insert_top_k(Hit { score, len: e.len, id: i.to_u32() }, limit, { a, b => better(a, b) })
         }
     }
+    f.hits = move hits
+    f.last = query.clone()
     let out: Vec<Match> = []
     for b in best {
         let i = b.id.to_u64()
@@ -304,7 +315,7 @@ pub fn mention(before: str) -> Option<(u64, str, bool)> {
 
 /// What a match puts into the text: a folder is left open, to go on in it.
 priv fn suggestion(m: Match, quoted: bool) -> harness.edit.Suggestion {
-    let quote = if quoted || m.path.contains(" ") { "\"" } else { "" }
+    let quote = if quoted || harness.text.has(m.path, " ") { "\"" } else { "" }
     let folder = m.path.ends_with("/")
     let base = if folder { m.path.len() - 1 } else { m.path.len() }
     let bare = base
@@ -344,8 +355,10 @@ pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harnes
         m.checked = .Some(at)
         m.load()
     }
-    let .Some(f) = m.files else { return .None };
-    .Some((at, [suggestion(x, quoted) for x in f.search(query, m.taken, LIMIT) if !x.path.contains("\"")]))
+    let .Some(f) = std.mem.take(mut m.files) else { return .None }
+    let found = f.search(query, m.taken, LIMIT)
+    m.files = .Some(move f);
+    .Some((at, [suggestion(x, quoted) for x in found if !harness.text.has(x.path, "\"")]))
 }
 
 /// `insert` was taken: it is more likely the next time.
@@ -377,7 +390,10 @@ priv fn Mentions.discover(mut m: Mentions) needs { harness.disk.Disk } {
             let shared = text_of("$git/commondir").trim()
             // (`objectformat = sha256`, as git writes it.)
             let config = text_of("${if shared.is_empty() { git } else { from(git, shared) }}/config")
-            for line in config.split("\n") { if line.trim().starts_with("objectformat") && line.contains("sha256") { m.id = 32 } }
+            if harness.text.find(config, "objectformat") is .Some(at) {
+                let rest = config[at..]
+                if harness.text.has(rest[..harness.text.find(rest, "\n") ?? rest.len()], "sha256") { m.id = 32 }
+            }
             m.index = "$git/index"
             if m.cwd.len() > root.len() { m.prefix = "${m.cwd[root.len() + 1..]}/" }
             return

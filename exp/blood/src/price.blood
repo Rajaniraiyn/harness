@@ -23,7 +23,7 @@ priv fn gpt(input: u64, cached: u64, output: u64) -> Option<Price> {
 
 priv fn find(model: str) -> Option<Price> {
     // An id may end in a date: `-20…`.
-    let at = model.find("-20") ?? model.len()
+    let at = harness.text.find(model, "-20") ?? model.len()
     match model[..at] {
         "claude-fable-5-2" | "claude-mythos-5-2" => flat(8_000, 200, 40_000),
         "claude-fable-5-1" | "claude-mythos-5-1" => flat(10_000, 250, 50_000),

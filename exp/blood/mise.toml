@@ -9,6 +9,8 @@ lockfile = true
 # Blood hands LLVM IR to Clang, and links with lld.
 "conda:clang" = "22.1.8"
 "conda:lld" = "22.1.8"
+# Merges the profiles `build` records.
+"conda:llvm-tools" = "22.1.8"
 
 [env]
 # Clang from conda looks for libraries only in its own sysroot; libcurl is the system's.
@@ -31,12 +33,12 @@ run = "blood pkg fetch"
 [tasks.build]
 depends = ["fetch"]
 description = "The release binary: build/harness"
-run = ["mkdir -p build", "blood build harness.main --opt 2 --lto full -o build/harness"]
+run = ["mkdir -p build", "blood build harness.main --opt 2 --lto full --strip-blame -o build/harness"]
 
 [tasks.build-min]
 depends = ["fetch"]
 description = "The smallest one: build/harness-min"
-run = ["mkdir -p build", "blood build harness.main --opt z --lto full -o build/harness-min"]
+run = ["mkdir -p build", "blood build harness.main --opt z --lto full --strip-blame -o build/harness-min"]
 
 [tasks.check]
 depends = ["fetch"]
@@ -46,7 +48,7 @@ run = ["blood check", "blood lint"]
 [tasks.test]
 depends = ["fetch"]
 description = "Tests, models and simulations: mise run test [-- -k NAME]"
-run = "blood test"
+run = "blood test --release"
 
 [tasks.clean]
 description = "Remove everything that was built or fetched"

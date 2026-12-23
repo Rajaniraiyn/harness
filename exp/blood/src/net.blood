@@ -79,6 +79,8 @@ pub struct Net {
     priv curl: Option<Library> = .None
     priv multi: u64 = 0
     priv fetches: Vec<Fetch> = []
+    /// Where what curl wrote goes through.
+    priv room: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Some go on that had to wait.
     priv eager: bool = false
 }
@@ -169,18 +171,16 @@ pub fn Net.drop(mut n: Net, id: u64) needs { Curl, harness.os.C } {
     }
 }
 
-/// Moves what curl wrote into `into`.
-priv fn take(l: Library, f: Fetch, mut into: std.bytes.Bytes) -> bool needs { Curl, harness.os.C, std.Unsafe } {
+/// Moves what curl wrote into `into`, and says how much that is.
+priv fn take(l: Library, f: Fetch, mut into: std.bytes.Bytes) -> (u64, bool) needs { Curl, harness.os.C, std.Unsafe } {
     let at = std.ffi.MutPtr.from_raw<Box>(f.box)
     let b = at.read()
     if b.len > 0 {
-        let from = into.len()
-        into.resize(from + b.len, 0)
-        let _ = harness.os.C.load(mut into.slice_mut(from, from + b.len), std.ffi.Ptr.from_raw<u8>(f.box + HEADER), b.len)
+        let _ = harness.os.C.load(mut into.slice_mut(0, b.len), std.ffi.Ptr.from_raw<u8>(f.box + HEADER), b.len)
         at.write(Box {})
     }
     if b.is_full != 0 { let _ = Curl.pause(l.pause, f.handle, 0) }
-    b.is_full != 0
+    (b.len, b.is_full != 0)
 }
 
 priv fn info(l: Library, h: u64, what: i32) -> u64 needs { Curl } {
@@ -189,7 +189,7 @@ priv fn info(l: Library, h: u64, what: i32) -> u64 needs { Curl } {
 }
 
 /// Moves everything on and tells the hub what came.
-pub fn Net.perform(mut n: Net, mut hub: harness.hub.Hub, mut buf: std.bytes.Bytes, now: u64) needs { Curl, harness.os.C, std.Unsafe } {
+pub fn Net.perform(mut n: Net, mut hub: harness.hub.Hub, now: u64) needs { Curl, harness.os.C, std.Unsafe } {
     let .Some(l) = n.curl else { return }
     if n.fetches.is_empty() { return }
     let count = CInt {}
@@ -200,12 +200,15 @@ pub fn Net.perform(mut n: Net, mut hub: harness.hub.Hub, mut buf: std.bytes.Byte
         for f in mut n.fetches { if f.handle == message.handle { f.over = .Some(message.code) } }
     }
     let over: Vec<(u64, Option<harness.llm.Error>)> = []
+    let room = std.mem.take(mut n.room)
+    if room.is_empty() { room.resize(ROOM, 0) }
     for f in mut n.fetches {
         // The server waits as long as those who watch do not keep up.
         if hub.is_behind(f.id) { continue }
         let status = info(l, f.handle, RESPONSE_CODE)
-        buf.clear()
-        if take(l, f, mut buf) { n.eager = true }
+        let (count, was_full) = take(l, f, mut room)
+        let buf = room.view_of()[..count]
+        if was_full { n.eager = true }
         if status >= 400 {
             if f.refusal.len() < MAX_REFUSAL { f.refusal.push_bytes(buf) }
         } else if buf.len() > 0 {
@@ -222,6 +225,7 @@ pub fn Net.perform(mut n: Net, mut hub: harness.hub.Hub, mut buf: std.bytes.Byte
         }
         over.push((f.id, move error))
     }
+    n.room = move room
     for o in move over {
         let (id, error) = move o
         n.drop(id)

@@ -12,6 +12,7 @@ pub extern service C {
     fn signalfd(fd: i32, set: std.sys.SigSet, flags: i32) -> i32 = "signalfd"
     fn close_range(from: u32, to: u32, flags: i32) -> i32 = "close_range"
     fn uname(mut into: Names) -> i32 = "uname"
+    fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
     fn front(fd: i32) -> i32 = "tcgetpgrp"
     fn group() -> i32 = "getpgrp"
     fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"

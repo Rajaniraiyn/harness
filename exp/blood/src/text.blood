@@ -20,6 +20,16 @@ pub fn swap(s: str, from: u8, to: str) -> str requires from < 128 {
     out
 }
 
+/// Where `what` is in `s` first.
+pub fn find(s: str, what: str) -> Option<u64> requires what.len() > 0 {
+    let b: [u8] = s
+    let w: [u8] = what
+    if w.len() > b.len() { return .None }
+    for i in 0..=b.len() - w.len() { if b[i] == w[0] && b[i..i + w.len()] == w { return .Some(i) } }
+    .None
+}
+pub fn has(s: str, what: str) -> bool requires what.len() > 0 { find(s, what) is .Some(_) }
+
 pub fn join(parts: [str], with: str) -> str {
     let out = ""
     for i in 0..parts.len() {

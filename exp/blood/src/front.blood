@@ -225,6 +225,7 @@ pub fn Front.resumed(mut f: Front) {
 /// The terminal is gone, and nobody left to ask.
 pub fn Front.closed(mut f: Front) { f.quit = .Some(if f.core.can_go_on() { .Background } else { .Stop }) }
 
+@inline(never)
 priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.disk.Disk } {
     let plain = f.picker is .None && !f.editor.menu.is_open() && f.editor.search is .None
     if f.core.turn is .Running && f.picker is .None && (a is .Interrupt || (a is .Dismiss && plain)) {
@@ -422,6 +423,7 @@ priv fn Front.next_line(mut f: Front) {
 
 // ── from the hub ────────────────────────────────────────────────────────────
 
+@inline(never)
 pub fn Front.told(mut f: Front, move tell: harness.proto.Tell) {
     let t = move tell
     match f.core.heard(t) {
@@ -469,6 +471,7 @@ pub fn Front.told(mut f: Front, move tell: harness.proto.Tell) {
     }
 }
 
+@inline(never)
 priv fn Front.event(mut f: Front, e: harness.proto.Event) {
     match e {
         .Said { by, text } => {

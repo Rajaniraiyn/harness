@@ -5,6 +5,8 @@ namespace harness
 const SECOND: u64 = 1_000_000_000
 /// Bytes read at once from the terminal or the hub.
 const PIECE: u64 = 65_536
+/// A terminal hands out 4 KB at most.
+const TYPED: u64 = 4_096
 /// How long the hub may take to stop what a session runs.
 const GOODBYE: u64 = 2 * SECOND
 /// Pastes in one piece, keys that can be told apart, and whether the window is in front; and back.
@@ -13,6 +15,9 @@ const RESTORE: str = "\u{1b}[?1004l\u{1b}[<u\u{1b}[?2026l\u{1b}[?25h\u{1b}[?2004
 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { harness.os.C, harness.net.Curl, std.os.Libc, std.sys.Clock.Live, std.sys.ProcSys, harness.disk.Disk.Live } {
+        // What is large goes back to the system when it is freed. (M_MMAP_THRESHOLD: glibc raises it
+        // with every large block that is freed, and then keeps them.)
+        let _ = harness.os.C.mallopt(-3, 131_072)
         let words = harness.os.ours("cmdline")
         // (The first is the program's name.)
         let _ = words.try_remove(0)
@@ -159,6 +164,7 @@ priv fn talk(first: str, env: Vec<str>, cwd: str, open: harness.proto.Open) -> u
     let signals = harness.os.signals([harness.os.WINCH, harness.os.CHLD])
     let out = std.bytes.Bytes.new()
     let typed = std.bytes.Bytes.new()
+    typed.resize(TYPED, 0)
     let started = false
     loop {
         let now = std.sys.Clock.now()
@@ -208,14 +214,13 @@ priv fn talk(first: str, env: Vec<str>, cwd: str, open: harness.proto.Open) -> u
             let s = harness.os.signal(signals)
             if s == harness.os.WINCH { f.resize(size()) }
         }
-        typed.clear()
+        let count: u64 = 0
         if fds[1].ready != 0 {
-            typed.resize(PIECE, 0)
-            let (n, _) = std.os.term_exit_read_owned_once(0, mut typed.slice_mut(0, PIECE))
-            typed.truncate(if n > 0 { n.to_u64() } else { 0 })
+            let (n, _) = std.os.term_exit_read_owned_once(0, mut typed.slice_mut(0, TYPED))
+            count = if n > 0 { n.to_u64() } else { 0 }
             if n == 0 || (n < 0 && n != -std.os.EAGAIN.to_i64() && n != -std.os.EINTR.to_i64()) { f.closed() }
         }
-        if !typed.is_empty() || later >= f.deadline() { f.bytes(typed, later) }
+        if count > 0 || later >= f.deadline() { f.bytes(typed.view_of()[..count], later) }
         way.happened(fds, 3, later)
     }
     let stop = !(f.quit is .Some(.Background))
