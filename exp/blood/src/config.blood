@@ -63,7 +63,7 @@ pub fn args(all: Vec<str>) -> Args {
         }
         words.push(a.clone())
     };
-    .Run(std.text.join(words, " "))
+    .Run(harness.text.join(words, " "))
 }
 
 /// Whom a key is for.

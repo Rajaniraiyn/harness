@@ -816,8 +816,10 @@ priv fn Session.listed_page(mut s: Session, n: u64, error: Option<harness.llm.Er
 /// The models are known, or some are not: tells who asked.
 priv fn Session.offer(mut s: Session, mut io: Io) {
     s.listed = NEVER
-    s.offers.sort_by_key { o => o.0 }
-    let models = [harness.proto.Offer { id: "${s.providers[p].name}/${m.id}", name: m.name.clone() } for (p, m) in s.offers]
+    let models: Vec<harness.proto.Offer> = []
+    for n in 0..s.providers.len() {
+        for (of, m) in s.offers { if of == n { models.push(harness.proto.Offer { id: "${s.providers[n].name}/${m.id}", name: m.name.clone() }) } }
+    }
     let t = harness.proto.Tell.Offers { models, errors: std.mem.take(mut s.errors) }
     for i in 0..io.conns.len() {
         if io.conns[i].session != s.id || !io.conns[i].wants { continue }

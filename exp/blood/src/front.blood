@@ -292,7 +292,7 @@ priv fn Front.edit_queue(mut f: Front, lines: Vec<str>) {
     if all.is_empty() { return }
     // What is being typed follows on a line of its own.
     if !f.editor.buf.text.is_empty() { all.push("") }
-    let text = std.text.join(all, "\n")
+    let text = harness.text.join(all, "\n")
     for a in [harness.edit.Action.BufStart, .Paste(text), .BufEnd] { let _ = f.editor.apply(a, mut f.rows, 1) }
     f.dirty = true
 }
@@ -535,11 +535,12 @@ priv fn Front.say(mut f: Front, text: str, style: str) {
 }
 
 priv fn Front.echo(mut f: Front, text: str) {
-    let first = true
-    for line in text.split("\n") {
-        f.rows.painter.part(if first { harness.command.PROMPT } else { "  " }, DIM)
-        f.say(line, harness.paint.BOLD)
-        first = false
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text.byte(i) != '\n' { continue }
+        f.rows.painter.part(if start == 0 { harness.command.PROMPT } else { "  " }, DIM)
+        f.say(text[start..i], harness.paint.BOLD)
+        start = i + 1
     }
 }
 

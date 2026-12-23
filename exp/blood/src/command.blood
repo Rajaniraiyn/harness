@@ -79,7 +79,7 @@ pub fn state(id: Id, m: harness.proto.Model, offers: Vec<harness.proto.Offer>) -
             for o in offers { out.push(if o.name.is_empty() { "  ${o.id}" } else { "  ${o.id}  ${o.name}" }) }
             out
         },
-        .Effort => ["effort: ${level(m.effort)}${if m.efforts.is_empty() { "" } else { " (of default, ${std.text.join(m.efforts, ", ")})" }}"],
+        .Effort => ["effort: ${level(m.effort)}${if m.efforts.is_empty() { "" } else { " (of default, ${harness.text.join(m.efforts, ", ")})" }}"],
         _ => [],
     }
 }
@@ -257,7 +257,7 @@ pub fn Picker.apply<L: harness.edit.Layout>(mut p: Picker, a: harness.edit.Actio
     if a is .Dismiss | .Interrupt | .Eof { return .Closed }
     // One line, and no past.
     if a is .Newline | .HistorySearch { return .No }
-    let todo: harness.edit.Action = if a is .Paste(t) { .Paste(t.replace("\n", " ")) } else { a.clone() }
+    let todo: harness.edit.Action = if a is .Paste(t) { .Paste(harness.text.swap(t, '\n', " ")) } else { a.clone() }
     let sel = p.editor.menu.sel
     let pick = if todo is .Accept | .Complete && p.editor.menu.is_open() { p.editor.menu.items[sel].insert.clone() } else { "" }
     match p.editor.apply(todo, mut rows, 1) {

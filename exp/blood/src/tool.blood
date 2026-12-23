@@ -22,7 +22,7 @@ pub fn read(input: str) -> (str, u64) fails { std.json.Bad } {
 /// What a call is about, for the user.
 pub fn title(input: str) -> str {
     let command = try { read(input)?.0 } catch { std.json.Bad { .. } => input.clone() }
-    "$$ ${std.text.join(command.trim().split("\n"), " ⏎ ")}"
+    "$$ ${harness.text.swap(command.trim(), '\n', " ⏎ ")}"
 }
 
 /// What the model is told ahead of every conversation, whichever it is: where it is, what is true

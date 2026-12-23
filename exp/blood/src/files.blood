@@ -350,7 +350,7 @@ pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harnes
 
 /// `insert` was taken: it is more likely the next time.
 pub fn Mentions.taken(mut m: Mentions, insert: str) {
-    let path = insert.trim_end().replace("\"", "")
+    let path = harness.text.swap(insert.trim_end(), '"', "")
     if !path.starts_with("@") || path.ends_with("/") { return }
     if m.taken.len() == 32 { let _ = m.taken.try_remove(0) }
     m.taken.push(path[1..].clone())
