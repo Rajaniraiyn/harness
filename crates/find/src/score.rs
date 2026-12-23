@@ -10,6 +10,8 @@
 //! for the DP budget, the shortest window ending at the first complete match is
 //! scored instead (fzf v1).
 
+use alloc::vec::Vec;
+
 const MATCH: i32 = 16;
 const GAP_START: i32 = -3;
 const GAP_EXTEND: i32 = -1;
@@ -345,8 +347,8 @@ impl<'a> Query<'a> {
             }
         }
         for j in 1..m {
-            std::mem::swap(&mut s.score, &mut s.prev);
-            std::mem::swap(&mut s.chunk, &mut s.prev_chunk);
+            core::mem::swap(&mut s.score, &mut s.prev);
+            core::mem::swap(&mut s.chunk, &mut s.prev_chunk);
             // The previous character's length: a run continues from `r - w`.
             let (w, u) = (self.unit::<ASCII>(j - 1).len(), self.unit::<ASCII>(j));
             // Best previous-row cell reachable through a gap, with its index.
@@ -384,7 +386,7 @@ impl<'a> Query<'a> {
             .iter()
             .copied()
             .enumerate()
-            .max_by_key(|&(r, v)| (v, std::cmp::Reverse(r)))
+            .max_by_key(|&(r, v)| (v, core::cmp::Reverse(r)))
             .unwrap_or((0, NONE));
         if let Some(pos) = pos {
             pos.clear();

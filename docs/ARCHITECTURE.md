@@ -57,9 +57,11 @@ structure below is what changes.
 ```
 
 Each layer knows only the one below by its types, and can be used without the
-ones above. `json`, `sse`, `llm` and `agent` know no OS, runtime or transport
-(`#![no_std]` with `alloc`); `mise run check-targets` compiles them for
-WebAssembly to keep it so.
+ones above. Every crate that is pure by its nature is `#![no_std]` with
+`alloc` (`json`, `sse`, `llm`, `agent`, `ansi`, `text`, `vt`, `edit`, `find`,
+`paint`, `screen`): files, clocks, threads, sockets and the environment are not
+forbidden there but do not exist. `mise run check-targets` compiles them for a
+target without an OS, where no dependency could bring them back.
 
 | To add | Write | Nothing else changes |
 |---|---|---|

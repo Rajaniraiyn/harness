@@ -21,6 +21,10 @@
 
 extern crate alloc;
 
+mod size;
+
+pub use size::Size;
+
 use alloc::vec::Vec;
 
 /// A private mode (`CSI ? n h` sets it, `l` resets it).

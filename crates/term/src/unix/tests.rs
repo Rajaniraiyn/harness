@@ -135,13 +135,7 @@ fn session_reads_resizes_and_restores() {
     .unwrap();
     let mut tty = p.tty();
     assert!(tty.is_interactive());
-    assert_eq!(
-        tty.size(),
-        Size {
-            cols: 100,
-            rows: 30
-        }
-    );
+    assert_eq!(tty.size(), Size::new(100, 30));
 
     tty.enter_raw(modes()).unwrap();
     tty.enter_raw(modes()).unwrap(); // idempotent
@@ -180,13 +174,7 @@ fn session_reads_resizes_and_restores() {
     .unwrap();
     // SAFETY: our SIGWINCH handler is installed (raw session).
     unsafe { libc::raise(libc::SIGWINCH) };
-    assert_eq!(
-        next(&mut tty),
-        TermEvent::Resize(Size {
-            cols: 120,
-            rows: 40
-        })
-    );
+    assert_eq!(next(&mut tty), TermEvent::Resize(Size::new(120, 40)));
 
     // Continued without a restore: raw mode, and the modes undone and set.
     let _ = rustix::termios::tcsetattr(&p.slave, rustix::termios::OptionalActions::Now, &cooked);
@@ -289,7 +277,7 @@ fn piped_fallback() {
     let (_out_r, out_w) = rustix::pipe::pipe().unwrap();
     let mut tty = Tty::from_fds(r, out_w).unwrap();
     assert!(!tty.is_interactive());
-    assert_eq!(tty.size(), Size { cols: 0, rows: 0 });
+    assert_eq!(tty.size(), Size::FALLBACK);
     tty.enter_raw(modes()).unwrap(); // no-op
     tty.leave_raw().unwrap();
     rustix::io::write(&w, b"line\n").unwrap();

@@ -19,6 +19,7 @@
 //!
 //! Ctrl+Z stays job control ([`Action::Suspend`]); Ctrl+Y is yank, not redo.
 
+use alloc::string::String;
 use vt::{KeyCode, KeyEvent, Mods};
 
 /// What the editor does in response to a key.

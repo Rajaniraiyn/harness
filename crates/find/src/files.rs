@@ -1,5 +1,8 @@
 //! Candidates (files and synthesized folders) and their ranking.
 
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::iter::zip;
 
@@ -29,6 +32,10 @@ struct Entry {
     /// Offset of the last segment (the folder name for folders).
     base: u16,
 }
+
+// What `Entry` holds a path in; the listing as a whole is kept to `u32` when it
+// is read (`index::read_index`).
+const _: () = assert!(crate::MAX_PATH <= u16::MAX as usize, "a length fits");
 
 impl Entry {
     fn new(start: usize, path: &str) -> Self {
@@ -97,7 +104,7 @@ pub struct Files {
 
 impl Files {
     /// Candidates from the bytes of a `.git/index` (versions 2–4). Paths
-    /// are listed relative to `prefix` (see [`Repo::prefix`](crate::Repo));
+    /// are listed relative to `prefix` (where the listing begins in the work tree);
     /// those outside it are left out.
     ///
     /// # Errors

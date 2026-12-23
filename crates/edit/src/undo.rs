@@ -6,7 +6,9 @@
 //! the cursor from before it. Memory is bounded by [`MAX_GROUPS`] and
 //! [`MAX_BYTES`] (the newest group is always kept, however large).
 
-use std::collections::VecDeque;
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 use crate::buffer::{Buffer, Splice, Token};
 

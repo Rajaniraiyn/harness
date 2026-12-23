@@ -1,6 +1,9 @@
 //! Suggestions and the list state: selection and first visible row.
 
 use crate::editor::SuggestKey;
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Most suggestion rows shown at once (the painter may show fewer).
 pub const MAX_ROWS: usize = 6;

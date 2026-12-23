@@ -6,49 +6,10 @@
 //! `gitdir:` (linked worktrees, submodules) and names it. The object format
 //! (SHA-1 or SHA-256) comes from `extensions.objectFormat` in the config of
 //! the common dir (`commondir`, for a linked worktree) or the git dir.
-//!
-//! Synchronous callers (tests, the simulator's in-memory tree) use
-//! [`discover`] with a [`Probe`]. The app drives [`Discover`] through its
-//! async `os::Fs`:
-//!
-//! ```ignore
-//! let mut d = find::Discover::new(&std::path::absolute(cwd)?);
-//! let mut answer = find::Answer::Start;
-//! let repo = loop {
-//!     answer = match d.step(answer) {
-//!         find::Step::Stat(p) => find::Answer::Stat(match fs.metadata(&p).await {
-//!             Ok(m) if m.is_dir => Some(find::Kind::Dir),
-//!             Ok(_) => Some(find::Kind::File),
-//!             Err(_) => None,
-//!         }),
-//!         find::Step::Read(p) => find::Answer::Read(fs.read(&p).await.ok()),
-//!         find::Step::Done(repo) => break repo,
-//!     };
-//! };
-//! ```
 
 use std::path::{Path, PathBuf};
 
-/// Object hash of a repository: decides the index entry layout.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Hash {
-    /// SHA-1, 20 bytes (git's default).
-    #[default]
-    Sha1,
-    /// SHA-256, 32 bytes (`extensions.objectFormat = sha256`).
-    Sha256,
-}
-
-impl Hash {
-    /// Bytes of one object id.
-    pub const fn id_len(self) -> usize {
-        match self {
-            Self::Sha1 => 20,
-            Self::Sha256 => 32,
-        }
-    }
-}
+use find::Hash;
 
 /// A work tree's index and how its paths relate to the start directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,8 +29,7 @@ pub struct Repo {
 
 /// What a stat found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Kind {
+pub(crate) enum Kind {
     /// A directory.
     Dir,
     /// Anything else that exists (a file).
@@ -78,8 +38,7 @@ pub enum Kind {
 
 /// What [`Discover`] needs next.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Step {
+pub(crate) enum Step {
     /// Stat this path (following symlinks); answer [`Answer::Stat`].
     Stat(PathBuf),
     /// Read this whole file; answer [`Answer::Read`].
@@ -90,8 +49,7 @@ pub enum Step {
 
 /// The caller's answer to the previous [`Step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Answer {
+pub(crate) enum Answer {
     /// The first call (no request answered yet).
     Start,
     /// Result of a [`Step::Stat`]: `None` when the path does not exist.
@@ -127,7 +85,7 @@ struct Found {
 ///
 /// An answer of the wrong kind counts as "not found" / "unreadable".
 #[derive(Clone, Debug)]
-pub struct Discover {
+pub(crate) struct Discover {
     dir: PathBuf,
     ancestors: Vec<PathBuf>,
     state: State,
@@ -136,7 +94,7 @@ pub struct Discover {
 impl Discover {
     /// Discovery from `dir`, which should be absolute (the caller resolves
     /// it: `std::path::absolute` reads the current directory).
-    pub fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
             ancestors: dir.ancestors().map(Path::to_path_buf).collect(),
@@ -145,7 +103,7 @@ impl Discover {
     }
 
     /// Advance with the answer to the last request.
-    pub fn step(&mut self, answer: Answer) -> Step {
+    pub(crate) fn step(&mut self, answer: Answer) -> Step {
         let state = std::mem::replace(&mut self.state, State::Done);
         match (state, answer) {
             (State::Walk(i), _) => self.walk(i),
@@ -234,23 +192,18 @@ impl Discover {
     }
 }
 
-/// Synchronous filesystem queries for [`discover`] (an in-memory tree in
-/// tests and the simulator; blocking calls in a tool).
-pub trait Probe {
-    /// What is at `path`, following symlinks; `None` if nothing.
-    fn kind(&self, path: &Path) -> Option<Kind>;
-    /// The whole file at `path`; `None` if unreadable.
-    fn read(&self, path: &Path) -> Option<Vec<u8>>;
-}
-
-/// Run [`Discover`] to completion against `probe`. `None` outside a work tree.
-pub fn discover(dir: &Path, probe: &(impl Probe + ?Sized)) -> Option<Repo> {
-    let mut d = Discover::new(dir);
+/// The repository `cwd` (an absolute path) is in, if it is in one.
+pub async fn discover(fs: &dyn os::Fs, cwd: &Path) -> Option<Repo> {
+    let mut d = Discover::new(cwd);
     let mut answer = Answer::Start;
     loop {
         answer = match d.step(answer) {
-            Step::Stat(p) => Answer::Stat(probe.kind(&p)),
-            Step::Read(p) => Answer::Read(probe.read(&p)),
+            Step::Stat(p) => Answer::Stat(match fs.metadata(&p).await {
+                Ok(m) if m.is_dir => Some(Kind::Dir),
+                Ok(_) => Some(Kind::File),
+                Err(_) => None,
+            }),
+            Step::Read(p) => Answer::Read(fs.read(&p).await.ok()),
             Step::Done(repo) => return repo,
         };
     }
@@ -305,7 +258,7 @@ mod tests {
         }
     }
 
-    impl Probe for Tree {
+    impl Tree {
         fn kind(&self, path: &Path) -> Option<Kind> {
             if self.dirs.iter().any(|d| d == path) {
                 Some(Kind::Dir)
@@ -317,6 +270,19 @@ mod tests {
         }
         fn read(&self, path: &Path) -> Option<Vec<u8>> {
             self.files.get(path).cloned()
+        }
+    }
+
+    /// Run [`Discover`] to completion against `probe`. `None` outside a work tree.
+    fn discover(dir: &Path, probe: &Tree) -> Option<Repo> {
+        let mut d = Discover::new(dir);
+        let mut answer = Answer::Start;
+        loop {
+            answer = match d.step(answer) {
+                Step::Stat(p) => Answer::Stat(probe.kind(&p)),
+                Step::Read(p) => Answer::Read(probe.read(&p)),
+                Step::Done(repo) => return repo,
+            };
         }
     }
 

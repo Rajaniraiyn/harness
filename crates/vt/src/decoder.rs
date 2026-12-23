@@ -1,5 +1,6 @@
 //! The non-blocking decoder: bytes in, [`Input`]s out, deadlines reported.
 
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::decode::{self, Item, MAX_PASTE, PASTE_END, Source, Stalled};

@@ -1,5 +1,10 @@
 //! Cells, rows and the graphic rendition tracked per cell.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// A color as the terminal was asked to show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]

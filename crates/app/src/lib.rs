@@ -21,6 +21,7 @@
 
 mod command;
 mod core;
+mod discover;
 mod mention;
 mod picker;
 mod piped;
@@ -40,6 +41,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+pub use discover::{Repo, discover};
 pub use session::{HISTORY_FILE, PLACEHOLDER, PROMPT};
 
 /// The capabilities the session runs on.

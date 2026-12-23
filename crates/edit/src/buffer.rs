@@ -5,6 +5,10 @@
 //! keeps tokens in step: those before the edit stay, those after shift, those
 //! it cuts into (or whose edge it joins into a cluster) become plain text.
 
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::string::ToString as _;
+use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::seg;
@@ -80,7 +84,7 @@ fn has_cr(s: &str) -> bool {
 }
 
 /// `s` with `\r\n` and lone `\r` as `\n`: the buffer's only line break.
-pub(crate) fn one_break(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn one_break(s: &str) -> alloc::borrow::Cow<'_, str> {
     if !has_cr(s) {
         return s.into();
     }

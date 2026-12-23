@@ -1,5 +1,8 @@
 //! Key and input event types shared by the decoder, the editor and the OS layer.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 /// Modifier bitset. `ALT` is Option on macOS; `SUPER` is Cmd/Win when the
 /// terminal forwards it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]

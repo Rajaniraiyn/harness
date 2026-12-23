@@ -166,15 +166,9 @@ fn repo_paths(seed: u64, n: usize) -> Vec<String> {
 
 fn size(rng: &mut Rng) -> Size {
     if rng.chance(1, 6) {
-        Size {
-            cols: rng.range(12, 30) as u16,
-            rows: rng.range(3, 8) as u16,
-        }
+        Size::new(rng.range(12, 30) as u16, rng.range(3, 8) as u16)
     } else {
-        Size {
-            cols: rng.range(30, 200) as u16,
-            rows: rng.range(6, 60) as u16,
-        }
+        Size::new(rng.range(30, 200) as u16, rng.range(6, 60) as u16)
     }
 }
 

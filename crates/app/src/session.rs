@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use edit::{Action, Editor, Outcome, Rows};
-use os::{Modes, TermEvent, Terminal};
+use os::{Modes, Size, TermEvent, Terminal};
 use paint::{Painter, Span, Style};
 use proto::{Ask, Change, Event, Info, Tell, Usage};
 
@@ -28,6 +28,9 @@ use crate::mention::Mentions;
 use crate::picker::{About, Picked, Picker, Question};
 use crate::save::Saver;
 use crate::transcript::{DIM, ERROR, Transcript, tokens};
+
+// The editor scrolls the menu that the painter shows.
+const _: () = assert!(edit::MENU_MAX_ROWS == paint::MENU_ROWS, "as many rows");
 
 /// Between two turns.
 const RULE: &str = "\u{2500}\u{2500}\u{2500}\u{2500}";
@@ -111,7 +114,7 @@ struct Session {
     mentions: Mentions,
     out: Vec<u8>,
     dirty: bool,
-    size: os::Size,
+    size: Size,
     transcript: Transcript,
     /// Lines that wait for the turn to end: commands, and what comes after
     /// them.
@@ -124,7 +127,7 @@ struct Session {
 struct PaintRows<'a> {
     painter: &'a mut Painter,
     prompt: &'a str,
-    size: paint::Size,
+    size: Size,
 }
 
 /// The first line of `text`, marked if there are more.
@@ -180,7 +183,7 @@ impl Session {
         let core = Core::open(hub, open).await?;
         let caps = paint::Caps::for_env(env.term.as_deref(), env.no_color.as_deref());
         let history = env.state_dir.map(|d| d.join(HISTORY_FILE));
-        let size = term.size().or_fallback();
+        let size = term.size();
         Ok(Self {
             term,
             mentions: Mentions::new(Arc::clone(&fs), env.cwd),
@@ -199,10 +202,6 @@ impl Session {
             queue: VecDeque::new(),
             quit: None,
         })
-    }
-
-    fn psize(&self) -> paint::Size {
-        paint::Size::new(self.size.cols, self.size.rows)
     }
 
     async fn main(&mut self, first: Option<&str>) -> io::Result<()> {
@@ -375,7 +374,7 @@ impl Session {
             // Never paint for the old geometry once a resize is known: the
             // terminal has already reflowed what was painted, and the
             // painter's reflow model works from the bytes it last wrote.
-            TermEvent::Resize(size) => self.resized(size.or_fallback()),
+            TermEvent::Resize(size) => self.resized(size),
             TermEvent::Resumed => {
                 self.painter.invalidate();
                 self.dirty = true;
@@ -451,14 +450,18 @@ impl Session {
             self.suggest();
         }
         let mut rows = PaintRows {
-            size: self.psize(),
+            size: self.size,
             prompt: PROMPT,
             painter: &mut self.painter,
         };
         let outcome = self.editor.apply_with(action, &mut rows);
         match outcome {
             Outcome::Nothing => {}
-            Outcome::Bell => self.out.push(0x07),
+            Outcome::Bell => {
+                self.out.push(0x07);
+                // (What was refused may still have ended a search or a menu.)
+                self.dirty = true;
+            }
             Outcome::Completed(s) => {
                 self.mentions.accepted(&s);
                 self.dirty = true;
@@ -525,7 +528,7 @@ impl Session {
             }
             _ => {}
         }
-        let size = self.psize();
+        let size = self.size;
         let Some(picker) = &mut self.picker else {
             return Ok(());
         };
@@ -802,7 +805,7 @@ impl Session {
             return false;
         }
         let mut rows = PaintRows {
-            size: paint::Size::new(self.size.cols, self.size.rows),
+            size: self.size,
             prompt: PROMPT,
             painter: &mut self.painter,
         };
@@ -850,7 +853,7 @@ impl Session {
     }
 
     /// Adopt a new terminal size (from an event or a query).
-    fn resized(&mut self, size: os::Size) {
+    fn resized(&mut self, size: Size) {
         if size != self.size {
             self.size = size;
             self.painter.invalidate();
@@ -862,7 +865,7 @@ impl Session {
     /// is still on its way would otherwise get a frame laid out for the old
     /// geometry (it narrows the race; see docs/notes/app.md).
     fn sync_size(&mut self) {
-        let size = self.term.size().or_fallback();
+        let size = self.term.size();
         if size != self.size {
             self.resized(size);
         }
@@ -948,8 +951,8 @@ impl Session {
     fn paint(&mut self, mode: Mode) {
         let finish = mode == Mode::Final;
         self.sync_size();
-        let size = self.psize();
-        let rows = usize::from(self.size.rows).max(1);
+        let size = self.size;
+        let rows = usize::from(self.size.rows.get());
         let editor = match &mut self.picker {
             Some(picker) => &mut picker.editor,
             None => &mut self.editor,

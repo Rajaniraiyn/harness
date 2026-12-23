@@ -302,19 +302,6 @@ impl os::Fs for SimFs {
     }
 }
 
-impl find::Probe for SimFs {
-    fn kind(&self, path: &Path) -> Option<find::Kind> {
-        match self.lock().nodes.get(&norm(path))? {
-            Node::Dir => Some(find::Kind::Dir),
-            Node::File { .. } => Some(find::Kind::File),
-        }
-    }
-
-    fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        self.get(path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,13 +313,15 @@ mod tests {
             let fs = SimFs::new(Rng::new(seed), FsFaults::default());
             let root = Path::new("/home/u/proj");
             let paths = fs.repo(root, 40, &mut rng);
-            let repo = find::discover(&root.join("src"), &fs).expect("repo found");
+            let find = |dir| rt::sim::Sim::new(seed).block_on(app::discover(&fs, dir));
+            let src = root.join("src");
+            let repo = find(&src).expect("repo found");
             assert_eq!(repo.work_tree, root);
             let bytes = fs.get(&repo.index).expect("index");
             let mut files = find::Files::parse(&bytes, repo.hash, &repo.prefix).expect("parses");
             let m = files.search("", 1000);
             assert!(!m.is_empty(), "seed {seed}: listing");
-            let top = find::discover(root, &fs).expect("root");
+            let top = find(root).expect("root");
             let mut all = find::Files::parse(&bytes, top.hash, &top.prefix).expect("parses");
             let target = &paths[paths.len() / 2];
             let hit = all.search(target, 5);

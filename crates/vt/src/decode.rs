@@ -7,6 +7,8 @@
 //! buffered bytes *stall*) and the blocking reference model the properties
 //! compare it with (reads at a burst boundary *time out*).
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::keys::{Input, KeyCode, KeyEvent, Mods, Report};

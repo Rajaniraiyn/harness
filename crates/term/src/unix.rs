@@ -473,10 +473,7 @@ impl Console {
         [self.fds.output(), self.fds.input()]
             .into_iter()
             .find_map(|fd| tcgetwinsize(fd).ok().filter(|ws| ws.ws_col > 0))
-            .map_or(Size { cols: 0, rows: 0 }, |ws| Size {
-                cols: ws.ws_col,
-                rows: ws.ws_row.max(1),
-            })
+            .map_or(Size::FALLBACK, |ws| Size::new(ws.ws_col, ws.ws_row))
     }
 
     pub(crate) fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {

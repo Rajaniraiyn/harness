@@ -93,7 +93,7 @@ impl Terminal for Tty {
     fn size(&self) -> Size {
         match &self.inner {
             Inner::Console(c) => c.size(),
-            Inner::Piped(_) => Size { cols: 0, rows: 0 },
+            Inner::Piped(_) => Size::FALLBACK,
         }
     }
 

@@ -4,17 +4,15 @@
 //! SHA-256): no process, no directory walk, no watcher. Folders are derived
 //! from the file paths, so `src/` is a candidate next to `src/main.rs`.
 //!
-//! The crate never touches the OS. Discovery is a step-wise state machine
-//! ([`Discover`]) the caller answers with stat/read results (or [`discover`]
-//! over a synchronous [`Probe`]); the index arrives as bytes
+//! The crate never touches the OS: the index arrives as bytes
 //! ([`Files::parse`]).
 //!
-//! Intended app protocol: discover once through `os::Fs`; read
-//! [`Repo::index`] (check its size against [`MAX_INDEX_BYTES`] first) off the
-//! UI path and [`Files::parse`] it; keep the `os::Meta` (len, mtime) it was
-//! read with. When a new mention starts, stat the index once; if the stamp
-//! changed, reload and [`Files::update`] (a failed parse keeps the old
-//! listing). After a mention is accepted, [`Files::boost`] it.
+//! Intended protocol: read the index (check its size against
+//! [`MAX_INDEX_BYTES`] first) off the UI path and [`Files::parse`] it; keep
+//! the stamp (len, mtime) it was read with. When a new mention starts, stat
+//! the index once; if the stamp changed, reload and [`Files::update`] (a
+//! failed parse keeps the old listing). After a mention is accepted,
+//! [`Files::boost`] it.
 //!
 //! ```
 //! let mut files = find::Files::from_paths(["src/main.rs", "README.md"]);
@@ -23,8 +21,10 @@
 //! assert_eq!(hits[0].positions, [4, 5, 6, 7]);
 //! ```
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, kani)), no_std)]
 
-mod discover;
+extern crate alloc;
+
 mod files;
 mod index;
 mod score;
@@ -35,6 +35,5 @@ pub mod testing;
 #[cfg(any(test, kani))]
 mod verify;
 
-pub use discover::{Answer, Discover, Hash, Kind, Probe, Repo, Step, discover};
 pub use files::{BONUS_BOOST, Files, Id, Match};
-pub use index::{IndexError, MAX_INDEX_BYTES, MAX_PATH};
+pub use index::{Hash, IndexError, MAX_INDEX_BYTES, MAX_PATH};

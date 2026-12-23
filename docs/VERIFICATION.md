@@ -90,6 +90,10 @@ Rules:
   and compare against it (`net::http` against `http`).
 * Exhaustive small-domain tests (every 1–2 byte input, every cursor × op) are
   plain `#[test]`s in `verify.rs` too; under Miri they sample (`cfg!(miri)`).
+* A state machine with few choices is checked in all of them, not a sample:
+  `agent::verify::every` runs a property once for each way its questions can
+  be answered (86,400 conversations in 3 s), on the code itself, with no model
+  that could differ from it.
 * A fuzz crash or a failing DST seed becomes a named `#[test]` replaying that
   exact input (bolero also replays its corpus under `src/__fuzz__/`).
 
@@ -102,6 +106,18 @@ call it after every operation. It is compiled in all builds but only called
 from tests/sim, so it costs nothing in the release binary.
 
 ## 3. Pure-crate guard rails
+
+Three, the strongest that fits:
+
+1. **`#![no_std]`.** What has no business with the OS cannot name it: the
+   compiler refuses, and `mise run check-targets` builds these crates for
+   `x86_64-unknown-none`, dependencies included. (Tests and proofs have `std`.)
+2. **Types.** A value that has a limit gets a type that has it, made once where
+   the value comes in: `ansi::Size` has no 0, so nobody divides by it and
+   nobody checks. The compiler then leaves out the check and its panic. Limits
+   between constants are `const _: () = assert!(…)`.
+3. **Clippy**, for `app`, `hub`, `proto` and `os`, which need `std::io::Error`,
+   paths or locks (`core::io` is not stable):
 
 `clippy.toml` (root) denies clocks, threads, filesystem, environment, process,
 stdio, sockets and `HashMap`/`HashSet` in the pure crates. OS-shell crates

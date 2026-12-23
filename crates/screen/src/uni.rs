@@ -1,5 +1,7 @@
 //! How a printed char joins the cluster before it, and its width.
 
+use alloc::string::String;
+
 /// Columns of a cluster that starts with `c`.
 pub(crate) fn char_cols(c: char) -> usize {
     if c.is_ascii() {

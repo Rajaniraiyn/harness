@@ -29,7 +29,13 @@
 //! top into the scrollback). [`Screen::set_reflow`] turns on rewrapping of
 //! soft-wrapped lines, as most modern terminals do.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, kani)), no_std)]
 
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 mod cell;
 mod motion;
 mod parse;
@@ -358,7 +364,7 @@ impl Screen {
 
     /// Bytes the terminal would have answered with (CPR, DA, DECRPM, kitty flags).
     pub fn take_replies(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.replies)
+        core::mem::take(&mut self.replies)
     }
 
     /// Upward cursor motions that were stopped by the top of the screen.
@@ -411,7 +417,7 @@ impl Screen {
 
     fn print(&mut self, c: char) {
         if let Some((r, cc)) = self.last {
-            let mut prev = std::mem::take(&mut self.cluster);
+            let mut prev = core::mem::take(&mut self.cluster);
             prev.clear();
             self.grid[r].cells[cc].push_text(&mut prev);
             let joins = uni::joins(&prev, c, &mut self.scratch);

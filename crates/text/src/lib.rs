@@ -9,7 +9,12 @@
 //! is painted as `?` (one column) so pasted escapes never reach the terminal,
 //! everything else uses East Asian Width (`unicode-width`).
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, kani)), no_std)]
 
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::iter;
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};

@@ -9,6 +9,9 @@
 //! (`CSI Vk;Sc;Uc;Kd;Cs;Rc _`).
 
 use crate::keys::{Input, KeyCode, KeyEvent, Mods};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// `dwControlKeyState` bits (WinCon.h).
 pub mod state {

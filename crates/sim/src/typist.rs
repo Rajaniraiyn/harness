@@ -362,10 +362,10 @@ impl Typist {
 
     fn random_size(&self, rng: &mut Rng) -> Size {
         let base = self.obs.term.size();
-        Size {
-            cols: (i32::from(base.cols) + rng.range(0, 20) as i32 - 10).clamp(10, 300) as u16,
-            rows: (i32::from(base.rows) + rng.range(0, 6) as i32 - 3).clamp(3, 100) as u16,
-        }
+        Size::new(
+            (i32::from(base.cols.get()) + rng.range(0, 20) as i32 - 10).clamp(10, 300) as u16,
+            (i32::from(base.rows.get()) + rng.range(0, 6) as i32 - 3).clamp(3, 100) as u16,
+        )
     }
 
     async fn wait(&mut self, w: Wait, max: Duration) -> bool {

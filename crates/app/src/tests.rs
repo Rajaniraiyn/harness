@@ -470,12 +470,24 @@ fn tab_descends_into_a_folder() {
 }
 
 #[test]
+fn a_refused_key_still_ends_the_search() {
+    let term = ScriptTerm::new(60, 14)
+        .bytes(MS, b"\x12") // Ctrl+R
+        .bytes(MS, b"\x19") // Ctrl+Y, and nothing was cut
+        .bytes(MS, b"\x04");
+    let r = session(9, term, Arc::new(MemFs::new()), &Arc::default(), config());
+    let shots = r.seen.lock().unwrap().shots.clone();
+    assert!(shots[1].contains("search"), "{}", shots[1]);
+    assert!(!shots[2].contains("search"), "{}", shots[2]);
+}
+
+#[test]
 fn resize_and_suspend_keep_the_session_alive() {
     let term = ScriptTerm::new(40, 10)
         .typed(MS, "some text that is long enough to wrap the row")
-        .then(MS, TermEvent::Resize(Size { cols: 20, rows: 6 }))
+        .then(MS, TermEvent::Resize(Size::new(20, 6)))
         .bytes(MS, b"\x1a") // Ctrl+Z
-        .then(MS, TermEvent::Resize(Size { cols: 50, rows: 12 }))
+        .then(MS, TermEvent::Resize(Size::new(50, 12)))
         .bytes(MS, b"\r")
         .bytes(Duration::from_secs(2), b"\x04");
     let r = session(8, term, Arc::new(MemFs::new()), &Arc::default(), config());

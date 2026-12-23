@@ -12,7 +12,9 @@
 //! dropped, unknown escapes are kept literally, and the usual bounds apply
 //! (only the newest entries that fit are decoded).
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::buffer::one_break;
 

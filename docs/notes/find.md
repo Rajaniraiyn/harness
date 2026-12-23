@@ -1,9 +1,7 @@
 # find: notes for callers
 
-* Discovery: `find::Discover` (sans-IO) — answer `Step::Stat` with
-  `os::Fs::metadata` (`Kind::Dir` / `Kind::File` / `None`) and `Step::Read`
-  with `os::Fs::read`; start from an absolute path. `find::discover` drives it
-  over a sync `Probe` (sim, tests).
+* Discovery is the app's, as it is about paths: `app::discover` over any
+  `os::Fs`, from an absolute path (the simulator's tests use it too).
 * Loading: read `Repo::index` (check `Meta::len <= MAX_INDEX_BYTES` first),
   `Files::parse(&bytes, repo.hash, &repo.prefix)`. Keep the `os::Meta` you
   read with; when a mention starts, stat once and reload + `Files::update` if

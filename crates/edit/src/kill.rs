@@ -1,6 +1,8 @@
 //! The kill ring: killed text, newest first, for yank / yank-pop.
 
-use std::collections::VecDeque;
+use alloc::borrow::ToOwned as _;
+use alloc::collections::VecDeque;
+use alloc::string::String;
 
 /// Entries kept.
 pub const MAX_KILLS: usize = 32;

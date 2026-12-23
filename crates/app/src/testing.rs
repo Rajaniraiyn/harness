@@ -22,6 +22,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Seen {
     /// The screen model fed with every write.
     pub(crate) screen: screen::Screen,
+    /// What the screen showed as each event of the script came.
+    pub(crate) shots: Vec<String>,
     /// Every byte written, in order.
     pub(crate) bytes: Vec<u8>,
     /// Raw mode is on.
@@ -54,6 +56,7 @@ impl ScriptTerm {
         Self {
             seen: Arc::new(Mutex::new(Seen {
                 screen: screen::Screen::new(cols, rows),
+                shots: Vec::new(),
                 bytes: Vec::new(),
                 raw: false,
                 modes: Modes::default(),
@@ -120,13 +123,10 @@ impl Terminal for ScriptTerm {
 
     fn size(&self) -> Size {
         if !self.interactive || self.sizeless {
-            return Size { cols: 0, rows: 0 };
+            return Size::FALLBACK;
         }
         let (cols, rows) = lock(&self.seen).screen.size();
-        Size {
-            cols: cols as u16,
-            rows: rows as u16,
-        }
+        Size::new(cols as u16, rows as u16)
     }
 
     fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
@@ -173,10 +173,16 @@ impl Terminal for ScriptTerm {
         let Some((_, ev)) = self.script.pop_front() else {
             return Poll::Ready(Ok(TermEvent::Closed));
         };
+        let mut seen = lock(&self.seen);
+        let rows = 0..seen.screen.size().1;
+        let shot = rows
+            .map(|r| seen.screen.row_text(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        seen.shots.push(shot);
         if let TermEvent::Resize(s) = &ev {
-            lock(&self.seen)
-                .screen
-                .resize(usize::from(s.cols), usize::from(s.rows));
+            seen.screen
+                .resize(usize::from(s.cols.get()), usize::from(s.rows.get()));
         }
         Poll::Ready(Ok(ev))
     }

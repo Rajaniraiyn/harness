@@ -11,6 +11,9 @@
 //!
 //! Nothing here reads a clock, a file or the terminal.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, kani)), no_std)]
+
+extern crate alloc;
 
 /// `assert!` for invariants. Under Kani the formatted message is dropped:
 /// `Debug` of a `str` pulls the Unicode printable tables into the model and

@@ -10,9 +10,30 @@
 //! Every read is bounds-checked; arbitrary bytes give a listing or an
 //! [`IndexError`], never a panic.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
-use crate::Hash;
+/// Object hash of a repository: decides the index entry layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Hash {
+    /// SHA-1, 20 bytes (git's default).
+    #[default]
+    Sha1,
+    /// SHA-256, 32 bytes (`extensions.objectFormat = sha256`).
+    Sha256,
+}
+
+impl Hash {
+    /// Bytes of one object id.
+    pub const fn id_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+}
 
 /// Extended flag (bit 14 of the entry flags).
 pub(crate) const EXTENDED: u16 = 0x4000;

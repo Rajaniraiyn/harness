@@ -1,6 +1,8 @@
 //! Writing `.git/index` files (cargo feature `testing`): in-memory
 //! repositories for the simulator and inputs for the parser's properties.
 
+use alloc::vec::Vec;
+
 use crate::Hash;
 use crate::index::{EXTENDED, INTENT_TO_ADD, MODE_DIR, SKIP_WORKTREE};
 

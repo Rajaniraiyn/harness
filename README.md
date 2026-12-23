@@ -138,7 +138,7 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run miri` | L5 undefined-behaviour check |
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
 | `mise run verify` | the everyday gate: lint, L0/L1 and the proofs, e2e, a short DST sweep |
-| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, tests included, and the agent core for WebAssembly |
+| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, tests included, and the pure crates for no OS at all |
 
 ## Building alongside agents
 

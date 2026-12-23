@@ -40,8 +40,7 @@ plus a short sweep run twice.
   SIGSTOP/SIGCONT. Waits (`Ended`, `Streaming`, `Shown` below the cursor,
   `Quiet`, `Exit`) are on the world's change signal with virtual-time limits.
 * `SimFs`: `BTreeMap` tree, `repo()` writes v2–v4 SHA-1/SHA-256 indexes via
-  `find::testing`, seeded read/write errors and slow ops (`rt::sleep`);
-  implements `find::Probe` too.
+  `find::testing`, seeded read/write errors and slow ops (`rt::sleep`).
 * `SimTransport`: per exchange a `Plan` (latency, first byte, reply, piece
   size 1–400 bytes, gaps, CRLF, keep-alive comments) and a `Shape` (reply,
   slow, status + JSON error, refused, reset at a fraction, stall, hang,

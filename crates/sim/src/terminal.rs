@@ -144,7 +144,10 @@ impl SimTerminal {
     /// A terminal with `cfg`, its seeded faults from `rng`; the handle is
     /// for the typist and the oracles.
     pub fn new(cfg: TermConfig, rng: Rng, notify: Arc<Notify>) -> (Self, TermHandle) {
-        let mut screen = Screen::new(usize::from(cfg.size.cols), usize::from(cfg.size.rows));
+        let mut screen = Screen::new(
+            usize::from(cfg.size.cols.get()),
+            usize::from(cfg.size.rows.get()),
+        );
         screen.set_reflow(cfg.reflow);
         let h = TermHandle {
             state: Arc::new(Mutex::new(State {
@@ -396,13 +399,9 @@ fn wake_reader(mut s: MutexGuard<'_, State>) {
 }
 
 fn apply_resize(s: &mut State, size: Size) {
-    let size = Size {
-        cols: size.cols.max(1),
-        rows: size.rows.max(1),
-    };
     s.size = size;
     s.screen
-        .resize(usize::from(size.cols), usize::from(size.rows));
+        .resize(usize::from(size.cols.get()), usize::from(size.rows.get()));
     if let Some(log) = &mut s.log {
         log.push(format!("<resize {}x{}>", size.cols, size.rows));
     }
@@ -467,7 +466,7 @@ impl os::Terminal for SimTerminal {
             s.size_asked = Some(s.size);
             s.size
         } else {
-            Size { cols: 0, rows: 0 }
+            Size::FALLBACK
         }
     }
 

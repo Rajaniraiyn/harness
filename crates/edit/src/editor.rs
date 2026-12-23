@@ -22,6 +22,10 @@ use crate::kill::{KillRing, Side};
 use crate::menu::{Menu, Suggestion};
 use crate::seg;
 use crate::undo::{Kind, Undo};
+use alloc::borrow::ToOwned as _;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// What applying an action did, and so what the app repaints or does.
 #[derive(Clone, Debug, PartialEq, Eq)]

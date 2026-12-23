@@ -7,11 +7,12 @@
 //! (the cursor's row at most at the top), the rest is scrollback.
 
 use crate::{Cell, Row, Screen};
+use alloc::vec::Vec;
 
 impl Screen {
     pub(crate) fn rewrap(&mut self, cols: usize, rows: usize) {
         let cursor_abs = self.cursor_abs_row();
-        let mut all = std::mem::take(&mut self.scrollback);
+        let mut all = core::mem::take(&mut self.scrollback);
         all.append(&mut self.grid);
 
         // Logical lines, and the cursor as (line, cell offset).
@@ -31,7 +32,7 @@ impl Screen {
             line.append(&mut r.cells);
             open = r.wrapped;
             if !r.wrapped {
-                lines.push(std::mem::take(&mut line));
+                lines.push(core::mem::take(&mut line));
             }
         }
         if open {
@@ -70,7 +71,7 @@ impl Screen {
                 let w = w0.min(cols);
                 if col > 0 && col + w > cols {
                     row.wrapped = true;
-                    out.push(std::mem::replace(&mut row, Row::blank(cols)));
+                    out.push(core::mem::replace(&mut row, Row::blank(cols)));
                     col = 0;
                 }
                 if !found && target < idx + w0 {

@@ -31,43 +31,34 @@
 //! the region's top ([`Caps::reflow`]; off means the terminal truncates
 //! instead), so the next frame climbs exactly to the region's top.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, kani)), no_std)]
 
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 mod layout;
 mod uni;
 #[cfg(any(test, kani))]
 mod verify;
 
-use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
-use std::ops::Range;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::num::NonZeroUsize;
+use core::ops::Range;
 
 use ansi::{Mark, Mode, Seq, Sgr, seq};
 use text::Escape;
 
 use layout::{Pos, cursor_pos, layout, offset_at, row_start, rows};
 
-pub use ansi::Color;
+pub use ansi::{Color, Size};
 
 /// Default input-row budget.
 pub const DEFAULT_MAX_ROWS: usize = 8;
 /// Suggestion rows shown at most.
-pub(crate) const MENU_ROWS: usize = 6;
-
-/// Terminal size as reported (0 is treated as 1).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Size {
-    /// Columns.
-    pub cols: u16,
-    /// Rows.
-    pub rows: u16,
-}
-
-impl Size {
-    /// `cols × rows`.
-    pub const fn new(cols: u16, rows: u16) -> Self {
-        Self { cols, rows }
-    }
-}
+pub const MENU_ROWS: usize = 6;
 
 /// Rendition of a [`Span`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -292,15 +283,15 @@ const HIDDEN: [Option<char>; 4] = [None, Some('↓'), Some('↑'), Some('↕')];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Dim {
-    w: usize,
-    h: usize,
+    w: NonZeroUsize,
+    h: NonZeroUsize,
 }
 
 impl Dim {
     fn of(s: Size) -> Self {
         Self {
-            w: usize::from(s.cols).max(1),
-            h: usize::from(s.rows).max(1),
+            w: s.cols.into(),
+            h: s.rows.into(),
         }
     }
 }
@@ -321,12 +312,12 @@ pub struct Shown {
 /// Rows for (input budget, menu, lines above the input) at height `h`. The
 /// menu goes first; the lines above get half of the rest at most.
 pub(crate) fn budget(
-    h: usize,
+    h: NonZeroUsize,
     max_rows: usize,
     items: usize,
     above: usize,
 ) -> (usize, usize, usize) {
-    let h = h.max(1);
+    let h = h.get();
     let menu = items.min(MENU_ROWS).min(h - 1);
     let above = above.min((h - menu) / 2);
     let input = max_rows.min(h - menu - above).max(1);
@@ -495,7 +486,7 @@ struct Tail {
 impl Tail {
     /// Sanitize `text` into `s`; its last rows that fit in `room` at width
     /// `w`.
-    fn of(text: &str, s: &mut String, w: usize, room: usize) -> Self {
+    fn of(text: &str, s: &mut String, w: NonZeroUsize, room: usize) -> Self {
         uni::visible(text, s);
         let end = layout(Pos::ORIGIN, s, w);
         // The line break after a row filled to the margin is not one more row.
@@ -548,7 +539,7 @@ pub struct Painter {
     body_end: usize,
     /// Layout cache: where each buffer row ends.
     rows: Vec<Pos>,
-    cache_w: usize,
+    cache_w: Option<NonZeroUsize>,
     toks: Vec<(usize, usize, usize)>,
     rp: RowPaint,
     /// The unfinished line, sanitized.
@@ -582,7 +573,7 @@ impl Painter {
             prompt_text: String::new(),
             gutter: String::new(),
             region: false,
-            dim: Dim { w: 80, h: 24 },
+            dim: Dim::of(Size::FALLBACK),
             cursor: Pos::ORIGIN,
             wtop: 0,
             last: Shown::default(),
@@ -591,7 +582,7 @@ impl Painter {
             body: Vec::new(),
             body_end: 0,
             rows: Vec::new(),
-            cache_w: 0,
+            cache_w: None,
             toks: Vec::new(),
             rp: RowPaint::default(),
             live: String::new(),
@@ -695,8 +686,8 @@ impl Painter {
     /// Queue a line for the transcript: the next frame prints it above the
     /// region.
     pub fn print_above(&mut self, line: &[Span<'_>]) {
-        let mut above = std::mem::take(&mut self.above);
-        let mut scratch = std::mem::take(&mut self.rp.scratch);
+        let mut above = core::mem::take(&mut self.above);
+        let mut scratch = core::mem::take(&mut self.rp.scratch);
         for span in line {
             scratch.clear();
             uni::visible(span.text, &mut scratch);
@@ -744,7 +735,7 @@ impl Painter {
         }
         let r = row_range(view.text, row);
         let toks = self.toks_in(r.clone());
-        let mut rp = std::mem::take(&mut self.rp);
+        let mut rp = core::mem::take(&mut self.rp);
         rp.build(view.text, r, &self.toks[toks], view.tokens);
         let at = offset_at(self.start_of(row, d.w), &rp.s, d.w, Pos { row: srow, col });
         let pos = rp.buffer_at(view.text, at);
@@ -761,7 +752,7 @@ impl Painter {
         let d = self.dim;
         if self.region {
             assert!(
-                self.cursor.row < d.h && self.cursor.col < d.w,
+                self.cursor.row < d.h.get() && self.cursor.col < d.w.get(),
                 "cursor {:?} inside {d:?}",
                 self.cursor
             );
@@ -770,12 +761,12 @@ impl Painter {
                 s.input >= 1 && s.input <= self.max_rows,
                 "input rows within the budget: {s:?}"
             );
-            assert!(s.menu <= MENU_ROWS.min(d.h - 1), "menu rows: {s:?}");
+            assert!(s.menu <= MENU_ROWS.min(d.h.get() - 1), "menu rows: {s:?}");
             assert!(
-                s.live + s.notes + s.input + s.menu <= d.h,
+                s.live + s.notes + s.input + s.menu <= d.h.get(),
                 "frame fits the height: {s:?} in {d:?}"
             );
-            assert!(s.live <= d.h / 2, "live rows: {s:?} in {d:?}");
+            assert!(s.live <= d.h.get() / 2, "live rows: {s:?} in {d:?}");
             let top = s.live + s.notes;
             let input = top..top + s.input;
             assert!(input.contains(&self.body_end), "body ends on an input row");
@@ -834,14 +825,14 @@ impl Painter {
                 '.'
             };
             self.gutter
-                .extend(std::iter::repeat_n(fill, uni::grapheme_cols(g)));
+                .extend(core::iter::repeat_n(fill, uni::grapheme_cols(g)));
         }
         self.rows.clear();
         self.force = true;
     }
 
     /// Where buffer row `i` starts: after the prompt (row 0) or the gutter.
-    fn start_of(&self, i: usize, w: usize) -> Pos {
+    fn start_of(&self, i: usize, w: NonZeroUsize) -> Pos {
         if i == 0 {
             layout(Pos::ORIGIN, &self.prompt_text, w)
         } else {
@@ -889,10 +880,10 @@ impl Painter {
 
     /// Lay out `view` at width `w`: the cursor, its buffer row and its
     /// position within that row.
-    fn prepare(&mut self, view: &View<'_>, w: usize) -> (usize, usize, Pos) {
-        if w != self.cache_w {
+    fn prepare(&mut self, view: &View<'_>, w: NonZeroUsize) -> (usize, usize, Pos) {
+        if self.cache_w != Some(w) {
             self.rows.clear();
-            self.cache_w = w;
+            self.cache_w = Some(w);
         }
         self.sync_prompt(view.prompt);
         self.validate(view);
@@ -903,7 +894,7 @@ impl Painter {
 
     /// Bring the layout cache up to date; returns the cursor's buffer row and
     /// its position within that row.
-    fn measure(&mut self, view: &View<'_>, cursor: usize, w: usize) -> (usize, Pos) {
+    fn measure(&mut self, view: &View<'_>, cursor: usize, w: NonZeroUsize) -> (usize, Pos) {
         let text = view.text;
         let total = text.bytes().filter(|&b| b == b'\n').count() + 1;
         let cached = self.rows.len();
@@ -917,9 +908,9 @@ impl Painter {
         let edited = total - head - tail;
         self.rows.splice(
             head..cached - tail,
-            std::iter::repeat_n(Pos::ORIGIN, edited),
+            core::iter::repeat_n(Pos::ORIGIN, edited),
         );
-        let mut rp = std::mem::take(&mut self.rp);
+        let mut rp = core::mem::take(&mut self.rp);
         let mut at = row_offset(text, head);
         for i in head..head + edited {
             let r = at..text[at..].find('\n').map_or(text.len(), |k| at + k);
@@ -970,10 +961,10 @@ impl Painter {
         // screen (or will have), so the row a climb would land on may be the
         // soft-wrapped tail of stale rows above. Start afresh below instead
         // of climbing: never risk the transcript.
-        self.fresh = rel >= d.h || total > d.h;
+        self.fresh = rel >= d.h.get() || total > d.h.get();
         self.cursor = Pos {
-            row: rel.min(d.h - 1),
-            col: self.cursor.col.min(d.w - 1),
+            row: rel.min(d.h.get() - 1),
+            col: self.cursor.col.min(d.w.get() - 1),
         };
         self.dim = d;
         self.force = true;
@@ -981,7 +972,7 @@ impl Painter {
 
     /// The cursor's row after the terminal rewraps the region (as last
     /// painted, in `self.body`) from width `ow` to `nw`.
-    fn reflowed(&self, ow: usize, nw: usize) -> (usize, usize) {
+    fn reflowed(&self, ow: NonZeroUsize, nw: NonZeroUsize) -> (usize, usize) {
         let body = String::from_utf8_lossy(&self.body);
         let mut widths: Vec<u8> = Vec::new();
         let (mut top_old, mut top_new) = (0, 0);
@@ -1049,12 +1040,12 @@ impl Painter {
         if menu_rows > 0 {
             wend = (cur + 1).clamp(wtop + 1, wend);
         }
-        let room = d.h - (wend - wtop).min(d.h) - notes - menu_rows;
-        let was = std::mem::take(&mut self.live);
+        let room = d.h.get() - (wend - wtop).min(d.h.get()) - notes - menu_rows;
+        let was = core::mem::take(&mut self.live);
         let tail = if finish {
             Tail::default()
         } else {
-            Tail::of(view.live.text, &mut self.live, d.w, room.min(d.h / 2))
+            Tail::of(view.live.text, &mut self.live, d.w, room.min(d.h.get() / 2))
         };
         let live_rows = tail.rows;
         let top = live_rows + notes;
@@ -1082,7 +1073,7 @@ impl Painter {
         self.begin(out);
         self.climb(out);
         self.flush_above(out);
-        let mut body = std::mem::take(&mut self.body);
+        let mut body = core::mem::take(&mut self.body);
         body.clear();
         self.tail = tail;
         if live_rows > 0 {
@@ -1194,7 +1185,7 @@ impl Painter {
             let start = m.start.min(cursor);
             (start < cursor && text.is_char_boundary(start)).then_some(start..cursor)
         });
-        let mut rp = std::mem::take(&mut self.rp);
+        let mut rp = core::mem::take(&mut self.rp);
         let mut gutter_shown = false;
         let (mut from, mut after, mut at) = (0, 0, 0);
         let nrows = self.rows.len();
@@ -1239,7 +1230,7 @@ impl Painter {
                     f.extend_from_slice(b"\r\n");
                 }
                 if p.row < k1 {
-                    f.extend(std::iter::repeat_n(b' ', p.col));
+                    f.extend(core::iter::repeat_n(b' ', p.col));
                 }
                 a
             };
@@ -1296,7 +1287,7 @@ impl Painter {
             let w = self.dim.w;
             let pe = layout(Pos::ORIGIN, &self.prompt_text, w);
             if hint && !view.placeholder.is_empty() && pe.col > 0 {
-                let room = w - 1 - pe.col;
+                let room = w.get() - 1 - pe.col;
                 let mut ph = String::new();
                 uni::visible(view.placeholder, &mut ph);
                 let cut = uni::col_to_offset(&ph, room);
@@ -1339,14 +1330,14 @@ impl Painter {
         let row = text[..start].matches('\n').count();
         let r = row_range(text, row);
         let toks = self.toks_in(r.clone());
-        let mut rp = std::mem::take(&mut self.rp);
+        let mut rp = core::mem::take(&mut self.rp);
         rp.build(text, r, &self.toks[toks], view.tokens);
         let pc = rp.painted_at(text, start);
         let anchor = cursor_pos(self.start_of(row, w), &rp.s, pc, w).col;
-        let mut scratch = std::mem::take(&mut rp.scratch);
+        let mut scratch = core::mem::take(&mut rp.scratch);
         self.rp = rp;
-        let indent = anchor.min(w / 2);
-        let room0 = w.saturating_sub(indent + 1);
+        let indent = anchor.min(w.get() / 2);
+        let room0 = w.get().saturating_sub(indent + 1);
         let total = m.items.len();
         let sel = m.selected.min(total - 1);
         let (top, _) = window(m.top, sel, total, rows);
@@ -1366,7 +1357,7 @@ impl Painter {
                 (&b""[..], s.dim)
             };
             f.extend_from_slice(b"\r\n");
-            f.extend(std::iter::repeat_n(b' ', indent));
+            f.extend(core::iter::repeat_n(b' ', indent));
             f.extend_from_slice(row_style);
             if room > 0 {
                 push_char(f, if selected { '›' } else { ' ' });
@@ -1437,8 +1428,8 @@ impl Painter {
 
     /// A line above the input, cut to stay short of the last column.
     fn paint_note(&mut self, f: &mut Vec<u8>, line: &[Span<'_>]) {
-        let mut room = self.dim.w - 1;
-        let mut scratch = std::mem::take(&mut self.rp.scratch);
+        let mut room = self.dim.w.get() - 1;
+        let mut scratch = core::mem::take(&mut self.rp.scratch);
         for span in line {
             if room == 0 {
                 break;
@@ -1633,12 +1624,12 @@ fn sgr(f: &mut Vec<u8>, s: Style) {
 }
 
 #[cfg(test)]
-pub(crate) fn place_for_tests(p: &mut layout::Pos, gw: usize, w: usize) -> layout::Pos {
+pub(crate) fn place_for_tests(p: &mut layout::Pos, gw: usize, w: NonZeroUsize) -> layout::Pos {
     layout::place(p, gw, w)
 }
 
 #[cfg(test)]
-pub(crate) fn cells_for_tests(s: &str, w: usize) -> Vec<(usize, (usize, usize))> {
+pub(crate) fn cells_for_tests(s: &str, w: NonZeroUsize) -> Vec<(usize, (usize, usize))> {
     layout::cells(Pos::ORIGIN, s, w)
         .map(|(i, p)| (i, (p.row, p.col)))
         .collect()

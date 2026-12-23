@@ -1,25 +1,36 @@
 //! Properties of the painter. Each `prop_*` is the single source of truth;
 //! the harnesses below only choose inputs. See docs/VERIFICATION.md.
 
+use core::num::NonZeroUsize;
+
 use crate::layout::{Pos, layout};
 use crate::{MENU_ROWS, budget, window};
 
 const ROW: &str = "abcdefghijklmnop";
 
+/// A width or height for the painter: it takes no 0.
+const fn some(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).expect("not 0")
+}
+
 /// ASCII layout of one row: the end column is inside the width and columns
 /// are conserved.
-pub(crate) fn prop_ascii_conserves(prefix: usize, len: usize, width: usize) {
+pub(crate) fn prop_ascii_conserves(prefix: usize, len: usize, width: NonZeroUsize) {
     let end = layout(Pos::at(prefix, width), &ROW[..len], width);
-    assert!(end.col < width, "end col {} at width {width}", end.col);
+    assert!(
+        end.col < width.get(),
+        "end col {} at width {width}",
+        end.col
+    );
     assert_eq!(
-        end.row * width + end.col,
+        end.row * width.get() + end.col,
         prefix + len,
         "columns are conserved"
     );
 }
 
 /// Appending one column moves the end of an ASCII row forward.
-pub(crate) fn prop_ascii_advances(prefix: usize, len: usize, width: usize) {
+pub(crate) fn prop_ascii_advances(prefix: usize, len: usize, width: NonZeroUsize) {
     if len < ROW.len() {
         let start = Pos::at(prefix, width);
         let (end, next) = (
@@ -31,16 +42,16 @@ pub(crate) fn prop_ascii_advances(prefix: usize, len: usize, width: usize) {
 }
 
 /// Both ASCII layout properties.
-pub(crate) fn prop_ascii_layout(prefix: usize, len: usize, width: usize) {
+pub(crate) fn prop_ascii_layout(prefix: usize, len: usize, width: NonZeroUsize) {
     prop_ascii_conserves(prefix, len, width);
     prop_ascii_advances(prefix, len, width);
 }
 
 /// The frame's rows fit: at least one input row, menu ≤ min(6, h−1),
 /// input ≤ `max_rows`, total ≤ h.
-pub(crate) fn prop_budget(h: usize, max_rows: usize, items: usize, notes: usize) {
+pub(crate) fn prop_budget(h: NonZeroUsize, max_rows: usize, items: usize, notes: usize) {
     let (input, menu, above) = budget(h, max_rows, items, notes);
-    let h = h.max(1);
+    let h = h.get();
     assert!(input >= 1 && input <= max_rows.max(1), "input rows {input}");
     assert!(
         menu <= MENU_ROWS.min(h - 1) && menu <= items,
@@ -74,7 +85,7 @@ mod tests {
 
     use screen::{LogicalLine, Screen};
 
-    use super::{ROW, prop_ascii_layout, prop_budget, prop_window};
+    use super::{ROW, prop_ascii_layout, prop_budget, prop_window, some};
     use crate::layout::{Pos, layout, row_start, row_start_of_cells};
     use crate::{Caps, Item, Menu, Painter, Size, Span, Style, Token, Unchanged, View, uni};
 
@@ -121,12 +132,16 @@ mod tests {
     #[test]
     fn ascii_layout() {
         for (prefix, len, width) in [(0, 0, 1), (3, 16, 4), (7, 9, 8), (2, 5, 80), (64, 16, 1)] {
-            prop_ascii_layout(prefix, len, width);
+            prop_ascii_layout(prefix, len, some(width));
         }
         bolero::check!()
             .with_type::<(u8, u8, u8)>()
             .for_each(|(p, l, w)| {
-                prop_ascii_layout(usize::from(*p), usize::from(l % 17), usize::from(*w).max(1));
+                prop_ascii_layout(
+                    usize::from(*p),
+                    usize::from(l % 17),
+                    some(usize::from(*w).max(1)),
+                );
             });
     }
 
@@ -145,8 +160,8 @@ mod tests {
             {
                 let (start, body) = (Pos { row, col }, &ROW[..len]);
                 assert_eq!(
-                    row_start(start, body, w, k),
-                    row_start_of_cells(start, body, w, k),
+                    row_start(start, body, some(w), k),
+                    row_start_of_cells(start, body, some(w), k),
                     "{start:?} {len} bytes at width {w}, row {k}"
                 );
             }
@@ -157,7 +172,9 @@ mod tests {
     fn budget_and_window() {
         bolero::check!()
             .with_type::<(u8, u8, u8, u8)>()
-            .for_each(|&(h, m, i, n)| prop_budget(h.into(), m.into(), i.into(), n.into()));
+            .for_each(|&(h, m, i, n)| {
+                prop_budget(some(usize::from(h).max(1)), m.into(), i.into(), n.into());
+            });
         bolero::check!()
             .with_type::<(u8, u8, u8, u8)>()
             .for_each(|(t, c, n, b)| {
@@ -174,30 +191,33 @@ mod tests {
     #[test]
     fn layout_wraps_like_a_terminal() {
         assert_eq!(
-            layout(Pos::at(2, 10), "abcdefghijkl", 10),
+            layout(Pos::at(2, some(10)), "abcdefghijkl", some(10)),
             Pos { row: 1, col: 4 }
         );
         assert_eq!(
-            layout(Pos::at(2, 10), "abcdefgh", 10),
+            layout(Pos::at(2, some(10)), "abcdefgh", some(10)),
             Pos { row: 1, col: 0 },
             "exact fill"
         );
         assert_eq!(
-            layout(Pos::at(2, 5), "ab你", 5),
+            layout(Pos::at(2, some(5)), "ab你", some(5)),
             Pos { row: 1, col: 2 },
             "wide wraps early"
         );
         assert_eq!(
-            layout(Pos::ORIGIN, "你", 1),
+            layout(Pos::ORIGIN, "你", some(1)),
             Pos { row: 1, col: 0 },
             "clamped to the width"
         );
         assert_eq!(
-            crate::cells_for_tests("e\u{301}x", 4),
+            crate::cells_for_tests("e\u{301}x", some(4)),
             [(0, (0, 0)), (3, (0, 1)), (4, (0, 2))]
         );
         let mut p = Pos { row: 0, col: 3 };
-        assert_eq!(crate::place_for_tests(&mut p, 2, 4), Pos { row: 1, col: 0 });
+        assert_eq!(
+            crate::place_for_tests(&mut p, 2, some(4)),
+            Pos { row: 1, col: 0 }
+        );
     }
 
     #[test]
@@ -416,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             p.rows[0],
-            layout(Pos::at(2, 80), "see @main.rs ok", 80),
+            layout(Pos::at(2, some(80)), "see @main.rs ok", some(80)),
             "laid out as painted"
         );
         // A cursor inside a token shows at its start.
@@ -688,7 +708,7 @@ mod tests {
         frame(&mut p, &v, size(10));
         let fresh: Vec<Pos> = text
             .split('\n')
-            .map(|b| layout(Pos::at(2, 10), b, 10))
+            .map(|b| layout(Pos::at(2, some(10)), b, some(10)))
             .collect();
         assert_eq!(p.rows, fresh);
     }
@@ -1253,8 +1273,7 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
-    use super::{prop_ascii_advances, prop_ascii_conserves, prop_budget, prop_window};
-    use crate::layout::{Pos, layout};
+    use super::{prop_ascii_advances, prop_ascii_conserves, prop_budget, prop_window, some};
 
     /// Any number up to `max`. Drawn from a byte, so the solver knows the
     /// upper bits are zero instead of having to find out.
@@ -1277,7 +1296,7 @@ mod proofs {
     fn ascii_layout() {
         let (prefix, width) = (upto(64), upto(64));
         kani::assume(width >= 1);
-        prop_ascii_conserves(prefix, upto(16), width);
+        prop_ascii_conserves(prefix, upto(16), some(width));
     }
 
     /// Appending advances, for every prefix ≤ 32, length < 8, width 1..=32.
@@ -1288,16 +1307,7 @@ mod proofs {
         let (prefix, width) = (upto(32), upto(32));
         kani::assume(width >= 1);
         let len = upto(7);
-        prop_ascii_advances(prefix, len, width);
-    }
-
-    /// Width 0 is treated as 1: no division by zero.
-    #[kani::proof]
-    fn zero_width_is_safe() {
-        let prefix: usize = kani::any();
-        kani::assume(prefix <= 1 << 20);
-        let p = layout(Pos::at(prefix, 0), "", 0);
-        assert_eq!(p.row, prefix, "one column per row");
+        prop_ascii_advances(prefix, len, some(width));
     }
 
     /// The frame fits the screen for every height, row cap, item count.

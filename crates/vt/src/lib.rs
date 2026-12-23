@@ -9,6 +9,9 @@
 //! * [`win32`]: Windows console key records → [`Input`]s, burst → paste.
 //! * [`modes`]: the bytes we write to turn protocols on and off, and queries.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(any(test, kani)), no_std)]
+
+extern crate alloc;
 
 mod decode;
 mod decoder;

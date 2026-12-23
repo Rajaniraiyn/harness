@@ -12,11 +12,13 @@
 //! rank higher for the rest of the session.
 
 use std::future::Future as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use edit::Suggestion;
+
+use crate::discover::{Repo, discover};
 
 /// Suggestions shown for one mention.
 pub(crate) const LIMIT: usize = 50;
@@ -97,39 +99,22 @@ pub(crate) enum Loaded {
     /// No work tree here.
     NoRepo,
     /// The index could not be read or parsed (retried at the next mention).
-    Failed(find::Repo),
+    Failed(Repo),
     /// The index did not change since it was read.
     Unchanged,
     /// A fresh listing and the stamp it was read with.
-    Fresh(find::Repo, Stamp, Box<find::Files>),
+    Fresh(Repo, Stamp, Box<find::Files>),
 }
 
 /// When the index was read: `(len, mtime)`.
 pub(crate) type Stamp = (u64, Option<u128>);
-
-async fn discover(fs: &dyn os::Fs, cwd: &Path) -> Option<find::Repo> {
-    let mut d = find::Discover::new(cwd);
-    let mut answer = find::Answer::Start;
-    loop {
-        answer = match d.step(answer) {
-            find::Step::Stat(p) => find::Answer::Stat(match fs.metadata(&p).await {
-                Ok(m) if m.is_dir => Some(find::Kind::Dir),
-                Ok(_) => Some(find::Kind::File),
-                Err(_) => None,
-            }),
-            find::Step::Read(p) => find::Answer::Read(fs.read(&p).await.ok()),
-            find::Step::Done(repo) => return repo,
-            _ => return None,
-        };
-    }
-}
 
 /// Discover (when `repo` is `None`), stat, and read + parse the index
 /// unless its stamp is still `known`.
 pub(crate) async fn load(
     fs: Arc<dyn os::Fs>,
     cwd: PathBuf,
-    repo: Option<find::Repo>,
+    repo: Option<Repo>,
     known: Option<Stamp>,
 ) -> Loaded {
     let repo = match repo {
@@ -162,7 +147,7 @@ pub(crate) async fn load(
 pub(crate) struct Mentions {
     fs: Arc<dyn os::Fs>,
     cwd: PathBuf,
-    repo: Option<find::Repo>,
+    repo: Option<Repo>,
     /// When `files` was read.
     stamp: Option<Stamp>,
     files: Option<find::Files>,

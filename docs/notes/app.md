@@ -69,7 +69,8 @@ reference: input-and-repl.md §3.5–3.6, §5, §7.4.
   current size (app: 15 of 2000 seeds stale).
 * Esc (menu closed, no search) or Ctrl+C during a reply cancels it
   (status 130 in OSC 133 `D`); errors give `D;1`.
-* An unknown terminal size (`0×0`) is laid out as 80×24 (`os::Size::or_fallback`).
+* An unknown terminal size (`0×0`) is 80×24 from `ansi::Size::new` on: past the
+  terminal there is no size 0.
 * History: loaded right after the first frame (keys typed meanwhile wait in
   the terminal), saved after each non-empty submit
   in a background task (one write in flight, coalesced), awaited at exit.

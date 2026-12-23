@@ -307,7 +307,7 @@ pub(crate) fn open_std() -> io::Result<crate::Inner> {
         queue: VecDeque::new(),
         wait: None,
         wide: Vec::new(),
-        size: Size { cols: 0, rows: 0 },
+        size: Size::FALLBACK,
     }))
 }
 
@@ -319,13 +319,10 @@ impl Console {
         if unsafe { GetConsoleScreenBufferInfo(self.hout.0, &raw mut info) } == 0
             || info.dwSize.X <= 0
         {
-            return Size { cols: 0, rows: 0 };
+            return Size::FALLBACK;
         }
         let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
-        Size {
-            cols: info.dwSize.X as u16,
-            rows: rows.clamp(1, i32::from(u16::MAX)) as u16,
-        }
+        Size::new(info.dwSize.X as u16, u16::try_from(rows).unwrap_or(0))
     }
 
     pub(crate) fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {

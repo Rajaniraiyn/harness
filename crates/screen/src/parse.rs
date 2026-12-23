@@ -3,6 +3,9 @@
 //! chunking gives the same result. Buffers are bounded.
 
 use crate::{Color, KITTY_STACK, Mark, Screen, Style};
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Parameters kept per CSI (more are ignored and the sequence is logged).
 const MAX_PARAMS: usize = 32;
@@ -215,7 +218,7 @@ impl Screen {
         }
         self.p.state = State::Ground;
         let bytes = self.p.utf8;
-        let c = std::str::from_utf8(&bytes[..=len])
+        let c = core::str::from_utf8(&bytes[..=len])
             .ok()
             .and_then(|s| s.chars().next())
             .unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -278,7 +281,7 @@ impl Screen {
                     b'c' => self.reset(),
                     b'=' | b'>' | b'\\' => {}
                     _ => {
-                        let raw = std::mem::take(&mut self.p.raw);
+                        let raw = core::mem::take(&mut self.p.raw);
                         self.record_unknown(&raw);
                         self.p.raw = raw;
                     }
@@ -306,7 +309,7 @@ impl Screen {
                 self.p.finish_params();
                 let handled = !self.p.invalid && self.dispatch(b);
                 if !handled {
-                    let raw = std::mem::take(&mut self.p.raw);
+                    let raw = core::mem::take(&mut self.p.raw);
                     self.record_unknown(&raw);
                     self.p.raw = raw;
                 }
@@ -531,7 +534,7 @@ impl Screen {
 
     fn osc_end(&mut self) {
         self.p.state = State::Ground;
-        let osc = std::mem::take(&mut self.p.osc);
+        let osc = core::mem::take(&mut self.p.osc);
         if let Some(rest) = osc.strip_prefix(b"133;") {
             let text = String::from_utf8_lossy(rest);
             let mut chars = text.chars();

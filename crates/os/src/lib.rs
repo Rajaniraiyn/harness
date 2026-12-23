@@ -12,42 +12,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+pub use ansi::Size;
+
 /// A boxed, sendable future (the capability boundary is dyn: one indirect
 /// call per request is noise next to a syscall, and it keeps compile times
 /// and code size down).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Terminal size in cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Size {
-    /// Columns (≥ 1 once reported; 0 means unknown).
-    pub cols: u16,
-    /// Rows (≥ 1 once reported; 0 means unknown).
-    pub rows: u16,
-}
-
-impl Size {
-    /// What a terminal is taken to be when it does not say (a serial line, a
-    /// pty nobody sized): the classic 80×24.
-    pub const FALLBACK: Self = Self { cols: 80, rows: 24 };
-
-    /// `self`, with an unknown (0) dimension taken from [`Self::FALLBACK`].
-    #[must_use]
-    pub const fn or_fallback(self) -> Self {
-        Self {
-            cols: if self.cols == 0 {
-                Self::FALLBACK.cols
-            } else {
-                self.cols
-            },
-            rows: if self.rows == 0 {
-                Self::FALLBACK.rows
-            } else {
-                self.rows
-            },
-        }
-    }
-}
 
 /// Something the terminal produced.
 #[derive(Clone, Debug, PartialEq, Eq)]

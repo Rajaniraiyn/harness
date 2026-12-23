@@ -5,9 +5,9 @@ Behaviour references: [reference/](reference/). Where this file and a reference
 doc disagree, this file wins (it records deliberate changes).
 
 ```
-pure (no OS, no clock, #![forbid(unsafe_code)], root clippy.toml guard rails)
+pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
   text ── graphemes, width
-  ansi ── control sequences as values → bytes                      (no deps)
+  ansi ── control sequences as values → bytes, `Size`                      (no deps)
   vt ──── bytes / console records → vt::Input                      (dep: ansi, memchr)
   edit ── buffer, tokens, undo, kill ring, history, menu, keymap   (dep: text, vt)
   paint ─ prompt-region frames + transcript into scrollback        (dep: text, ansi)
@@ -200,8 +200,7 @@ Unknown sequences are recorded, never panic.
 Reference: [find-rt-qos.md §1](reference/find-rt-qos.md). Same index parsing
 (v2–v4, SHA-1/SHA-256, sparse/skip-worktree), folder synthesis, two-stage
 ranking (mask prefilter, greedy, fzf-v2 DP rescoring of the best `limit × 8`),
-same bonuses and tie-breaks. Pure: discovery takes the start path and an
-`&dyn os::Fs`-like closure set or the bytes it needs, so it runs under sim.
+same bonuses and tie-breaks. Finding the repository is `app::discover`.
 
 ## proto
 
