@@ -10,44 +10,17 @@ pub fn test_text(mut t: std.Tape, most: u64) -> str {
     out
 }
 
-test "wrapped rows fit and lose nothing but spaces" {
-    verify.property(trials: 3000, name: "wrap") { mut t =>
-        let line = test_text(mut t, 40).replace("\t", " ")
-        let cols = 2 + t.pick(20)
-        let rows: Vec<str> = []
-        wrap(line, cols, mut rows)
-        let ok = std.text.join(rows, "").replace(" ", "") == line.replace(" ", "")
-        for r in rows { ok = ok && std.text.str_width(r) <= cols }
-        t.show("line", line)
-        t.show("cols", cols)
-        ok
-    }
-}
-
-test "a row that is cut fits, and one that fits is not cut" {
-    verify.property(trials: 3000, name: "fit") { mut t =>
-        let line = test_text(mut t, 30).replace("\t", " ")
-        let cols = 2 + t.pick(20)
-        let r = fit(line, cols)
-        t.show("line", line)
-        t.show("cols", cols)
-        std.text.str_width(r) <= cols && (std.text.str_width(line) > cols || r == line)
-    }
-}
-
 test "nothing reaches the terminal that would command it" {
-    verify.property(trials: 3000, name: "clean") { mut t =>
-        let out = clean(t.bytes(60))
+    verify.property(trials: 3000, name: "visible") { mut t =>
+        let out = ""
+        visible(std.text.from_utf8_lossy(t.bytes(60)), mut out)
         let b: [u8] = out
         let ok = true
-        for i in 0..b.len() { ok = ok && (b[i] >= 0x20 || b[i] == '\n') && b[i] != 0x7f && !(b[i] == 0xc2 && b[i + 1] < 0xa0) }
+        for i in 0..b.len() { ok = ok && b[i] >= 0x20 && b[i] != 0x7f && !(b[i] == 0xc2 && b[i + 1] < 0xa0) }
         ok
     }
-    assert clean("a\x1b[31mb\tc\r\n") == "ab    c\n"
 }
 
 test "numbers" {
     assert count(999) == "999" && count(1_234) == "1.2k" && count(12_345_678) == "12.3M"
-    assert dollars(0) == "$$0.0000" && dollars(1_234_500_000) == "$$1.2345"
-    assert cut_middle("abcdef", 2, 2) == "ab\n[… 2 bytes left out …]\nef" && cut_middle("abcd", 2, 2) == "abcd"
 }

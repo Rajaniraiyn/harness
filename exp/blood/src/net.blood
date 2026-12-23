@@ -1,44 +1,39 @@
-/// HTTP through the system's libcurl: its TLS, certificates, proxies and HTTP/2. One thread waits
-/// for everything at once: `curl_multi_poll` takes the terminal and the commands along.
+/// HTTP through the system's libcurl: its TLS, certificates, proxies and HTTP/2. It is loaded with
+/// the first request, so whoever sends none does not pay for it, and curl waits for everything
+/// else along with its own.
 namespace harness.net
 
 pub extern service Curl {
-    fn multi_init() -> u64 = "curl_multi_init"
-    fn multi_add(m: u64, h: u64) -> i32 = "curl_multi_add_handle"
-    fn multi_remove(m: u64, h: u64) -> i32 = "curl_multi_remove_handle"
-    fn multi_perform(m: u64, mut running: CInt) -> i32 = "curl_multi_perform"
-    fn multi_poll(m: u64, mut fds: [Wait], timeout_ms: i32, mut ready: CInt) -> i32 = "curl_multi_poll"
-    fn multi_info(m: u64, mut left: CInt) -> Option<std.ffi.Ptr<Info>> = "curl_multi_info_read"
-    fn init() -> u64 = "curl_easy_init"
-    fn cleanup(h: u64) = "curl_easy_cleanup"
-    fn pause(h: u64, how: i32) -> i32 = "curl_easy_pause"
-    fn set_long(h: u64, option: i32, ...value: i64) -> i32 = "curl_easy_setopt"
-    fn set_text(h: u64, option: i32, ...value: std.ffi.CStr) -> i32 = "curl_easy_setopt"
-    fn set_word(h: u64, option: i32, ...value: u64) -> i32 = "curl_easy_setopt"
-    fn get_long(h: u64, what: i32, ...mut value: CLong) -> i32 = "curl_easy_getinfo"
-    fn error(code: i32) -> std.ffi.CStr = "curl_easy_strerror"
-    fn slist_append(list: u64, line: std.ffi.CStr) -> u64 = "curl_slist_append"
-    fn slist_free(list: u64) = "curl_slist_free_all"
-    @c_symbol("harness_on_body") fn on_body_symbol() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64, std.ffi.MutPtr<Box>) -> u64>
+    @indirect fn global_init(f: u64, flags: i64) -> i32
+    @indirect fn make(f: u64) -> u64
+    @indirect fn multi_with(f: u64, m: u64, h: u64) -> i32
+    @indirect fn multi_perform(f: u64, m: u64, mut running: CInt) -> i32
+    @indirect fn multi_poll(f: u64, m: u64, mut fds: [harness.os.Wait], timeout_ms: i32, mut ready: CInt) -> i32
+    @indirect fn multi_info(f: u64, m: u64, mut left: CInt) -> Option<std.ffi.Ptr<Info>>
+    @indirect fn cleanup(f: u64, h: u64)
+    @indirect fn pause(f: u64, h: u64, how: i32) -> i32
+    // (`curl_easy_setopt` takes one argument of any kind. Where we run, that is passed like any
+    // other.)
+    @indirect fn set(f: u64, h: u64, option: i32, value: u64) -> i32
+    @indirect fn set_text(f: u64, h: u64, option: i32, value: std.ffi.CStr) -> i32
+    @indirect fn get(f: u64, h: u64, what: i32, mut value: CLong) -> i32
+    @indirect fn error(f: u64, code: i32) -> std.ffi.CStr
+    @indirect fn append(f: u64, list: u64, line: std.ffi.CStr) -> u64
+    @c_symbol("harness_on_body") fn on_body() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64, std.ffi.MutPtr<Box>) -> u64>
 }
 
-pub extern service CMem {
-    fn malloc(size: u64) -> u64 = "malloc"
-    fn free(at: u64) = "free"
-    fn store(to: std.ffi.MutPtr<u8>, from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
-    fn load(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
-}
-
-@repr(C) @derive(Copy) struct CInt { value: i32 }
-@repr(C) @derive(Copy) struct CLong { value: i64 }
-/// `struct curl_waitfd`
-@repr(C) @derive(Copy) pub struct Wait { pub fd: i32, pub events: i16, pub ready: i16 }
+@repr(C) @derive(Copy) struct CInt { value: i32 = 0 }
+@repr(C) @derive(Copy) struct CLong { value: i64 = 0 }
 /// `struct CURLMsg`
 @repr(C) @derive(Copy) struct Info { what: i32, handle: u64, code: i32 }
 
-/// What curl writes the body to, in memory of C's: `ROOM` bytes follow it. When they are full curl
+/// Where its functions are.
+@derive(Copy)
+struct Library { multi_add: u64, multi_remove: u64, multi_perform: u64, multi_poll: u64, multi_info: u64, init: u64, cleanup: u64, pause: u64, set: u64, get: u64, error: u64, append: u64, free: u64 }
+
+/// What curl writes a body to, in memory of C's: `ROOM` bytes follow it. When they are full curl
 /// has to wait, and with it the server.
-@repr(C) @derive(Copy) struct Box { len: u64, is_full: u64 }
+@repr(C) @derive(Copy) struct Box { len: u64 = 0, is_full: u64 = 0 }
 
 const ROOM: u64 = 65_536
 const HEADER: u64 = 16
@@ -46,6 +41,7 @@ const HEADER: u64 = 16
 // curl/curl.h; these numbers do not change.
 const WRITEDATA: i32 = 10_001
 const URL: i32 = 10_002
+const ACCEPT_ENCODING: i32 = 10_102
 const HTTPHEADER: i32 = 10_023
 const COPYPOSTFIELDS: i32 = 10_165
 const WRITEFUNCTION: i32 = 20_011
@@ -58,130 +54,181 @@ const TCP_KEEPALIVE: i32 = 213
 const RESPONSE_CODE: i32 = 0x200002
 const RETRY_AFTER: i32 = 0x600039
 const WRITE_PAUSE: u64 = 0x10000001
+/// Bytes of a message that something is wrong. (None is that long.)
+const MAX_REFUSAL: u64 = 100_000
 
 @c_fn("harness_on_body")
 pub fn on_body(from: std.ffi.Ptr<u8>, size: u64, count: u64, to: std.ffi.MutPtr<Box>) -> u64 {
     let n = size * count
-    provide { std.Unsafe, CMem } {
+    provide { std.Unsafe, harness.os.C } {
         let b = to.read()
         // (curl hands out 16 KB at most.)
         if n > ROOM - b.len {
             to.write(Box { is_full: 1, ..b })
             return WRITE_PAUSE
         }
-        let _ = CMem.store(std.ffi.MutPtr.from_raw<u8>(to.raw() + HEADER + b.len), from, n)
+        let _ = harness.os.C.store(std.ffi.MutPtr.from_raw<u8>(to.raw() + HEADER + b.len), from, n)
         to.write(Box { len: b.len + n, ..b })
     }
     n
 }
 
-/// One request at a time.
+struct Fetch { id: u64, handle: u64, headers: u64 = 0, box: u64, refusal: std.bytes.Bytes = std.bytes.Bytes.new(), over: Option<i32> = .None }
+
 pub struct Net {
-    priv multi: u64
-    priv handle: u64 = 0
-    priv headers: u64 = 0
-    priv box: u64
-    /// The body of a response that is no stream.
-    priv refusal: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv curl: Option<Library> = .None
+    priv multi: u64 = 0
+    priv fetches: Vec<Fetch> = []
+    /// Where what curl wrote goes through.
+    priv room: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Some go on that had to wait.
+    priv eager: bool = false
 }
 
-/// How a response ended.
-pub enum End { Running, Over(Option<harness.llm.Error>) }
+pub fn Net.new() -> Net { Net {} }
 
-pub fn Net.open() -> Net needs { Curl, CMem } {
-    Net { multi: Curl.multi_init(), box: CMem.malloc(HEADER + ROOM) }
-}
-
-/// Waits until something happens, at most `timeout_ms`.
-pub fn Net.wait(n: Net, mut fds: [Wait], timeout_ms: i32) needs { Curl } {
-    let ready = CInt { value: 0 }
-    let _ = Curl.multi_poll(n.multi, mut fds, timeout_ms, mut ready)
-}
-
-pub fn Net.send(mut n: Net, r: harness.llm.Request) needs { Curl, CMem, std.Unsafe } {
-    n.hang_up()
-    let h = Curl.init()
-    std.ffi.MutPtr.from_raw<Box>(n.box).write(Box { len: 0, is_full: 0 })
-    provide { std.mem.Arena } {
-        for line in r.headers { n.headers = Curl.slist_append(n.headers, c_text(line)) }
-        for line in ["content-type: application/json", "accept: text/event-stream", "user-agent: harness/0.1"] {
-            n.headers = Curl.slist_append(n.headers, c_text(line))
-        }
-        let _ = Curl.set_text(h, URL, c_text(r.url))
-        let _ = Curl.set_long(h, POSTFIELDSIZE_LARGE, r.body.len().to_i64())
-        let _ = Curl.set_text(h, COPYPOSTFIELDS, std.ffi.CStr.from_bytes(r.body) ?? c"")
+/// Loads curl, unless it is there. `false`: there is none.
+pub fn Net.load(mut n: Net) -> bool needs { Curl, harness.os.C } {
+    if n.curl is .Some(_) { return true }
+    // RTLD_NOW
+    let lib = harness.os.C.dlopen(c"libcurl.so.4", 2)
+    if lib == 0 { lib = harness.os.C.dlopen(c"libcurl-gnutls.so.4", 2) }
+    if lib == 0 { lib = harness.os.C.dlopen(c"libcurl.so", 2) }
+    if lib == 0 { return false }
+    let l = Library {
+        multi_add: harness.os.C.dlsym(lib, c"curl_multi_add_handle"), multi_remove: harness.os.C.dlsym(lib, c"curl_multi_remove_handle"),
+        multi_perform: harness.os.C.dlsym(lib, c"curl_multi_perform"), multi_poll: harness.os.C.dlsym(lib, c"curl_multi_poll"),
+        multi_info: harness.os.C.dlsym(lib, c"curl_multi_info_read"), init: harness.os.C.dlsym(lib, c"curl_easy_init"),
+        cleanup: harness.os.C.dlsym(lib, c"curl_easy_cleanup"), pause: harness.os.C.dlsym(lib, c"curl_easy_pause"),
+        set: harness.os.C.dlsym(lib, c"curl_easy_setopt"), get: harness.os.C.dlsym(lib, c"curl_easy_getinfo"),
+        error: harness.os.C.dlsym(lib, c"curl_easy_strerror"), append: harness.os.C.dlsym(lib, c"curl_slist_append"),
+        free: harness.os.C.dlsym(lib, c"curl_slist_free_all"),
     }
-    let _ = Curl.set_word(h, HTTPHEADER, n.headers)
-    let _ = Curl.set_word(h, WRITEDATA, n.box)
-    let _ = Curl.set_word(h, WRITEFUNCTION, Curl.on_body_symbol().raw())
-    let _ = Curl.set_long(h, NOSIGNAL, 1)
-    let _ = Curl.set_long(h, CONNECTTIMEOUT, 30)
-    let _ = Curl.set_long(h, TCP_KEEPALIVE, 1)
-    // A server that says nothing for five minutes is gone (both APIs send pings).
-    let _ = Curl.set_long(h, LOW_SPEED_LIMIT, 1)
-    let _ = Curl.set_long(h, LOW_SPEED_TIME, 300)
-    let _ = Curl.multi_add(n.multi, h)
-    n.handle = h
+    // (`curl_multi_poll`: since 7.66, of 2019.)
+    let start = harness.os.C.dlsym(lib, c"curl_multi_init")
+    if start == 0 || l.multi_poll == 0 { return false }
+    n.multi = Curl.make(start)
+    n.curl = .Some(l)
+    n.multi != 0
+}
+
+/// Waits until something happens, at most `timeout_ms` (-1: for ever).
+pub fn Net.wait(mut n: Net, mut fds: [harness.os.Wait], timeout_ms: i32) needs { Curl, harness.os.C } {
+    let left = timeout_ms
+    if n.curl is .Some(l) && !n.fetches.is_empty() {
+        if n.eager { left = 0 }
+        n.eager = false
+        let ready = CInt {}
+        let _ = Curl.multi_poll(l.multi_poll, n.multi, mut fds, if left < 0 { 60_000 } else { left }, mut ready)
+        // (It does not tell of those that were hung up.)
+        left = 0
+    }
+    for f in mut fds { f.ready = 0 }
+    let _ = harness.os.C.poll(mut fds, left)
 }
 
 /// (What has a NUL in it is no header and no URL.)
 priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } { std.ffi.CStr.from_str(s) ?? c"" }
 
-pub fn Net.hang_up(mut n: Net) needs { Curl } {
-    if n.handle != 0 {
-        let _ = Curl.multi_remove(n.multi, n.handle)
-        Curl.cleanup(n.handle)
+/// Sends it. `false`: there is no curl.
+pub fn Net.send(mut n: Net, id: u64, r: harness.llm.Request) -> bool needs { Curl, harness.os.C, std.Unsafe } {
+    if !n.load() { return false }
+    let .Some(l) = n.curl else { return false }
+    let h = Curl.make(l.init)
+    let f = Fetch { id, handle: h, box: harness.os.C.malloc(HEADER + ROOM) }
+    std.ffi.MutPtr.from_raw<Box>(f.box).write(Box {})
+    provide { std.mem.Arena } {
+        for line in r.headers { f.headers = Curl.append(l.append, f.headers, c_text(line)) }
+        f.headers = Curl.append(l.append, f.headers, c"user-agent: harness/0.1.0")
+        let _ = Curl.set_text(l.set, h, URL, c_text(r.url))
+        if r.body is .Some(body) {
+            let _ = Curl.set(l.set, h, POSTFIELDSIZE_LARGE, body.len())
+            let _ = Curl.set_text(l.set, h, COPYPOSTFIELDS, std.ffi.CStr.from_bytes(body) ?? c"")
+        }
     }
-    if n.headers != 0 { Curl.slist_free(n.headers) }
-    n.handle = 0
-    n.headers = 0
-    n.refusal.clear()
+    for o in [
+        (HTTPHEADER, f.headers), (WRITEDATA, f.box), (WRITEFUNCTION, Curl.on_body().raw()), (NOSIGNAL, 1), (CONNECTTIMEOUT, 30), (TCP_KEEPALIVE, 1),
+        // A server that says nothing for five minutes is gone (both APIs send pings).
+        (LOW_SPEED_LIMIT, 1), (LOW_SPEED_TIME, 300),
+    ] { let _ = Curl.set(l.set, h, o.0, o.1) }
+    let _ = Curl.multi_with(l.multi_add, n.multi, h)
+    n.fetches.push(move f)
+    n.eager = true
+    true
 }
 
-/// Moves what curl wrote into `into`.
-priv fn take(n: Net, mut into: std.bytes.Bytes) needs { Curl, CMem, std.Unsafe } {
-    let at = std.ffi.MutPtr.from_raw<Box>(n.box)
+/// Nobody waits for it any more, or it is over.
+pub fn Net.drop(mut n: Net, id: u64) needs { Curl, harness.os.C } {
+    let .Some(l) = n.curl else { return }
+    for i in 0..n.fetches.len() {
+        if n.fetches[i].id != id { continue }
+        let .Some(f) = n.fetches.try_remove(i) else { return }
+        let _ = Curl.multi_with(l.multi_remove, n.multi, f.handle)
+        Curl.cleanup(l.cleanup, f.handle)
+        Curl.cleanup(l.free, f.headers)
+        harness.os.C.free(f.box)
+        break
+    }
+}
+
+/// Moves what curl wrote into `into`, and says how much that is.
+priv fn take(l: Library, f: Fetch, mut into: std.bytes.Bytes) -> (u64, bool) needs { Curl, harness.os.C, std.Unsafe } {
+    let at = std.ffi.MutPtr.from_raw<Box>(f.box)
     let b = at.read()
     if b.len > 0 {
-        let from = into.len()
-        into.resize(from + b.len, 0)
-        let _ = CMem.load(mut into.slice_mut(from, from + b.len), std.ffi.Ptr.from_raw<u8>(n.box + HEADER), b.len)
+        let _ = harness.os.C.load(mut into.slice_mut(0, b.len), std.ffi.Ptr.from_raw<u8>(f.box + HEADER), b.len)
+        at.write(Box {})
     }
-    at.write(Box { len: 0, is_full: 0 })
-    if b.is_full != 0 { let _ = Curl.pause(n.handle, 0) }
+    if b.is_full != 0 { let _ = Curl.pause(l.pause, f.handle, 0) }
+    (b.len, b.is_full != 0)
 }
 
-priv fn info(h: u64, what: i32) -> u64 needs { Curl } {
-    let v = CLong { value: 0 }
-    if Curl.get_long(h, what, mut v) == 0 && v.value > 0 { v.value.to_u64() } else { 0 }
+priv fn info(l: Library, h: u64, what: i32) -> u64 needs { Curl } {
+    let v = CLong {}
+    if Curl.get(l.get, h, what, mut v) == 0 && v.value > 0 { v.value.to_u64() } else { 0 }
 }
 
-/// Moves everything on; `body` gets what has arrived.
-pub fn Net.perform(mut n: Net, mut body: std.bytes.Bytes) -> End needs { Curl, CMem, std.Unsafe } {
-    if n.handle == 0 { return .Running }
-    let count = CInt { value: 0 }
-    let _ = Curl.multi_perform(n.multi, mut count)
-    let status = info(n.handle, RESPONSE_CODE)
-    if status >= 400 {
-        take(n, mut n.refusal)
-        // (No message is that long.)
-        n.refusal.truncate(100_000)
-    } else {
-        take(n, mut body)
-    }
+/// Moves everything on and tells the hub what came.
+pub fn Net.perform(mut n: Net, mut hub: harness.hub.Hub, now: u64) needs { Curl, harness.os.C, std.Unsafe } {
+    let .Some(l) = n.curl else { return }
+    if n.fetches.is_empty() { return }
+    let count = CInt {}
+    let _ = Curl.multi_perform(l.multi_perform, n.multi, mut count)
     // (CURLMSG_DONE is the only message there is.)
-    let .Some(m) = Curl.multi_info(n.multi, mut count) else { return .Running }
-    let code = m.read().code
-    let wait_ms = info(n.handle, RETRY_AFTER).saturating_mul(1000)
-    let error: Option<harness.llm.Error> = if status >= 400 {
-        .Some(harness.llm.refusal(status, n.refusal, wait_ms))
-    } else if code != 0 {
-        // 3: a malformed URL, 60: a certificate that is not to be trusted. No use to try again.
-        let why = Curl.error(code).to_str() ?? "no connection"
-        .Some(harness.llm.Error { message: why, transient: code != 3 && code != 60 })
-    } else {
-        .None
+    while Curl.multi_info(l.multi_info, n.multi, mut count) is .Some(m) {
+        let message = m.read()
+        for f in mut n.fetches { if f.handle == message.handle { f.over = .Some(message.code) } }
     }
-    n.hang_up();
-    .Over(move error)
+    let over: Vec<(u64, Option<harness.llm.Error>)> = []
+    let room = std.mem.take(mut n.room)
+    if room.is_empty() { room.resize(ROOM, 0) }
+    for f in mut n.fetches {
+        // The server waits as long as those who watch do not keep up.
+        if hub.is_behind(f.id) { continue }
+        let status = info(l, f.handle, RESPONSE_CODE)
+        let (count, was_full) = take(l, f, mut room)
+        let buf = room.view_of()[..count]
+        if was_full { n.eager = true }
+        if status >= 400 {
+            if f.refusal.len() < MAX_REFUSAL { f.refusal.push_bytes(buf) }
+        } else if buf.len() > 0 {
+            hub.piece(f.id, buf, now)
+        }
+        let .Some(code) = f.over else { continue }
+        let error: Option<harness.llm.Error> = if status >= 400 {
+            .Some(harness.llm.refusal(status, f.refusal, info(l, f.handle, RETRY_AFTER).saturating_mul(1000)))
+        } else if code != 0 {
+            // 3: a malformed URL, 60: a certificate that is not to be trusted. No use to try again.
+            .Some(harness.llm.Error { message: Curl.error(l.error, code).to_str() ?? "no connection", transient: code != 3 && code != 60 })
+        } else {
+            .None
+        }
+        over.push((f.id, move error))
+    }
+    n.room = move room
+    for o in move over {
+        let (id, error) = move o
+        n.drop(id)
+        hub.ended(id, move error, now)
+    }
 }

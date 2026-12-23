@@ -6,6 +6,10 @@ namespace harness.agent
 @derive(Eq, Hash, Show, Copy)
 priv enum Phase { Idle, Calling, Waiting, Running }
 
+/// The reply under way is a summary: of the turn, or before it goes on, with something said or not.
+@derive(Eq, Hash, Show, Copy)
+priv enum Sum { No, Stop, GoOn(bool) }
+
 /// The last message of the conversation.
 @derive(Eq, Hash, Show, Copy)
 priv enum Last { Nothing, User, Reply, Calls, Tools }
@@ -21,6 +25,13 @@ priv struct S {
     /// Said, and not yet part of a request.
     queued: u8 = 0
     last: Last = Last.Nothing
+    sum: Sum = Sum.No
+    /// What `last` was before a summary was asked for.
+    under: Last = Last.Nothing
+    /// The model reads no more than there is once it has replied;
+    full: bool = false
+    /// it has, since the last summary.
+    replied: bool = false
     /// Whether a provider would take the conversation; the model says it always would.
     sound: bool = true
     /// Something was shown twice.
@@ -32,7 +43,9 @@ priv struct S {
 
 @derive(Eq, Hash, Show, Copy)
 priv enum A {
-    Say, Cancel,
+    Say, Cancel, Compact,
+    /// The model turns out to read very little.
+    Fill,
     /// Some text arrives.
     Chunk,
     /// The connection closes early; the server refuses for good; the reply hits its limit.
@@ -47,25 +60,37 @@ priv enum A {
 
 /// Bugs put in on purpose: the checks have to find each of them.
 @derive(Eq, Copy)
-priv enum Fault { None, CancelForgetsCalls, SendsEarly, RetriesForever, RepeatsItself }
+priv enum Fault { None, CancelForgetsCalls, SendsEarly, RetriesForever, RepeatsItself, ForgetsWhatWasSaid }
 
 @derive(Copy)
 priv struct Turn { fault: Fault = Fault.None }
 
-/// The next request goes out, with all that waited.
+/// The next request goes out, with all that waited (but for one that asks for a summary).
 priv fn sent(s: S, retries: u8) -> S {
+    if !(s.sum is .No) { return S { phase: .Calling, retries, shown: false, ..s } }
     S { phase: .Calling, retries, shown: false, open: 0, queued: 0, last: if s.queued > 0 { .User } else { s.last }, ..s }
 }
 
-/// What was said of a reply stays, without its calls.
-priv fn kept(s: S) -> S { S { phase: .Idle, retries: 0, shown: false, last: if s.shown { .Reply } else { s.last }, ..s } }
+/// It asks to go on, with something said before or not; or for a summary first.
+priv fn go_on(s: S, says: bool) -> S {
+    if s.full && s.replied { return sum_up(s, .GoOn(says)) }
+    sent(S { last: if says { .User } else { s.last }, ..s }, 0)
+}
+priv fn sum_up(s: S, sum: Sum) -> S { sent(S { sum, under: s.last, last: .User, open: 0, ..s }, 0) }
+
+/// The turn is over; what was said of a reply stays, without its calls. `told`: with its usage.
+priv fn kept(s: S, told: bool) -> S {
+    let s = S { phase: .Idle, retries: 0, queued: 0, ..s }
+    if !(s.sum is .No) { return S { sum: .No, shown: false, under: .Nothing, last: if s.sum is .GoOn(true) { .User } else { s.under }, ..s } }
+    S { shown: false, last: if s.shown { .Reply } else { s.last }, replied: s.replied || (s.shown && told), ..s }
+}
 
 impl verify.Model<S, A> for Turn {
     fn init(_m: Self, mut out: Vec<S>) { out.push(S {}) }
 
     fn actions(_m: Self, _s: S, mut out: Vec<A>) {
         // All of them, always: `step` says which mean something.
-        for a in [A.Say, A.Cancel, A.Chunk, A.Cut, A.Fail, A.Length, A.End, A.Retry] { out.push(a) }
+        for a in [A.Say, A.Cancel, A.Compact, A.Fill, A.Chunk, A.Cut, A.Fail, A.Length, A.End, A.Retry] { out.push(a) }
         for bits in 0u8..4u8 { out.push(.Calls(bits)) }
         for n in 0u8..2u8 { out.push(.Answer(n)) }
     }
@@ -75,35 +100,45 @@ impl verify.Model<S, A> for Turn {
         match a {
             .Say => {
                 if s.says == 0 { return .None }
-                let s = S { says: s.says - 1, queued: s.queued + 1, ..s };
-                .Some(if s.phase is .Idle { sent(s, 0) } else { s })
+                let s = S { says: s.says - 1, ..s };
+                .Some(if s.phase is .Idle { go_on(s, true) } else { S { queued: s.queued + 1, ..s } })
             }
+            .Compact => if s.phase is .Idle && s.replied { .Some(sum_up(s, .Stop)) } else { .None },
+            .Fill => if s.phase is .Idle && !s.full { .Some(S { full: true, ..s }) } else { .None },
             .Cancel => match s.phase {
-                .Idle => if s.queued > 0 { .Some(S { queued: 0, ..s }) } else { .None },
+                .Idle => .None,
                 .Running => {
                     let last: Last = if m.fault is .CancelForgetsCalls { .Calls } else { .Tools };
                     .Some(S { phase: .Idle, open: 0, queued: 0, last, ..s })
                 }
-                _ => .Some(S { queued: 0, ..kept(s) }),
+                _ => .Some(kept(s, false)),
             },
             .Chunk => if calling && !s.shown { .Some(S { shown: true, ..s }) } else { .None },
             .Cut => {
                 if !calling { return .None }
-                if s.retries < 4 && (!s.shown || m.fault is .RepeatsItself) {
-                    return .Some(S { phase: .Waiting, repeated: s.shown, shown: false, ..s })
+                let silent = !s.shown || !(s.sum is .No)
+                if s.retries < 4 && (silent || m.fault is .RepeatsItself) {
+                    return .Some(S { phase: .Waiting, repeated: !silent, shown: false, ..s })
                 }
-                .Some(kept(s))
+                .Some(kept(s, false))
             }
-            .Fail | .Length => if calling { .Some(kept(s)) } else { .None },
+            .Fail => if calling { .Some(kept(s, false)) } else { .None },
+            .Length => if calling { .Some(kept(s, true)) } else { .None },
             .End => {
                 if !calling { return .None }
-                let s = kept(s);
-                .Some(if s.queued > 0 { sent(s, 0) } else { s })
+                if s.sum is .No || !s.shown { return .Some(kept(s, true)) }
+                // All there is now is the summary, and what was to be said.
+                let next = S { phase: .Idle, retries: 0, shown: false, sum: .No, under: .Nothing, last: .User, replied: false, ..s }
+                if s.sum is .Stop { return .Some(S { queued: 0, ..next }) }
+                .Some(sent(if m.fault is .ForgetsWhatWasSaid { S { last: .Nothing, ..next } } else { next }, 0))
             }
             .Calls(bits) => {
                 if !calling || s.rounds == 0 { return .None }
-                let s = S { phase: .Running, retries: 0, shown: false, open: bits, last: .Calls, rounds: s.rounds - 1, ..s };
-                .Some(if bits == 0 { sent(S { last: .Tools, ..s }, 0) } else { s })
+                let s = S { rounds: s.rounds - 1, ..s }
+                // Nobody asked for calls.
+                if !(s.sum is .No) { return .Some(kept(s, true)) }
+                let s = S { phase: .Running, retries: 0, shown: false, open: bits, last: .Calls, replied: true, ..s };
+                .Some(if bits == 0 { go_on(S { last: .Tools, ..s }, false) } else { s })
             }
             .Retry => {
                 if !(s.phase is .Waiting) { return .None };
@@ -113,7 +148,7 @@ impl verify.Model<S, A> for Turn {
                 let bit: u8 = 1 << n
                 if !(s.phase is .Running) || s.open & bit == 0 { return .None }
                 let open = s.open & (3 - bit)
-                if open == 0 { return .Some(sent(S { last: .Tools, ..s }, 0)) }
+                if open == 0 { return .Some(go_on(S { last: .Tools, ..s }, false)) }
                 if m.fault is .SendsEarly { return .Some(sent(s, 0)) };
                 .Some(S { open, ..s })
             }
@@ -130,6 +165,7 @@ impl verify.Model<S, A> for Turn {
             broken.push(verify.FailureId.invariant("request", verify.FailureKind.Custom("asks")))
         }
         if s.repeated { broken.push(verify.FailureId.invariant("text", verify.FailureKind.Custom("once"))) }
+        if !(s.sum is .No) && s.phase is .Idle | .Running { broken.push(verify.FailureId.invariant("summary", verify.FailureKind.Custom("ends"))) }
         if s.retries > 4 { broken.push(verify.FailureId.invariant("retry", verify.FailureKind.Custom("bounded"))) }
     }
 }
@@ -169,7 +205,7 @@ pub fn test_agent(api: harness.llm.Api) -> Agent {
     let tool = harness.llm.Tool { name: "bash", description: "d", schema: r#"{"type":"object"}"# }
     let base = match api { .Anthropic => harness.llm.ANTHROPIC, .OpenAi => harness.llm.OPENAI }
     let model = match api { .Anthropic => "claude-opus-5-6", .OpenAi => "gpt-6.2-sol" }
-    Agent.new(harness.llm.Provider { api, base, key: "k" }, harness.llm.Prompt { model, effort: "", system: "s", tool })
+    Agent.new(harness.llm.Provider.new(api, "p", base, "k"), harness.llm.Prompt { model, effort: "", system: "s", tool })
 }
 
 /// The events of a response that says `text`.
@@ -190,14 +226,30 @@ pub fn test_call(api: harness.llm.Api, nth: u64, name: str, command: str) -> str
 
 pub fn test_end(api: harness.llm.Api, stop: str) -> str {
     match api {
-        .Anthropic => "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        .Anthropic => "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
         .OpenAi => if stop == "max_tokens" {
-            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":3},\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
         } else {
             "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n\n"
         },
     }
 }
+
+priv fn last_of(a: Agent, back: u64) -> Last {
+    if a.log.len() < back { return .Nothing }
+    match a.log[a.log.len() - back] {
+        .User(_) => .User,
+        .Tools(_) => .Tools,
+        .Assistant(reply) => if reply.calls() > 0 { .Calls } else { .Reply },
+    }
+}
+
+priv fn Agent.has_replied(a: Agent) -> bool {
+    for m in a.log { if m is .Assistant(r) { if r.usage.input > 0 { return true } } }
+    false
+}
+
+priv fn body_of(r: harness.llm.Request) -> str { if r.body is .Some(b) { b.to_str() ?? "" } else { "" } }
 
 priv fn Real.see(mut r: Real, body: str) {
     let show: Vec<harness.llm.Delta> = []
@@ -217,9 +269,14 @@ impl verify.Sut<S, A> for Real {
             .Say => {
                 if r.says == 0 { fail verify.Refused {} }
                 r.says -= 1
-                let _ = r.agent.say("hello")
+                if r.agent.is_busy() { r.agent.steer("hello") } else { let _ = r.agent.start(["hello"]) }
             }
-            .Cancel => { let _ = r.agent.cancel() }
+            .Compact => {
+                if r.agent.is_busy() || !r.agent.has_replied() { fail verify.Refused {} }
+                let _ = r.agent.compact("")
+            }
+            .Fill => if !r.agent.is_busy() { r.agent.window = 1 },
+            .Cancel => r.agent.cancel(),
             .Chunk => if r.agent.draft.reply.blocks.len() == 0 { r.see(test_text(r.api, "hi")) },
             .Cut => { let _ = r.agent.ended(.None) }
             .Fail => { let _ = r.agent.ended(.Some(harness.llm.Error { message: "no" })) }
@@ -227,14 +284,14 @@ impl verify.Sut<S, A> for Real {
             .End => r.see(test_end(r.api, "end_turn")),
             .Calls(bits) => {
                 if r.rounds == 0 { fail verify.Refused {} }
-                let said = r.agent.log.len()
+                let before = r.agent.state is .Calling(_)
                 for n in 0u64..2u64 {
                     // One of an unknown tool, or one with an input that is no JSON.
                     let good = bits & (1u8 << n.to_u8()) != 0
                     r.see(test_call(r.api, n, if good || n == 1 { "bash" } else { "wish" }, if good { "ls" } else { "a\\\"" }))
                 }
                 r.see(test_end(r.api, "tool_use"))
-                if r.agent.log.len() > said { r.rounds -= 1 }
+                if before { r.rounds -= 1 }
             }
             .Retry => { let _ = r.agent.retry() }
             .Answer(n) => { let _ = r.agent.answer(n.to_u64(), harness.llm.Answer { text: "ok" }) }
@@ -250,30 +307,29 @@ impl verify.Sut<S, A> for Real {
         }
         let open: u8 = 0
         for n in 0..a.answers.len() { if a.pending(n) is .Some(_) { open |= 1u8 << n.to_u8() } }
-        let last: Last = if a.log.len() == 0 { .Nothing } else {
-            match a.log[a.log.len() - 1] {
-                .User(_) => .User,
-                .Tools(_) => .Tools,
-                .Assistant(reply) => if reply.calls() > 0 { .Calls } else { .Reply },
-            }
-        }
-        let asks = !(a.state is .Calling(_)) || harness.llm.is_object(a.request().body.to_str() ?? "")
+        let sum: Sum = match a.compacting { .None => .No, .Some(.Stop) => .Stop, .Some(.GoOn(parts)) => .GoOn(parts.len() > 0) }
+        let asks = !(a.state is .Calling(_)) || harness.llm.is_object(body_of(a.request()))
         S {
             phase, retries: retries.to_u8(), shown: a.draft.reply.blocks.len() > 0, open, queued: a.said.len().to_u8(),
-            last, sound: a.is_sound() && asks, says: r.says, rounds: r.rounds,
+            last: last_of(a, 1), sum, under: if sum is .No { .Nothing } else { last_of(a, 2) }, full: a.window > 0, replied: a.has_replied(),
+            sound: a.is_sound() && asks, says: r.says, rounds: r.rounds,
         }
     }
 }
 
-test "every turn, in every order of events: calls answered, text said once, an end; and Agent does the same" {
+test "every turn, in every order of events: calls answered, text said once, an end" {
     let sp = verify.spec<Turn, S, A>(Turn {})
-    let space = sp.explore(.{ name: "turn" })
-    sp.liveness(space, name: "turn")
-    for api in [harness.llm.Api.Anthropic, harness.llm.Api.OpenAi] {
-        let real = Real { api, agent: test_agent(api) }
-        sp.conform(space, mut real, name: "agent")
-    }
+    sp.liveness(sp.explore(.{ name: "turn" }), name: "turn")
 }
+
+priv fn conforms(api: harness.llm.Api) needs { std.test.Asserts } {
+    let sp = verify.spec<Turn, S, A>(Turn {})
+    let real = Real { api, agent: test_agent(api) }
+    sp.conform(sp.explore(.{ name: "turn" }), mut real, name: "agent")
+}
+
+test "Agent does the same, with Anthropic" { conforms(.Anthropic) }
+test "Agent does the same, with OpenAI" { conforms(.OpenAi) }
 
 priv fn explored(fault: Fault) -> verify.Proof<A> { verify.spec<Turn, S, A>(Turn { fault }).try_explore(.{ name: "turn" }).verdict }
 
@@ -283,6 +339,7 @@ test "bugs put into the model are found" {
         verify.breaks("cancel forgets calls", explored(.CancelForgetsCalls), op: .Some("calls")),
         verify.breaks("sends early", explored(.SendsEarly), op: .Some("calls")),
         verify.breaks("repeats itself", explored(.RepeatsItself), op: .Some("text")),
+        verify.breaks("forgets what was said", explored(.ForgetsWhatWasSaid), op: .Some("request")),
         verify.breaks("retries forever", forever.try_liveness(forever.explore(.{ name: "turn" }), .{ name: "turn" }), .{}),
     ])
 }

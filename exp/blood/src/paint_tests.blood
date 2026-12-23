@@ -1,0 +1,159 @@
+/// What a person sees: everything the painter writes goes to a terminal, and the tests look at that.
+namespace harness.paint
+
+struct Seen { rows: Vec<str>, at: (u64, u64) }
+
+priv fn look(t: vt.Terminal) -> Seen {
+    Seen { rows: [t.row_text(r).trim_end() for r in 0..t.rows()], at: (t.cursor().row, t.cursor().col) }
+}
+
+priv fn screen(size: Size) -> vt.Terminal {
+    let t = vt.Terminal.new(size.rows, size.cols)
+    // Characters, not code points, have a width.
+    t.feed_str("\x1b[?2027h")
+    t
+}
+
+struct Session { e: harness.edit.Editor, rows: Rows, term: vt.Terminal, live: str = "", said: u64 = 0 }
+
+priv fn session(cols: u64, rows: u64) -> Session {
+    let size = Size { cols, rows }
+    Session { e: harness.edit.Editor.new(harness.edit.History.new()), rows: Rows { painter: Painter.new(Caps {}), prompt: "> ", size }, term: screen(size) }
+}
+
+priv fn Session.view(s: Session, notes: u64) -> View {
+    View { prompt: "> ", hint: "message", notes: [(Span { text: "note $k", style: DIM }, Span {}) for k in 0..notes], live: Span { text: s.live.clone() } }
+}
+
+priv fn Session.show(mut s: Session, notes: u64) {
+    let v = s.view(notes)
+    let out = ""
+    s.rows.painter.frame(s.e, v, s.rows.size, mut out)
+    s.term.feed_str(out)
+}
+
+priv fn Session.press(mut s: Session, a: harness.edit.Action) {
+    let page = page(s.rows.size)
+    if s.e.apply(a, mut s.rows, page) is .Submit(_) {
+        let v = s.view(0)
+        let out = ""
+        s.rows.painter.finish(s.e, v, s.rows.size, mut out)
+        s.term.feed_str(out)
+        s.e.new_line()
+        s.live = ""
+    }
+}
+
+/// Some of all that can happen between two frames.
+priv fn Session.step(mut s: Session, mut t: std.Tape) -> bool {
+    harness.edit.test_offer(mut s.e, mut t)
+    let a = harness.edit.test_action(mut t, false)
+    s.press(a)
+    match t.pick(8) {
+        0 => s.live = "",
+        1 | 2 | 3 => s.live.push(harness.text.test_text(mut t, 6)),
+        4 => {
+            s.rows.painter.say("said ${s.said}.", "")
+            s.said += 1
+        },
+        _ => {},
+    }
+    let notes = t.pick(6).saturating_sub(3)
+    s.show(notes)
+    // Painted from nothing it has to look the same.
+    let one = look(s.term)
+    s.rows.painter.invalidate()
+    s.show(notes)
+    let two = look(s.term)
+    if one.at == two.at && one.rows == two.rows { return true }
+    t.show("size", "${s.rows.size.cols}x${s.rows.size.rows}")
+    t.show("text", s.e.buf.text)
+    t.show("live", s.live)
+    t.show("one", "${one.at} ${std.text.join(one.rows, "|")}")
+    t.show("two", "${two.at} ${std.text.join(two.rows, "|")}")
+    false
+}
+
+test "a frame that writes only what changed looks like one that writes everything" {
+    verify.property(trials: 400, name: "frames") { mut t =>
+        let s = session(4 + t.pick(36), 2 + t.pick(12))
+        let ok = true
+        for _ in 0..t.pick(40) { ok = ok && s.step(mut t) }
+        ok
+    }
+}
+
+test "what was said is there once, in order, and nothing is written over it" {
+    verify.property(trials: 300, name: "said") { mut t =>
+        let s = session(12 + t.pick(30), 4 + t.pick(10))
+        for _ in 0..t.pick(40) { let _ = s.step(mut t) }
+        let all = s.term.format_plain(1000)
+        let next: u64 = 0
+        for line in all.split_views("\n") { if line.trim_end() == "said $next." { next += 1 } }
+        t.show("said", s.said)
+        t.show("found", next)
+        next == s.said
+    }
+}
+
+test "the cursor is on the character it is on" {
+    verify.property(trials: 600, name: "cursor") { mut t =>
+        let s = session(4 + t.pick(30), 6 + t.pick(8))
+        for _ in 0..t.pick(30) {
+            let a = harness.edit.test_action(mut t, false)
+            if !(a is .HistorySearch | .Accept) { s.press(a) }
+        }
+        s.show(0)
+        let b = s.e.buf
+        let c = s.term.cursor()
+        if b.at < b.text.len() && b.text.byte(b.at) > ' ' && b.tokens.is_empty() {
+            let on = b.text[b.at..harness.text.next(b.text, b.at)]
+            t.show("text", b.text)
+            t.show("on", on)
+            let row = s.term.row_text(c.row)
+            let seen = row[harness.text.col_to_offset(row, c.col)..]
+            t.show("seen", seen)
+            seen.starts_with(on)
+        } else { true }
+    }
+}
+
+test "a prompt, its hint, and more rows than one" {
+    let s = session(20, 8)
+    s.show(0)
+    let a = look(s.term)
+    assert a.rows[0] == "> message" && a.at.0 == 0 && a.at.1 == 2
+    s.press(.Insert("one"))
+    s.press(.Newline)
+    s.press(.Insert("two"))
+    s.live = "still being wri"
+    s.show(1)
+    let b = look(s.term)
+    assert b.rows[0] == "still being wri" && b.rows[1] == "note 0" && b.rows[2] == "> one" && b.rows[3] == ". two" && b.at.0 == 3
+}
+
+test "suggestions are under what they are for" {
+    let s = session(30, 8)
+    s.press(.Insert("see @m"))
+    assert s.e.wants()
+    s.e.suggest(4, [harness.edit.Suggestion { insert: "@src/main.rs ", label: "main.rs", detail: "src/", token: .Some("@main.rs") }])
+    s.show(0)
+    let a = look(s.term)
+    assert a.rows[1] == "      › main.rs  src/"
+    s.press(.Accept)
+    s.show(0)
+    let b = look(s.term)
+    assert b.rows[0] == "> see @main.rs" && b.rows[1] == ""
+}
+
+test "what is said stays when the window gets smaller" {
+    let s = session(40, 10)
+    s.rows.painter.say("a line that was said before", "")
+    s.press(.Insert("some words that are longer than half"))
+    s.show(0)
+    s.rows.size = Size { cols: 20, rows: 10 }
+    s.term.resize(10, 20)
+    s.show(0)
+    let all = s.term.format_plain(100).replace("\n", "")
+    assert all.contains("said before") && all.contains("> some words")
+}

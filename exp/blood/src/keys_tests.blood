@@ -1,27 +1,60 @@
 namespace harness.keys
 
-priv fn all(pieces: Vec<Vec<u8>>) -> Vec<Key> {
-    let k = Keys.new()
-    let out: Vec<Key> = []
-    for p in pieces { k.feed(p, mut out) }
-    out
+/// What the bytes do, when nothing comes behind them.
+priv fn pressed(bytes: str) -> Vec<harness.edit.Action> {
+    let d = terminal.input_stream()
+    let b = std.bytes.Bytes.new()
+    b.push_str(bytes)
+    let all: Vec<harness.edit.Action> = []
+    let now: u64 = 1
+    for _ in 0..3 {
+        while next(mut d, mut b, now) is .Do(a) { if !(a is .Ignore) { all.push(a) } }
+        now += 10_000_000_000
+    }
+    all
 }
 
-test "keys of old and new terminals" {
-    assert all([b"a\xc3\xa9\r\x7f\x1b[A\x1b[1;5D\x1b\r\x1b[13;2u\x1b[27u\x1b[99;5u\x1b[3~".to_vec()])
-        == [.Text("aé"), .Enter, .Backspace, .Up, .WordLeft, .NewLine, .NewLine, .Escape, .Interrupt, .Delete]
-    // Escape alone, and a character in two pieces.
-    assert all([b"\x1b".to_vec(), b"\xc3".to_vec(), b"\xa9".to_vec()]) == [.Escape, .Text("é")]
-}
-
-test "a paste is text, wherever it is cut" {
-    let src = b"\x1b[200~a\r\n\x1b[Ab\x03\x1b[201~\r"
-    for cut in 6..src.len() {
-        assert all([src[..cut].to_vec(), src[cut..].to_vec()]) == [.Text("a\n\x1b[Ab\x03"), .Enter]
+test "what terminals send for the same key does the same" {
+    let same: Vec<(harness.edit.Action, Vec<str>)> = [
+        (.Accept, ["\r", "\x1b[13u"]),
+        // Shift+Enter, Alt+Enter, Ctrl+J.
+        (.Newline, ["\x1b[13;2u", "\x1b\r", "\n", "\x1b[27;2;13~", "\x1b[106;5u"]),
+        (.Up, ["\x1b[A", "\x1bOA", "\x10", "\x1b[112;5u"]),
+        (.WordLeft, ["\x1b[1;5D", "\x1b[1;3D", "\x1bb", "\x1b[98;3u"]),
+        (.LineStart, ["\x01", "\x1b[H", "\x1b[1~", "\x1b[7~", "\x1b[97;5u"]),
+        (.DeleteLeft, ["\x7f", "\x08", "\x1b[127u"]),
+        (.KillWordLeft, ["\x17", "\x1b\x7f", "\x1b[127;5u"]),
+        (.Interrupt, ["\x03", "\x1b[99;5u"]),
+        (.Dismiss, ["\x1b", "\x1b[27u"]),
+        (.CompletePrev, ["\x1b[Z", "\x1b[9;2u"]),
+        (.Undo, ["\x1f", "\x1b[122;9u"]),
+        (.Insert("é"), ["é", "\x1b[233u"]),
+        (.Insert("A"), ["A", "\x1b[97;2u"]),
+        (.Paste("a\nb"), ["\x1b[200~a\rb\x1b[201~", "\x1b[200~a\r\nb\x1b[201~"]),
+    ]
+    for (what, ways) in same {
+        for w in ways {
+            let got = pressed(w)
+            assert got.len() == 1 && got[0] == what
+        }
     }
 }
 
-test "no bytes break it, or make more keys than there are bytes" (seed: u64) {
-    let t = std.tape.fresh(seed)
-    for _ in 0..200 { assert all([t.bytes(20), b"\x1b[".to_vec(), t.bytes(90)]).len() <= 112 }
+test "any bytes in any pieces do the same" {
+    verify.property(trials: 2000, name: "pieces") { mut t =>
+        let parts = ["a", "é", "漢", "\x1b[1;5D", "\x1b[200~x\ry\x1b[201~", "\r", "\x01", "\x1b[13;2u"]
+        let all = ""
+        for _ in 0..1 + t.pick(6) { all.push(parts[t.pick(parts.len())]) }
+        let whole = pressed(all)
+        let d = terminal.input_stream()
+        let b = std.bytes.Bytes.new()
+        let some: Vec<harness.edit.Action> = []
+        let bytes: [u8] = all
+        for c in bytes {
+            b.push_byte(c)
+            while next(mut d, mut b, 1) is .Do(a) { if !(a is .Ignore) { some.push(a) } }
+        }
+        t.show("bytes", all)
+        some == whole
+    }
 }

@@ -1,0 +1,25 @@
+namespace harness.tool
+
+test "output is shown whole characters at a time, and answers with its start and end" {
+    let o = Output.new()
+    assert o.push([0x61, 0xe4, 0xb8]) == "a"
+    assert o.push([0x96]) == "世"
+    assert o.push([0xff, 0x62]) == "\u{fffd}b"
+    assert o.answer("").text == "a世\u{fffd}b"
+    let none = Output.new()
+    assert none.answer("").text == "(no output)"
+    let bad = Output.new()
+    let _ = bad.push("oh\n")
+    let a = bad.answer("exit status: 3")
+    assert a.text == "oh\n[exit status: 3]" && a.is_error
+}
+
+test "only the middle of long output is left out" {
+    let o = Output.new()
+    let line = "0123456789abcde\n"
+    let shown: u64 = 0
+    for _ in 0..10_000 { shown += o.push(line).len() }
+    assert shown == 160_000
+    let text = o.answer("").text
+    assert text.starts_with(line) && text.ends_with(line) && text.contains("[… ${160_000 - 2 * KEEP} bytes left out …]")
+}

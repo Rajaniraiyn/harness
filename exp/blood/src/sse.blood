@@ -33,14 +33,24 @@ pub fn Sse.step(mut p: Sse, src: [u8], mut at: u64) -> bool requires at <= src.l
             }
         }
         let end = std.bytes.find_byte2(src, at, src.len(), '\r', '\n')
-        p.line.push_bytes(src[at..end])
+        let from = at
         if end >= src.len() {
+            p.line.push_bytes(src[from..])
             at = src.len()
             return false
         }
         p.cr = src[end] == '\r'
         at = end + 1
-        if p.take_line() {
+        // Only a line that was cut has to be put together.
+        let done = if p.line.is_empty() { p.take_line(src[from..end]) } else {
+            p.line.push_bytes(src[from..end])
+            let line = std.mem.take(mut p.line)
+            let done = p.take_line(line)
+            line.clear()
+            p.line = move line
+            done
+        }
+        if done {
             p.ready = true
             return true
         }
@@ -49,20 +59,16 @@ pub fn Sse.step(mut p: Sse, src: [u8], mut at: u64) -> bool requires at <= src.l
 }
 
 /// Whether the line completes an event.
-priv fn Sse.take_line(mut p: Sse) -> bool {
-    let from: u64 = if p.first && std.bytes.starts_with(p.line, b"\xEF\xBB\xBF") { 3 } else { 0 }
+priv fn Sse.take_line(mut p: Sse, all: [u8]) -> bool {
+    let from: u64 = if p.first && std.bytes.starts_with(all, b"\xEF\xBB\xBF") { 3 } else { 0 }
     p.first = false
-    let line = p.line.view_of()[from..]
-    if line.len() == 0 {
-        p.line.clear()
-        return p.has_data
-    }
+    let line = all[from..]
+    if line.len() == 0 { return p.has_data }
     if std.bytes.starts_with(line, b"data") && (line.len() == 4 || line[4] == ':') {
         if p.has_data { p.data.push_byte('\n') }
         p.has_data = true
         let start: u64 = if line.len() > 5 && line[5] == ' ' { 6 } else { std.num.min(5, line.len()) }
         p.data.push_bytes(line[start..])
     }
-    p.line.clear()
     false
 }

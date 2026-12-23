@@ -1,0 +1,129 @@
+/// The hub's hands: it carries out what the hub wants done and tells it what comes of that. The
+/// same for a hub of its own process, with a socket, and for one inside a front end.
+namespace harness.server
+
+/// Bytes read at once from a front end.
+const PIECE: u64 = 65_536
+
+struct Link { conn: u64, fd: i32, broken: bool = false }
+
+pub struct Server {
+    pub hub: harness.hub.Hub
+    priv net: harness.net.Net = harness.net.Net.new()
+    priv children: Vec<harness.shell.Child> = []
+    pub links: Vec<Link> = []
+    pub listener: i32 = -1
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Server.new(background: bool, now: u64) -> Server needs { harness.os.C } { Server { hub: harness.hub.Hub.new(background, harness.os.system(), now) } }
+
+pub fn Server.join(mut s: Server, fd: i32, now: u64) { s.links.push(Link { conn: s.hub.connect(now), fd }) }
+
+/// Does what is to be done and sends what is to be sent.
+pub fn Server.work(mut s: Server, now: u64) needs { harness.os.All } {
+    while !s.hub.io.todo.is_empty() {
+        for d in std.mem.take(mut s.hub.io.todo) {
+            match d {
+                .Fetch { id, request } => if !s.net.send(id, request) { s.hub.ended(id, .Some(harness.llm.Error { message: "libcurl is not installed" }), now) },
+                .Drop(id) => s.net.drop(id),
+                .Run { id, command, seconds, cwd, env } => {
+                    let child: Result<harness.shell.Child, std.os.Errno> = try harness.shell.start(id, command, seconds, cwd, env, now)
+                    match move child {
+                        .Ok(c) => s.children.push(move c),
+                        .Err(e) => s.hub.finished(id, harness.llm.Answer { text: "[could not run it: error ${e.code}]", is_error: true }, now),
+                    }
+                }
+                .Kill(id) => s.kill(id),
+                .Prepare => { let _ = s.net.load() },
+            }
+        }
+    }
+    let gone: Vec<u64> = []
+    for c in mut s.hub.io.conns {
+        for l in mut s.links {
+            if l.conn != c.id { continue }
+            if !l.broken && !c.out.is_empty() && harness.os.write(l.fd, mut c.out) is .Over { l.broken = true }
+            if l.broken || (c.closing && c.out.is_empty()) { gone.push(c.id) }
+        }
+    }
+    for id in gone { s.leave(id, now) }
+}
+
+priv fn Server.leave(mut s: Server, conn: u64, now: u64) needs { std.os.Libc } {
+    for i in 0..s.links.len() {
+        if s.links[i].conn == conn {
+            harness.os.close(s.links[i].fd)
+            let _ = s.links.try_remove(i)
+            break
+        }
+    }
+    s.hub.gone(conn, now)
+}
+
+priv fn Server.kill(mut s: Server, id: u64) needs { std.sys.ProcSys, std.os.Libc } {
+    for i in 0..s.children.len() {
+        if s.children[i].id == id {
+            s.children[i].kill()
+            let _ = s.children.try_remove(i)
+            break
+        }
+    }
+}
+
+/// Everything ends.
+pub fn Server.close(mut s: Server) needs { std.sys.ProcSys, std.os.Libc } {
+    for c in mut s.children { c.kill() }
+    s.children.clear()
+}
+
+/// When to look again even if nothing happens.
+pub fn Server.deadline(s: Server) -> u64 {
+    let at = s.hub.deadline()
+    for c in s.children { at = std.num.min(at, c.until) }
+    at
+}
+
+/// Adds what to wait for; `happened` then finds it in the same places.
+pub fn Server.wants(s: Server, mut fds: Vec<harness.os.Wait>) {
+    fds.push(harness.os.Wait { fd: s.listener })
+    for l in s.links {
+        let events = harness.os.IN
+        for c in s.hub.io.conns { if c.id == l.conn && !c.out.is_empty() { events |= harness.os.OUT } }
+        fds.push(harness.os.Wait { fd: l.fd, events })
+    }
+    for c in s.children { fds.push(if s.hub.is_behind(c.id) { harness.os.Wait {} } else { c.wait() }) }
+}
+
+pub fn Server.wait(mut s: Server, mut fds: Vec<harness.os.Wait>, until: u64, now: u64) needs { harness.net.Curl, harness.os.C } {
+    let ms: i32 = if until == harness.hub.NEVER { -1 } else { std.num.min(until.saturating_sub(now).saturating_add(999_999) / 1_000_000, 3_600_000).to_i32() }
+    s.net.wait(mut fds, ms)
+}
+
+pub fn Server.happened(mut s: Server, fds: Vec<harness.os.Wait>, from: u64, now: u64) needs { harness.os.All } {
+    let links = s.links.len()
+    let children = s.children.len()
+    if fds[from].ready != 0 {
+        let fd = harness.ipc.accept(s.listener)
+        if fd >= 0 { s.join(fd, now) }
+    }
+    for i in 0..links {
+        if fds[from + 1 + i].ready & ~harness.os.OUT == 0 { continue }
+        s.buf.clear()
+        match harness.os.read(s.links[i].fd, mut s.buf, PIECE) {
+            .Some(_) => s.hub.receive(s.links[i].conn, s.buf, now),
+            .Later => {},
+            .Over => s.links[i].broken = true,
+        }
+    }
+    for i in 0..links {
+        let at = links - 1 - i
+        if s.links[at].broken { s.leave(s.links[at].conn, now) }
+    }
+    for i in 0..children {
+        let at = children - 1 - i
+        if s.children[at].step(fds[from + 1 + links + at].ready != 0, mut s.hub, mut s.buf, now) { let _ = s.children.try_remove(at) }
+    }
+    s.net.perform(mut s.hub, now)
+    if now >= s.hub.deadline() { s.hub.tick(now) }
+}

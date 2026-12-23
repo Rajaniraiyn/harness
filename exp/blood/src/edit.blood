@@ -1,86 +1,759 @@
-/// The input line: text and a cursor, which is always between two characters as people see them.
+/// The line editor: the text and its mentions, undo, kills, history, search and suggestions.
 namespace harness.edit
 
+// ── text ────────────────────────────────────────────────────────────────────
+
+/// A stretch of the text that is painted as `label` and that the cursor is never in: a mention
+/// shows `@main.rs` where the text has `@src/deep/main.rs`. On one line, and not empty.
 @derive(Eq)
-pub struct Editor {
+pub struct Token { pub start: u64, pub end: u64, pub label: str }
+
+@derive(Eq)
+struct Splice { at: u64, removed: str, inserted: str }
+
+pub struct Buf {
     pub text: str = ""
+    /// Always between two characters, and outside every token.
     pub at: u64 = 0
+    /// In order, and apart.
+    pub tokens: Vec<Token> = []
+    /// Another one for every change of text or tokens.
+    pub rev: u64 = 0
+    /// What was done since it was last asked for.
+    priv journal: Vec<Splice> = []
 }
 
-pub fn Editor.set(mut e: Editor, move text: str) {
-    e.at = text.len()
-    e.text = move text
+/// An odd number of `\` at the end: Enter goes on in a new line.
+pub fn continues(s: str) -> bool {
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) == '\\' { i -= 1 }
+    (s.len() - i) % 2 == 1
 }
 
-pub fn Editor.insert(mut e: Editor, more: str) {
-    let next: str = e.text[..e.at].clone()
-    next.push(more)
-    let at = next.len()
-    next.push(e.text[e.at..])
-    e.text = move next
-    e.at = at
-}
-
-/// Removes what is between the cursor and `to`.
-priv fn Editor.cut(mut e: Editor, to: u64) {
-    let from = std.num.min(e.at, to)
-    let end = std.num.max(e.at, to)
-    let next: str = e.text[..from].clone()
-    next.push(e.text[end..])
-    e.text = move next
-    e.at = from
-}
-
-priv fn Editor.left(e: Editor) -> u64 { if e.at == 0 { 0 } else { std.text.prev_grapheme(e.text, e.at) } }
-priv fn Editor.right(e: Editor) -> u64 { if e.at >= e.text.len() { e.at } else { std.text.next_grapheme(e.text, e.at) } }
-
-priv fn Editor.word_left(e: Editor) -> u64 {
-    let b: [u8] = e.text
-    let i = e.at
-    while i > 0 && b[i - 1] <= ' ' { i -= 1 }
-    while i > 0 && b[i - 1] > ' ' { i -= 1 }
+pub fn line_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
     i
 }
 
-priv fn Editor.word_right(e: Editor) -> u64 {
-    let b: [u8] = e.text
-    let i = e.at
-    while i < b.len() && b[i] <= ' ' { i += 1 }
-    while i < b.len() && b[i] > ' ' { i += 1 }
+pub fn line_end(s: str, at: u64) -> u64 { std.text.find_byte_in(s, at, s.len(), '\n') }
+
+priv fn is_word(s: str, at: u64) -> bool {
+    let c = s.byte(at)
+    if c < 128 { std.text.is_ascii_alnum(c) || c == '_' } else { std.text.is_alphanumeric(s.decode_char(at).c) }
+}
+
+priv fn back_over(s: str, from: u64, word: bool) -> u64 {
+    let i = from
+    while i > 0 && is_word(s, s.char_start_before(i)) == word { i = harness.text.prev(s, i) }
     i
 }
 
-priv fn Editor.line_start(e: Editor) -> u64 {
-    let b: [u8] = e.text
-    let i = e.at
-    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+priv fn on_over(s: str, from: u64, word: bool) -> u64 {
+    let i = from
+    while i < s.len() && is_word(s, i) == word { i = harness.text.next(s, i) }
     i
 }
 
-priv fn Editor.line_end(e: Editor) -> u64 {
-    let b: [u8] = e.text
-    let i = e.at
-    while i < b.len() && b[i] != '\n' { i += 1 }
-    i
+/// The token that has `at` strictly inside.
+priv fn Buf.inside(b: Buf, at: u64) -> Option<u64> {
+    for i in 0..b.tokens.len() { if b.tokens[i].start < at && at < b.tokens[i].end { return .Some(i) } }
+    .None
 }
 
-/// Whether the key was one for editing.
-pub fn Editor.key(mut e: Editor, k: harness.keys.Key) -> bool {
-    match k {
-        .Text(s) => e.insert(s),
-        .NewLine => e.insert("\n"),
-        .Backspace => e.cut(e.left()),
-        .Delete => e.cut(e.right()),
-        .WordBack => e.cut(e.word_left()),
-        .KillStart => e.cut(e.line_start()),
-        .KillEnd => e.cut(e.line_end()),
-        .Left => e.at = e.left(),
-        .Right => e.at = e.right(),
-        .WordLeft => e.at = e.word_left(),
-        .WordRight => e.at = e.word_right(),
-        .Home => e.at = e.line_start(),
-        .End => e.at = e.line_end(),
-        _ => return false,
+pub fn Buf.token_ends(b: Buf, at: u64) -> bool { b.tokens.any { t => t.end == at } }
+pub fn Buf.is_edit_point(b: Buf, at: u64) -> bool { harness.text.is_edge(b.text, at) && b.inside(at) is .None }
+priv fn Buf.out_left(b: Buf, at: u64) -> u64 { if b.inside(at) is .Some(i) { b.tokens[i].start } else { at } }
+priv fn Buf.out_right(b: Buf, at: u64) -> u64 { if b.inside(at) is .Some(i) { b.tokens[i].end } else { at } }
+
+/// Exactly the tokens that changing `from..to` drops.
+priv fn cuts(t: Token, from: u64, to: u64) -> bool { t.end > from && t.start < to }
+
+/// Every change of the text is one of these. The cursor gets behind `with`.
+priv fn Buf.splice(mut b: Buf, from: u64, to: u64, with: str) requires from <= to && to <= b.text.len() {
+    let new = harness.text.one_break(with)
+    let end = from + new.len()
+    if b.text[from..to] != new || b.tokens.any({ t => cuts(t, from, to) || (from == to && t.start < from && from < t.end) }) {
+        b.rev += 1
+        let next = std.text.with_capacity(b.text.len() - (to - from) + new.len())
+        next.push(b.text[..from])
+        next.push(new)
+        next.push(b.text[to..])
+        b.journal.push(Splice { at: from, removed: b.text[from..to].clone(), inserted: move new })
+        b.text = move next
+        let kept: Vec<Token> = []
+        for old in b.tokens {
+            let t = old.clone()
+            if t.end > from {
+                if t.start < to { continue }
+                t.start = t.start - to + end
+                t.end = t.end - to + end
+            }
+            // An edge that is now in the middle of a character is no edge.
+            if harness.text.is_edge(b.text, t.start) && harness.text.is_edge(b.text, t.end) { kept.push(move t) }
+        }
+        b.tokens = move kept
     }
+    b.at = b.out_right(harness.text.end_of(b.text, end))
+}
+
+pub fn Buf.set_cursor(mut b: Buf, to: u64) {
+    let at = harness.text.start_of(b.text, std.num.min(to, b.text.len()))
+    b.at = if b.inside(at) is .Some(i) {
+        let t = b.tokens[i]
+        if at - t.start > t.end - at { t.end } else { t.start }
+    } else { at }
+}
+
+priv fn Buf.add_token(mut b: Buf, start: u64, end: u64, label: str) {
+    if start >= end || end > b.text.len() || !harness.text.is_edge(b.text, start) || !harness.text.is_edge(b.text, end) { return }
+    if line_end(b.text, start) < end || b.tokens.any({ t => cuts(t, start, end) }) { return }
+    b.rev += 1
+    let i: u64 = 0
+    while i < b.tokens.len() && b.tokens[i].start < start { i += 1 }
+    let _ = try b.tokens.insert(i, Token { start, end, label: label.clone() })
+    b.at = b.out_right(b.at)
+}
+
+/// Puts `with` in the place of `from..to`; without the space behind it, it is a token.
+pub fn Buf.replace(mut b: Buf, from: u64, to: u64, with: str, label: Option<str>) -> bool {
+    if from > to || to > b.text.len() || !b.is_edit_point(from) || !b.is_edit_point(to) { return false }
+    let new = harness.text.one_break(with)
+    b.splice(from, to, new)
+    if label is .Some(l) { b.add_token(from, from + new.trim_end_view().len(), l) }
     true
+}
+
+pub fn Buf.insert(mut b: Buf, s: str) { b.splice(b.at, b.at, s) }
+
+pub fn Buf.set(mut b: Buf, s: str) {
+    b.splice(0, b.text.len(), s)
+    b.at = b.text.len()
+}
+
+/// Without `from..to`, which is what was removed.
+priv fn Buf.delete(mut b: Buf, from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let gone = b.text[from..to].clone()
+    b.splice(from, to, "")
+    gone
+}
+
+/// Behind a token only the token goes: its text stays, and can be edited.
+priv fn Buf.delete_left(mut b: Buf) {
+    for i in 0..b.tokens.len() {
+        if b.tokens[i].end == b.at {
+            let _ = b.tokens.try_remove(i)
+            b.rev += 1
+            return
+        }
+    }
+    let _ = b.delete(harness.text.prev(b.text, b.at), b.at)
+}
+
+/// Swaps the characters around the cursor, at the end of a line the two before it.
+priv fn Buf.transpose(mut b: Buf) {
+    let c = b.at
+    if c == 0 { return }
+    let last = c == b.text.len() || b.text.byte(c) == '\n'
+    let mid = if last { harness.text.prev(b.text, c) } else { c }
+    if mid == 0 { return }
+    let from = harness.text.prev(b.text, mid)
+    let to = if last { c } else { harness.text.next(b.text, c) }
+    if b.tokens.any({ t => cuts(t, from, to) }) { return }
+    let swapped = "${b.text[mid..to]}${b.text[from..mid]}"
+    b.splice(from, to, swapped)
+}
+
+// ── undo ────────────────────────────────────────────────────────────────────
+
+const UNDO_GROUPS: u64 = 1000
+const UNDO_BYTES: u64 = 2_097_152
+
+struct Group {
+    /// A run of letters, which the next one joins.
+    word: bool
+    splices: Vec<Splice>
+    /// Before and after, if they are not the same.
+    tokens: Option<(Vec<Token>, Vec<Token>)>
+    before: u64
+    after: u64
+    bytes: u64 = 0
+}
+
+priv fn Group.measure(mut g: Group) {
+    let n: u64 = 64
+    for s in g.splices { n += s.removed.len() + s.inserted.len() }
+    if g.tokens is .Some((a, b)) {
+        for t in a { n += t.label.len() + 32 }
+        for t in b { n += t.label.len() + 32 }
+    }
+    g.bytes = n
+}
+
+struct Undo {
+    done: std.VecDeque<Group> = std.VecDeque.new()
+    undone: Vec<Group> = []
+    /// A letter may still join the last one.
+    open: bool = false
+    bytes: u64 = 0
+}
+
+priv fn Undo.record(mut u: Undo, word: bool, move splices: Vec<Splice>, move was: Vec<Token>, b: Buf, before: u64) {
+    for g in u.undone { u.bytes -= g.bytes }
+    u.undone.clear()
+    let joins = u.open && word && (if u.done.back() is .Some(g) { g.word && g.after == before } else { false })
+    u.open = word
+    let g = Group { word, splices: [], tokens: .None, before, after: b.at }
+    let first = move was
+    if joins && u.done.pop_back() is .Some(last) {
+        u.bytes -= last.bytes
+        g.before = last.before
+        g.splices = last.splices.clone()
+        if last.tokens is .Some((a, _)) { first = a.clone() }
+    }
+    for s in move splices {
+        let n = g.splices.len()
+        if n > 0 && joins && s.removed.is_empty() && g.splices[n - 1].at + g.splices[n - 1].inserted.len() == s.at {
+            g.splices[n - 1].inserted.push(s.inserted)
+        } else { g.splices.push(move s) }
+    }
+    if first != b.tokens { g.tokens = .Some((move first, b.tokens.clone())) }
+    g.measure()
+    u.bytes += g.bytes
+    u.done.push_back(move g)
+    while u.done.len() > 1 && (u.done.len() > UNDO_GROUPS || u.bytes > UNDO_BYTES) {
+        if u.done.pop_front() is .Some(old) { u.bytes -= old.bytes }
+    }
+}
+
+/// Does `g` again, or takes it back.
+priv fn Buf.replay(mut b: Buf, g: Group, forward: bool) {
+    for i in 0..g.splices.len() {
+        let s = g.splices[if forward { i } else { g.splices.len() - 1 - i }]
+        let (old, new) = if forward { (s.removed, s.inserted) } else { (s.inserted, s.removed) }
+        b.text = "${b.text[..s.at]}$new${b.text[s.at + old.len()..]}"
+    }
+    if g.tokens is .Some((was, is_now)) { b.tokens = if forward { is_now.clone() } else { was.clone() } }
+    b.at = if forward { g.after } else { g.before }
+    b.rev += 1
+}
+
+// ── kills ───────────────────────────────────────────────────────────────────
+
+const KILLS: u64 = 32
+const KILL_BYTES: u64 = 1_048_576
+
+struct Kills { ring: std.VecDeque<str> = std.VecDeque.new(), bytes: u64 = 0 }
+
+/// `join`: the key before was one too, and it is one kill.
+priv fn Kills.add(mut k: Kills, text: str, left: bool, join: bool) {
+    let new = text.clone()
+    k.bytes += text.len()
+    if join && k.ring.pop_front() is .Some(top) { new = if left { "$text$top" } else { "$top$text" } }
+    k.ring.push_front(move new)
+    while k.ring.len() > 1 && (k.ring.len() > KILLS || k.bytes > KILL_BYTES) {
+        if k.ring.pop_back() is .Some(old) { k.bytes -= old.len() }
+    }
+}
+
+// ── history ─────────────────────────────────────────────────────────────────
+
+const ENTRIES: u64 = 1000
+const ENTRY_BYTES: u64 = 1_048_576
+pub const HISTORY_HEADER: str = "# harness history v1\n"
+
+pub struct History {
+    /// Oldest first; none is empty or the same as the one before.
+    priv entries: std.VecDeque<str> = std.VecDeque.new()
+    priv bytes: u64 = 0
+    /// The one shown; behind the last it is the draft.
+    priv at: u64 = 0
+    priv draft: str = ""
+}
+
+pub fn History.new() -> History { History {} }
+pub fn History.len(h: History) -> u64 { h.entries.len() }
+
+/// One entry of the file.
+pub fn encode(line: str) -> str {
+    let out = if line.starts_with("#") { "\\" } else { "" }
+    let run: u64 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '\\' || c == '\n' || c == '\r' {
+            out.push(line[run..i])
+            if c != '\r' { out.push(if c == '\n' { "\\n" } else { "\\\\" }) }
+            run = i + 1
+        }
+    }
+    out.push(line[run..])
+    out.push("\n")
+    out
+}
+
+priv fn decode(raw: str) -> str {
+    let s = raw.strip_suffix("\r") ?? raw
+    if s.starts_with("#") { return "" }
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    let run: u64 = 0
+    while i + 1 < s.len() {
+        let c = s.byte(i + 1)
+        if s.byte(i) == '\\' && (c == '\\' || c == 'n' || (c == '#' && i == 0)) {
+            out.push(s[run..i])
+            out.push(if c == 'n' { "\n" } else if c == '#' { "#" } else { "\\" })
+            i += 2
+            run = i
+        } else { i += 1 }
+    }
+    out.push(s[run..])
+    harness.text.one_break(out)
+}
+
+/// Any bytes: only the newest that fit are looked at.
+pub fn History.read(file: [u8]) -> History {
+    let h = History {}
+    let end = file.len()
+    loop {
+        let from = end
+        while from > 0 && file[from - 1] != '\n' { from -= 1 }
+        let line = decode(std.text.from_utf8_lossy(file[from..end]))
+        let again = if h.entries.front() is .Some(f) { f == line } else { false }
+        if !line.is_empty() && !again {
+            if h.entries.len() > 0 && (h.entries.len() == ENTRIES || h.bytes + line.len() > ENTRY_BYTES) { break }
+            h.bytes += line.len()
+            h.entries.push_front(move line)
+        }
+        if from == 0 { break }
+        end = from - 1
+    }
+    h.at = h.entries.len()
+    h
+}
+
+pub fn History.write(h: History) -> str {
+    let out = HISTORY_HEADER.clone()
+    for i in 0..h.entries.len() { out.push(encode(h.get(i))) }
+    out
+}
+
+pub fn History.get(h: History, i: u64) -> str { if h.entries.get(i) is .Some(e) { e.to_owned() } else { "" } }
+
+pub fn History.push(mut h: History, line: str) {
+    let new = harness.text.one_break(line)
+    if new.is_empty() || (if h.entries.back() is .Some(e) { e == new } else { false }) { return }
+    let at_draft = h.at >= h.entries.len()
+    h.bytes += new.len()
+    h.entries.push_back(move new)
+    while h.entries.len() > 1 && (h.entries.len() > ENTRIES || h.bytes > ENTRY_BYTES) {
+        if h.entries.pop_front() is .Some(old) {
+            h.bytes -= old.len()
+            h.at = h.at.saturating_sub(1)
+        }
+    }
+    if at_draft { h.at = h.entries.len() }
+}
+
+/// The entry before or behind the one shown; `editing` is the draft when it is left.
+priv fn History.step(mut h: History, up: bool, editing: str) -> Option<str> {
+    if if up { h.at == 0 } else { h.at >= h.entries.len() } { return .None }
+    if h.at >= h.entries.len() { h.draft = editing.clone() }
+    h.at = if up { h.at - 1 } else { h.at + 1 };
+    .Some(if h.at < h.entries.len() { h.get(h.at) } else { h.draft.clone() })
+}
+
+/// The newest entry before `before` that has `query`, and where last.
+priv fn History.find(h: History, query: str, before: u64) -> Option<(u64, u64)> {
+    let i = std.num.min(before, h.entries.len())
+    while i > 0 {
+        i -= 1
+        if h.entries.get(i) is .Some(e) && (try e.rfind(query)) is .Ok(at) { return .Some((i, at)) }
+    }
+    .None
+}
+
+pub struct Search {
+    pub query: str = ""
+    /// The entry, and where in it.
+    pub hit: Option<(u64, u64)> = .None
+    /// There is no other: `hit` is still the last one.
+    pub failed: bool = false
+}
+
+priv fn Search.look(mut s: Search, h: History, before: u64) {
+    let found = h.find(s.query, before)
+    s.failed = found is .None
+    if !s.failed { s.hit = found }
+}
+
+// ── suggestions ─────────────────────────────────────────────────────────────
+
+pub const ROWS: u64 = 6
+
+pub struct Suggestion {
+    /// What gets into the text.
+    pub insert: str
+    pub label: str
+    /// Dimmed, behind the label.
+    pub detail: str = ""
+    /// Bytes of the two that are to stand out.
+    pub label_marks: Vec<u64> = []
+    pub detail_marks: Vec<u64> = []
+    /// What the token it becomes is painted as.
+    pub token: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Asked { pub rev: u64, pub at: u64 }
+
+/// Open as long as there is something in it.
+pub struct Menu {
+    pub items: Vec<Suggestion> = []
+    pub start: u64 = 0
+    pub sel: u64 = 0
+    pub top: u64 = 0
+    /// How many of them there is room for, up to `ROWS`.
+    pub rows: u64 = ROWS
+    priv key: Asked = Asked { rev: 0, at: 0 }
+}
+
+pub fn Menu.is_open(m: Menu) -> bool { !m.items.is_empty() }
+
+pub fn Menu.close(mut m: Menu) {
+    m.items.clear()
+    m.start = 0
+    m.sel = 0
+    m.top = 0
+}
+
+/// One up or down, around the ends.
+pub fn step(sel: u64, n: u64, up: bool) -> u64 requires n > 0 && sel < n ensures { r => r < n } {
+    if up { if sel == 0 { n - 1 } else { sel - 1 } } else if sel + 1 >= n { 0 } else { sel + 1 }
+}
+
+/// Where a window of `rows` starts that has `sel` in it, moved no more than it must.
+pub fn follow(sel: u64, top: u64, rows: u64) -> u64 requires rows > 0 ensures { r => r <= sel && sel < r + rows } {
+    if sel < top { sel } else if sel - top >= rows { sel + 1 - rows } else { top }
+}
+
+priv fn Menu.move_by(mut m: Menu, up: bool) {
+    m.sel = step(m.sel, m.items.len(), up)
+    m.top = follow(m.sel, m.top, m.rows)
+}
+
+// ── the editor ──────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub enum Action {
+    /// What was typed: one character. Letters in a row are one step to undo.
+    Insert(str),
+    Paste(str),
+    Newline, Accept, Interrupt, Eof, Suspend, ClearScreen,
+    MoveLeft, MoveRight, WordLeft, WordRight, LineStart, LineEnd, Up, Down, PageUp, PageDown, BufStart, BufEnd,
+    DeleteLeft, DeleteRight, KillWordLeft, KillWordRight, KillLineStart, KillLineEnd, Yank, YankPop,
+    Undo, Redo, Transpose, HistoryPrev, HistoryNext, HistorySearch, Complete, CompletePrev, Dismiss, Ignore,
+}
+
+@derive(Eq)
+pub enum Outcome {
+    Nothing,
+    /// Only the cursor.
+    Moved,
+    Changed,
+    Bell,
+    /// A suggestion was taken.
+    Completed,
+    /// `new_line` comes next, as after an interrupt.
+    Submit(str),
+    Interrupt, Eof, Suspend, ClearScreen,
+}
+
+@derive(Copy, Eq)
+enum Last { Other, Kill, Yank { start: u64, end: u64, i: u64, rev: u64 } }
+
+pub struct Editor {
+    pub buf: Buf = Buf {}
+    pub history: History = History.new()
+    pub menu: Menu = Menu {}
+    pub search: Option<Search> = .None
+    priv undo: Undo = Undo {}
+    priv kills: Kills = Kills {}
+    /// The text the list was hidden for.
+    priv dismissed: Option<u64> = .None
+    priv asked: Option<Asked> = .None
+    priv last_query: str = ""
+    priv last: Last = .Other
+}
+
+pub fn Editor.new(move history: History) -> Editor { Editor { history: move history } }
+
+/// Kills stay.
+pub fn Editor.new_line(mut e: Editor) {
+    e.buf = Buf { rev: e.buf.rev + 1 }
+    e.history.at = e.history.entries.len()
+    e.history.draft = ""
+    e.undo = Undo {}
+    e.menu.close()
+    e.dismissed = .None
+    e.asked = .None
+    e.search = .None
+    e.last = .Other
+}
+
+priv fn Editor.key(e: Editor) -> Asked { Asked { rev: e.buf.rev, at: e.buf.at } }
+priv fn Editor.is_dismissed(e: Editor) -> bool { if e.dismissed is .Some(rev) { rev == e.buf.rev } else { false } }
+
+/// Whether somebody should think of suggestions now: not twice for the same, not in a search,
+/// not when they were hidden, and not behind a mention, which is done.
+pub fn Editor.wants(mut e: Editor) -> bool {
+    let key = e.key()
+    if e.asked is .Some(k) && k == key { return false }
+    e.asked = .Some(key)
+    if e.search is .None && !e.is_dismissed() && !e.buf.token_ends(e.buf.at) { return true }
+    e.menu.close()
+    false
+}
+
+/// There may be other suggestions for the same text.
+pub fn Editor.ask_again(mut e: Editor) { e.asked = .None }
+
+/// The answer: each would replace what is between `start` and the cursor.
+pub fn Editor.suggest(mut e: Editor, start: u64, move items: Vec<Suggestion>) {
+    e.menu.close()
+    if items.is_empty() || e.search is .Some(_) || e.is_dismissed() || start > e.buf.at { return }
+    if !e.buf.is_edit_point(start) || e.buf.token_ends(e.buf.at) { return }
+    e.menu.key = e.key()
+    e.menu.start = start
+    e.menu.items = move items
+}
+
+/// Where the cursor gets by `n` rows, `.None` at the end: the painter knows, it wraps them.
+pub trait Layout { fn vertical(mut l: Self, b: Buf, n: u64, up: bool) -> Option<u64> }
+
+pub fn Editor.apply<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64) -> Outcome {
+    if !typed_word(a) { e.undo.open = false }
+    let was_open = e.menu.is_open()
+    let last = std.mem.replace(mut e.last, .Other)
+    let out = if e.search is .Some(_) { e.searching(a, mut rows, page, last) } else { e.act(a, mut rows, page, last) }
+    if e.menu.is_open() && e.menu.key != e.key() { e.menu.close() }
+    if was_open && !e.menu.is_open() && out is .Nothing | .Moved { .Changed } else { out }
+}
+
+priv fn typed_word(a: Action) -> bool { if a is .Insert(s) { s.len() > 0 && is_word(s, 0) } else { false } }
+
+priv fn Editor.searching<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, last: Last) -> Outcome {
+    let s = std.mem.take(mut e.search) ?? Search {}
+    let n = e.history.entries.len()
+    match a {
+        .Insert(t) | .Paste(t) => {
+            s.query.push(t)
+            s.look(e.history, if s.hit is .Some((i, _)) { i + 1 } else { n })
+        },
+        .HistorySearch => if s.query.is_empty() && !e.last_query.is_empty() {
+            s.query = e.last_query.clone()
+            s.look(e.history, n)
+        } else { s.look(e.history, if s.hit is .Some((i, _)) { i } else { n }) },
+        .DeleteLeft => {
+            if s.query.len() > 0 { s.query = s.query[..s.query.char_start_before(s.query.len())].clone() }
+            s.hit = .None
+            s.failed = false
+            if s.query.len() > 0 { s.look(e.history, n) }
+        },
+        .Ignore => {
+            e.search = .Some(move s)
+            return .Nothing
+        },
+        _ => {
+            // Leaving it: only what gives it up, and undo, leave the text as it was.
+            let load = !(a is .Dismiss | .Interrupt | .Undo | .Redo)
+            if !s.query.is_empty() { e.last_query = s.query.clone() }
+            if load && s.hit is .Some((i, _)) {
+                if e.history.at >= n { e.history.draft = e.buf.text.clone() }
+                e.history.at = i
+                let _ = e.edit(.Set(e.history.get(i)))
+            }
+            if a is .Dismiss | .Accept { return .Changed }
+            let out = e.act(a, mut rows, page, .Other)
+            return if load && out is .Nothing | .Moved { .Changed } else { out }
+        },
+    }
+    e.search = .Some(move s);
+    .Changed
+}
+
+/// What can be undone.
+enum Edit { Type(str), Insert(str), Set(str), Left, Right, Transpose, Continue, Cut(u64, u64), Take(u64, u64, str, Option<str>) }
+
+/// Remembers it for undo. Whether anything is different.
+priv fn Editor.edit(mut e: Editor, what: Edit) -> Outcome {
+    let b = std.mem.replace(mut e.buf, Buf {})
+    let (rev, at) = (b.rev, b.at)
+    let tokens = b.tokens.clone()
+    let word = false
+    match what {
+        .Type(s) => {
+            word = is_word(s, 0)
+            b.insert(s)
+        },
+        .Insert(s) => b.insert(s),
+        .Set(s) => b.set(s),
+        .Left => b.delete_left(),
+        .Right => { let _ = b.delete(b.at, b.out_right(harness.text.next(b.text, b.at))) },
+        .Transpose => b.transpose(),
+        .Continue => b.splice(b.text.len() - 1, b.text.len(), "\n"),
+        .Cut(from, to) => { let _ = b.delete(from, to) },
+        .Take(from, to, s, label) => { let _ = b.replace(from, to, s, label) },
+    }
+    let done = std.mem.take(mut b.journal)
+    let changed = b.rev != rev
+    if changed { e.undo.record(word, move done, move tokens, b, at) }
+    let moved = b.at != at
+    e.buf = move b
+    if changed { .Changed } else if moved { .Moved } else { .Nothing }
+}
+
+priv fn Editor.go(mut e: Editor, to: u64) -> Outcome {
+    let was = e.buf.at
+    e.buf.at = to
+    if was == to { .Nothing } else { .Moved }
+}
+
+priv fn Editor.kill(mut e: Editor, from: u64, to: u64, last: Last) -> Outcome {
+    if from >= to { return .Nothing }
+    let left = to == e.buf.at
+    e.kills.add(e.buf.text[from..to].clone(), left, last is .Kill)
+    e.last = .Kill
+    e.edit(.Cut(from, to))
+}
+
+priv fn Editor.recall(mut e: Editor, up: bool) -> Outcome {
+    if e.history.step(up, e.buf.text) is .Some(s) { e.edit(.Set(s)) } else { .Nothing }
+}
+
+priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, last: Last) -> Outcome {
+    if e.menu.is_open() {
+        match a {
+            .Up | .HistoryPrev | .CompletePrev => {
+                e.menu.move_by(true)
+                return .Changed
+            },
+            .Down | .HistoryNext => {
+                e.menu.move_by(false)
+                return .Changed
+            },
+            .Dismiss => {
+                e.menu.close()
+                e.dismissed = .Some(e.buf.rev)
+                return .Changed
+            },
+            .Complete | .Accept => {
+                e.take(a is .Complete)
+                return .Completed
+            },
+            _ => {},
+        }
+    }
+    let b = e.buf
+    let at = b.at
+    match a {
+        .Insert(t) => e.edit(.Type(t.clone())),
+        .Paste(t) => e.edit(.Insert(t.clone())),
+        .Newline => e.edit(.Insert("\n")),
+        .Accept => if continues(b.text) { e.edit(.Continue) } else {
+            let line = b.text.clone()
+            e.history.push(line);
+            .Submit(line)
+        },
+        .Interrupt => .Interrupt,
+        .Eof => if b.text.is_empty() { .Eof } else { e.edit(.Right) },
+        .DeleteRight => e.edit(.Right),
+        .Suspend => .Suspend,
+        .ClearScreen => .ClearScreen,
+        .MoveLeft => e.go(b.out_left(harness.text.prev(b.text, at))),
+        .MoveRight => e.go(b.out_right(harness.text.next(b.text, at))),
+        .WordLeft => e.go(b.word_left()),
+        .WordRight => e.go(b.word_right()),
+        .LineStart => e.go(line_start(b.text, at)),
+        .LineEnd => e.go(line_end(b.text, at)),
+        .BufStart => e.go(0),
+        .BufEnd => e.go(b.text.len()),
+        .Up | .Down | .PageUp | .PageDown => {
+            let up = a is .Up | .PageUp
+            let one = a is .Up | .Down
+            if rows.vertical(b, if one { 1 } else { std.num.max(page, 1) }, up) is .Some(to) {
+                e.buf.set_cursor(to)
+                if e.buf.at == at { .Nothing } else { .Moved }
+            } else if one { e.recall(up) } else { .Nothing }
+        },
+        .HistoryPrev => e.recall(true),
+        .HistoryNext => e.recall(false),
+        .DeleteLeft => e.edit(.Left),
+        .KillWordLeft => e.kill(b.word_left(), at, last),
+        .KillWordRight => e.kill(at, b.word_right(), last),
+        .KillLineStart => e.kill(line_start(b.text, at), at, last),
+        .KillLineEnd => e.kill(at, line_end(b.text, at), last),
+        .Yank => {
+            let text = e.kills.nth(0)
+            if text.is_empty() { return .Bell }
+            let _ = e.edit(.Insert(text.clone()))
+            e.last = .Yank { start: at, end: at + text.len(), i: 0, rev: e.buf.rev };
+            .Changed
+        },
+        .YankPop => {
+            let .Yank { start, end, i, rev } = last else { return .Bell }
+            e.last = last
+            if rev != e.buf.rev || e.kills.ring.len() < 2 || !b.is_edit_point(start) || !b.is_edit_point(end) { return .Bell }
+            let next = (i + 1) % e.kills.ring.len()
+            let text = e.kills.nth(next)
+            let _ = e.edit(.Take(start, end, text.clone(), .None))
+            e.last = .Yank { start, end: start + text.len(), i: next, rev: e.buf.rev };
+            .Changed
+        },
+        .Undo => e.rewind(false),
+        .Redo => e.rewind(true),
+        .Transpose => {
+            let out = e.edit(.Transpose)
+            if out is .Nothing { .Bell } else { out }
+        },
+        .HistorySearch => {
+            e.menu.close()
+            e.search = .Some(Search {});
+            .Changed
+        },
+        .Complete => .Bell,
+        .Dismiss => {
+            // Those that are still being looked for are not wanted either.
+            e.dismissed = .Some(e.buf.rev);
+            .Nothing
+        },
+        .CompletePrev | .Ignore => .Nothing,
+    }
+}
+
+priv fn Buf.word_left(b: Buf) -> u64 { b.out_left(back_over(b.text, back_over(b.text, b.at, false), true)) }
+priv fn Buf.word_right(b: Buf) -> u64 { b.out_right(on_over(b.text, on_over(b.text, b.at, false), true)) }
+priv fn Kills.nth(k: Kills, i: u64) -> str { if k.ring.get(i) is .Some(s) { s.to_owned() } else { "" } }
+
+priv fn Editor.rewind(mut e: Editor, forward: bool) -> Outcome {
+    e.undo.open = false
+    let g = if forward { e.undo.undone.try_pop() } else { e.undo.done.pop_back() }
+    if move g is .Some(g) {
+        e.buf.replay(g, forward)
+        if forward { e.undo.done.push_back(move g) } else { e.undo.undone.push(move g) }
+        .Changed
+    } else { .Bell }
+}
+
+/// Tab goes on into a folder; everything else taken is a mention.
+priv fn Editor.take(mut e: Editor, tab: bool) {
+    let start = e.menu.start
+    let pick = e.menu.items.try_remove(e.menu.sel)
+    e.menu.close()
+    let .Some(p) = move pick else { return }
+    let bare = p.insert.trim_end()
+    let folder = bare.ends_with("/")
+    let into = folder && tab
+    let text = if folder && !tab { "$bare " } else { p.insert.clone() }
+    let _ = e.edit(.Take(start, e.buf.at, text, if into { .None } else { p.token.clone() }))
 }

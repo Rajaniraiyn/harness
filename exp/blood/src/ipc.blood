@@ -1,0 +1,108 @@
+/// How front ends find the hub of the user, and start it if there is none: a socket in a directory
+/// that is only theirs, and a lock, so that a hub that is about to go and a front end that comes
+/// do not miss each other.
+namespace harness.ipc
+
+/// The socket is the hub's input: it never misses who came while it started.
+const LISTENER: i32 = 0
+const NAME: str = "hub-blood-${harness.proto.VERSION}"
+/// F_DUPFD_CLOEXEC
+const DUP: i32 = 1030
+/// O_CLOEXEC | O_CREAT | O_RDWR
+const OPEN: i32 = 0x80000 | 0x40 | 2
+
+@derive(Eq)
+pub struct No { pub why: str }
+
+/// Where the socket goes; "": nowhere.
+pub fn directory(env: Vec<str>) -> str {
+    let runtime = harness.config.var(env, "XDG_RUNTIME_DIR")
+    if runtime.starts_with("/") { return "$runtime/harness" }
+    let state = harness.config.state(env)
+    if state.is_empty() { "" } else { "$state/run" }
+}
+
+/// Makes `dir` if it has to, and sees that it is nobody else's: whoever could put a socket there
+/// would get the keys.
+priv fn prepare(dir: str) needs { harness.os.C, harness.disk.Disk } fails { No } {
+    if harness.disk.Disk.stat(dir) is .None { harness.disk.make_dir(dir, 0o700) }
+    let .Some(s) = harness.disk.Disk.stat(dir) else { fail No { why: "$dir cannot be made" } }
+    if !(s.kind is .Dir) { fail No { why: "$dir is no directory" } }
+    // (If it is closed to others and we can use it, it is ours.)
+    if s.is_open { fail No { why: "$dir is open to others" } }
+}
+
+/// A connection to the hub.
+pub fn connect(env: Vec<str>, dir: str) -> i32 needs { harness.os.All } fails { No, std.os.Errno } {
+    if dir.is_empty() { fail No { why: "nowhere to put a socket" } }
+    prepare(dir)?
+    let path = "$dir/$NAME.sock"
+    let lock = std.os.Libc.open("$dir/$NAME.lock", OPEN, 0o600)?
+    defer harness.os.close(lock)
+    // LOCK_SH: no hub leaves meanwhile.
+    let _ = std.os.Libc.flock(lock, 1)?
+    let fd = dial(path)
+    if fd < 0 {
+        // LOCK_EX: only one of us starts it.
+        let _ = std.os.Libc.flock(lock, 2)?
+        fd = dial(path)
+    }
+    if fd < 0 {
+        let _ = try std.os.Libc.unlink(path)
+        let listener = std.os.into_raw(std.os.unix_listen(path, 128)?)
+        defer harness.os.close(listener)
+        let pid = harness.os.start(harness.os.Start { paths: ["/proc/self/exe"], args: ["harness", harness.config.HUB.clone()], env: env.clone(), cwd: "/", input: listener, ours: false })
+        if pid < 0 { fail No { why: "no more processes" } }
+        fd = dial(path)
+    }
+    if fd < 0 { fail No { why: "the hub does not answer" } }
+    fd
+}
+
+/// -1: nobody is there.
+priv fn dial(path: str) -> i32 needs { std.os.Libc } {
+    let got: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(path)
+    match move got {
+        .Ok(fd) => {
+            let raw = std.os.into_raw(move fd)
+            harness.os.unblock(raw)
+            raw
+        }
+        .Err(_) => -1,
+    }
+}
+
+/// The hub's side: the socket it was started with, or -1.
+pub fn inherit() -> i32 needs { harness.os.C, std.os.Libc } {
+    let fd = std.os.Libc.fcntl(LISTENER, DUP, 3) ?? -1
+    let nothing = std.os.Libc.open("/dev/null", 0, 0) ?? -1
+    let _ = harness.os.C.dup2(nothing, LISTENER)
+    harness.os.close(nothing)
+    if fd >= 0 { harness.os.unblock(fd) }
+    fd
+}
+
+/// Somebody who wants in; -1: nobody.
+pub fn accept(listener: i32) -> i32 needs { std.os.Libc } {
+    let l = std.os.from_raw(listener)
+    let got: Result<std.os.Fd, std.os.Errno> = try std.os.unix_accept(l)
+    let _ = std.os.into_raw(move l)
+    match move got {
+        .Ok(fd) => {
+            let raw = std.os.into_raw(move fd)
+            harness.os.unblock(raw)
+            raw
+        }
+        .Err(_) => -1,
+    }
+}
+
+/// The hub wants to go: whoever came at the last moment, or -1; then nobody can come any more.
+pub fn retire(listener: i32, dir: str) -> i32 needs { std.os.Libc } {
+    let lock = std.os.Libc.open("$dir/$NAME.lock", OPEN, 0o600) ?? -1
+    defer harness.os.close(lock)
+    if lock >= 0 { let _ = try std.os.Libc.flock(lock, 2) }
+    let last = accept(listener)
+    if last < 0 { let _ = try std.os.Libc.unlink("$dir/$NAME.sock") }
+    last
+}
