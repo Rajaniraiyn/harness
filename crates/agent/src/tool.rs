@@ -22,6 +22,13 @@ pub trait Tool: Send + Sync {
     fn title(&self, input: &str) -> String {
         input.to_owned()
     }
+
+    /// Something the model did not ask for just now but has to hear: a
+    /// command it left in the background ended. Ready once for each; to be
+    /// polled again until it is not.
+    fn poll_news(&self, _: &mut Context<'_>) -> Poll<String> {
+        Poll::Pending
+    }
 }
 
 /// A tool that is done as soon as it starts.

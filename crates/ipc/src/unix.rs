@@ -15,6 +15,11 @@ use rt::{Interest, Registration};
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::{FdFlags, retry_on_intr};
 
+/// What the hub is called in lists of processes. Not `harness`: whoever ends
+/// the programs of that name (an agent that works on this one, say) does not
+/// mean the hub, and every session in it.
+const NAME: &str = "agent-hub";
+
 /// Room made for each read.
 const PIECE: usize = 8 << 10;
 
@@ -100,7 +105,7 @@ fn start(listener: UnixListener, argument: &str) -> io::Result<()> {
     let program = std::env::current_exe()?;
     keep_files()?;
     Command::new(program)
-        .arg0("harness")
+        .arg0(NAME)
         .arg(argument)
         .stdin(OwnedFd::from(listener))
         .stdout(Stdio::null())
@@ -145,9 +150,10 @@ pub fn inherit() -> io::Result<Box<dyn Listener>> {
     // (It fails for one who leads a session already.)
     let _ = rustix::process::setsid();
     std::env::set_current_dir("/")?;
-    // Lists of processes would call it `exe`, after the link it came from.
+    // It would be `exe`, after the link it came from. (macOS has the file's
+    // name for it, whatever we say.)
     #[cfg(target_os = "linux")]
-    let _ = rustix::thread::set_name(c"harness");
+    let _ = rustix::thread::set_name(&std::ffi::CString::new(NAME)?);
     Ok(Box::new(Socket::new(listener, path)?))
 }
 

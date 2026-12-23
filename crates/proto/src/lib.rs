@@ -26,6 +26,9 @@ use json::{Decode, Encode};
 /// Changes when what is said here does: both sides must have the same one.
 pub const VERSION: u64 = 7;
 
+/// Who said what no viewer did: a tool, about something it left running.
+pub const NOBODY: u64 = 0;
+
 /// A session's number: no viewer's, and no count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[expect(clippy::exhaustive_structs, reason = "a number with a name")]
@@ -316,7 +319,7 @@ pub enum Event {
     /// A user said this, and the model hears it: a turn begins, or goes on
     /// with it.
     Said {
-        /// Which viewer.
+        /// Which viewer, or [`NOBODY`].
         by: u64,
         /// The message.
         text: String,

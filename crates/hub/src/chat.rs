@@ -412,14 +412,17 @@ impl Chat {
     }
 
     /// Say `texts`. `false`: there is no model to say it to.
-    pub(crate) fn start<'a>(&mut self, texts: impl Iterator<Item = &'a str>) -> bool {
+    /// `news`: no user did.
+    pub(crate) fn start<'a>(&mut self, texts: impl Iterator<Item = &'a str>, news: bool) -> bool {
         self.cancel();
         let Some(agent) = &mut self.agent else {
             return false;
         };
         self.begin = agent.log().len();
         let texts: Vec<&str> = texts.collect();
-        self.turns.push((self.begin, texts.join("\n")));
+        if !news {
+            self.turns.push((self.begin, texts.join("\n")));
+        }
         let content = texts.into_iter().map(Part::from).collect();
         self.warming = None;
         self.turn = Some(Running {
@@ -427,6 +430,16 @@ impl Chat {
             compacting: None,
         });
         true
+    }
+
+    /// What a tool has to say that nobody waits for.
+    pub(crate) fn poll_news(&self, cx: &mut Context<'_>) -> Poll<String> {
+        let mut tools = self.world.tools.iter();
+        let news = tools.find_map(|tool| match tool.poll_news(cx) {
+            Poll::Ready(news) => Some(news),
+            Poll::Pending => None,
+        });
+        news.map_or(Poll::Pending, Poll::Ready)
     }
 
     /// Say `text` as soon as the turn under way can take it.

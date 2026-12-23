@@ -124,8 +124,10 @@ impl Transport for Server {
     }
 }
 
-/// A tool that says `n` lines, one every 10 ms.
-struct Count;
+/// A tool that says `n` lines, one every 10 ms. After one of them it has news
+/// three seconds later.
+#[derive(Default)]
+struct Count(Mutex<Option<rt::Sleep>>);
 
 struct Counting(u64, u64, Option<rt::Sleep>);
 
@@ -145,11 +147,24 @@ impl Tool for Count {
             to: u64,
         }
         let to = json::decode::<Input>(input).map_or(0, |i| i.to);
+        if to == 1 {
+            *self.0.lock().unwrap() = Some(rt::sleep(Duration::from_secs(3)));
+        }
         Box::new(Counting(0, to, None))
     }
 
     fn title(&self, input: &str) -> String {
         format!("count {input}")
+    }
+
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<String> {
+        let mut late = self.0.lock().unwrap();
+        let Some(sleep) = &mut *late else {
+            return Poll::Pending;
+        };
+        std::task::ready!(std::pin::Pin::new(sleep).poll(cx));
+        *late = None;
+        Poll::Ready("one is over\nand done".to_owned())
     }
 }
 
@@ -182,7 +197,7 @@ fn hub(server: &Arc<Server>, config: Config, background: bool) -> Hub {
     let prepare = move |_: proto::Open| {
         Ok(Setup {
             config: config.clone(),
-            tools: vec![Box::new(Count)],
+            tools: vec![Box::new(Count::default())],
         })
     };
     Hub::new(client(server), background, Box::new(prepare))
@@ -1110,6 +1125,38 @@ fn rewind_goes_back_to_before_a_message() {
     let asked = server.asked.lock().unwrap();
     let users: Vec<_> = asked.iter().map(|a| a.1.users.join("|")).collect();
     assert_eq!(users, ["first", "first|second", "first|second thoughts"]);
+}
+
+/// What a tool left running is heard of when it ends, with a turn under way
+/// or without one; it is no message to go back to.
+#[test]
+fn news_from_the_background_are_heard() {
+    let sec = Duration::from_secs(1);
+    for busy in [false, true] {
+        let slow = Script {
+            text: vec!["word ".to_owned(); 400],
+            calls: vec![("count".to_owned(), r#"{"to":2}"#.to_owned())],
+            ..Script::default()
+        };
+        let more = if busy {
+            vec![Answer::Say(slow)]
+        } else {
+            vec![]
+        };
+        let answers = [calls(&[r#"{"to":1}"#])].into_iter().chain(more);
+        let server = Server::with(answers.chain(["left it", "heard it"].map(text)));
+        let term = ScriptTerm::new(90, 30)
+            .typed(MS, "go\r")
+            .bytes(10 * sec, b"/rewind 2\r")
+            .bytes(sec, b"\x04");
+        let r = session(3, term, Arc::default(), &server, config());
+        let asked = server.asked.lock().unwrap();
+        let last = asked.last().unwrap().1.users.join("|");
+        assert_eq!(last, "go|one is over\nand done", "{:?}", r.lines());
+        assert_eq!(asked.len(), 3);
+        assert!(r.has("one is over") && !r.has("> one is over"));
+        assert!(r.has("no message 2"));
+    }
 }
 
 /// Both sessions go on from where they parted.

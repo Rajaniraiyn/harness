@@ -129,6 +129,9 @@ impl Session {
         if let Poll::Ready(errors) = self.chat.models.poll(cx) {
             self.offer(errors);
         }
+        while let Poll::Ready(news) = self.chat.poll_news(cx) {
+            self.say(proto::NOBODY, news);
+        }
         again |= self.advance(cx);
         for i in (0..self.viewers.len()).rev() {
             if let Poll::Ready(Err(_)) = self.viewers[i].link.poll_flush(cx) {
@@ -181,12 +184,7 @@ impl Session {
     fn ask(&mut self, i: usize, ask: Ask) -> bool {
         match ask {
             Ask::Open { .. } => self.answer(i, Some("already open".to_owned())),
-            Ask::Say { text } => {
-                if self.chat.is_busy() {
-                    self.chat.steer(&text);
-                }
-                self.queue.push_back((self.viewers[i].id, text));
-            }
+            Ask::Say { text } => self.say(self.viewers[i].id, text),
             Ask::Unsay => self.unsay(i),
             Ask::Usage => {
                 let (context, usage) = (self.chat.context(), self.chat.usage());
@@ -305,6 +303,14 @@ impl Session {
                 true
             }
         }
+    }
+
+    /// The model hears `text` as soon as it can.
+    fn say(&mut self, by: u64, text: String) {
+        if self.chat.is_busy() {
+            self.chat.steer(&text);
+        }
+        self.queue.push_back((by, text));
     }
 
     /// Take back what viewer `i` said and no request has yet.
@@ -435,7 +441,11 @@ impl Session {
         if self.log.is_empty() {
             self.name(title(text));
         }
-        let started = self.chat.start(self.queue.iter().map(|(_, text)| &**text));
+        let started = {
+            let news = self.queue.iter().all(|(by, _)| *by == proto::NOBODY);
+            let texts = self.queue.iter().map(|(_, text)| &**text);
+            self.chat.start(texts, news)
+        };
         self.heard(0);
         if !started {
             self.tell(Event::Done {

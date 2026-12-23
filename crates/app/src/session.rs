@@ -731,7 +731,10 @@ impl Session {
                 self.transcript
                     .part(&mut |line| self.painter.print_above(line));
                 self.transcript = Transcript::default();
-                if !self.core.is_shown(by) {
+                if by == proto::NOBODY {
+                    let line = text.lines().next().unwrap_or_default();
+                    self.say(line, DIM);
+                } else if !self.core.is_shown(by) {
                     self.echo_user(&text);
                 }
             }

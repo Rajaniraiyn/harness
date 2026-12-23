@@ -200,6 +200,8 @@ fn failures_are_retried_or_told() {
         {"id":"busy","match":{"textContains":"again","format":"openai-responses"},"times":1,
          "error":{"status":503,"message":"busy"}},
         {"id":"no","match":{"textContains":"refuse"},"error":{"status":400,"message":"no such thing"}},
+        {"id":"on","match":{"textContains":"connection broke"},
+         "reply":[{"type":"text","text":"And its end."}]},
         {"id":"cut","match":{"textContains":"cut","stream":true},
          "reply":[{"type":"text","text":"A reply that is cut off long before its end."}],
          "fault":{"kind":"disconnect","afterChunks":1}}"#;
@@ -217,15 +219,14 @@ fn failures_are_retried_or_told() {
             "{out}"
         );
 
-        // What was said stays, and saying it twice would be worse than
-        // stopping: no retry.
+        // What was said stays, and the model goes on from there.
         let before = server.calls().len();
         let (status, out) = server.harness(format, &["cut"], "");
-        assert_eq!(status, Some(1));
-        let (text, error) = out.split_once('\n').expect("two lines");
+        assert_eq!(status, Some(0), "{out}");
+        let (text, rest) = out.split_once('\n').expect("two lines");
         assert!(!text.is_empty() && "A reply that is cut off".starts_with(text.trim_end()));
-        assert!(error.starts_with("error: "), "{out}");
-        assert_eq!(server.calls().len() - before, 1);
+        assert_eq!(rest, "And its end.\n");
+        assert_eq!(server.calls().len() - before, 2);
     }
 }
 
@@ -489,7 +490,7 @@ fn a_session_at_the_terminal() {
 #[ignore = "needs emulate: mise run e2e"]
 fn terminals_share_a_hub() {
     let tools = ["bash", "sh"].map(|shell| {
-        let run = r#"{"command":"echo at $PWD with $MARK; sleep 2; echo slept"}"#;
+        let run = r#"{"command":"echo at $PWD with $MARK; ps -o comm=,args= -p $PPID; sleep 2; echo slept"}"#;
         format!(
             r#"{{"id":"{shell}","match":{{"tool":"{shell}","hasToolResult":false}},
                 "reply":[{{"type":"tool_call","name":"{shell}","arguments":{run}}}]}}"#
@@ -533,6 +534,16 @@ fn terminals_share_a_hub() {
     let dir = server.dir.canonicalize().expect("its path");
     assert!(shown.contains("slept"), "{shown}");
     assert!(shown.contains(&*dir.to_string_lossy()), "{shown}");
+    // `pkill harness`, also with `-f`, is not to mean the hub.
+    #[cfg(target_os = "linux")]
+    {
+        let hub = shown.lines().find(|l| l.contains(" --hub"));
+        let hub = hub.expect("what the hub is called");
+        assert!(
+            hub.contains("agent-hub") && !hub.contains("harness"),
+            "{hub}"
+        );
+    }
     third.wait("\u{2500}\u{2500}");
     third.type_in(b"\x04");
     assert_eq!(third.end(), Some(0));

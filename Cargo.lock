@@ -275,6 +275,7 @@ dependencies = [
  "rt",
  "rustix",
  "term",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
