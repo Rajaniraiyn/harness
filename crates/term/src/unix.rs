@@ -4,7 +4,8 @@
 //! may be stale); async-signal-safe restore on SIGTERM, SIGHUP, SIGINT,
 //! SIGQUIT, SIGABRT and SIGTSTP left at their default, and on faults
 //! (SIGSEGV, …) before the previous handler sees them; the panic hook
-//! restores too. A background process leaves the terminal alone.
+//! restores too. Release builds have no panic messages: there a panic is an
+//! illegal instruction, and the fault handler says what can be said. A background process leaves the terminal alone.
 //!
 //! Signals reach the session on its own thread, so a restore interrupts
 //! drawing and never mixes with it: on Linux and Android every other thread
@@ -155,7 +156,18 @@ const FATAL_SIGNALS: [libc::c_int; 5] = [
     libc::SIGABRT,
 ];
 /// Raised by the faulting instruction itself.
-const FAULT_SIGNALS: [libc::c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE];
+const FAULT_SIGNALS: [libc::c_int; 5] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGILL,
+    libc::SIGTRAP,
+];
+/// What a panic raises under `panic=immediate-abort`: `ud2` on x86, `brk` on
+/// Arm.
+const PANIC_SIGNALS: [libc::c_int; 2] = [libc::SIGILL, libc::SIGTRAP];
+const PANICKED: &[u8] = b"harness stopped: it ran into a bug of its own. \
+Please report it, with what you were doing.\n";
 /// What handled [`FAULT_SIGNALS`] before us (std's stack-overflow report).
 static FAULT_NEXT: OnceLock<[libc::sigaction; FAULT_SIGNALS.len()]> = OnceLock::new();
 
@@ -187,6 +199,10 @@ extern "C" fn on_fatal(sig: libc::c_int) {
 /// A crash: give the terminal back, then let the previous handler have it.
 extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
     fatal_restore(&SHARED);
+    let stderr = rustix::stdio::stderr();
+    if PANIC_SIGNALS.contains(&sig) && !in_background(stderr) {
+        let _ = write_patiently(stderr, PANICKED);
+    }
     // SAFETY: the kernel passes a valid `siginfo_t` (`SA_SIGINFO`).
     let sent = unsafe { (*info).si_code } <= 0;
     let next = FAULT_SIGNALS
@@ -381,6 +397,26 @@ fn install_panic_hook() {
     });
 }
 
+/// [`on_fault`] for the rest of the process, terminal or not.
+fn install_fault_handlers() -> io::Result<()> {
+    if FAULT_NEXT.get().is_some() {
+        return Ok(());
+    }
+    let mut next = [action(FAULT_SIGNALS[0])?; FAULT_SIGNALS.len()];
+    for (next, sig) in next.iter_mut().zip(FAULT_SIGNALS).skip(1) {
+        *next = action(sig)?;
+    }
+    if FAULT_NEXT.set(next).is_ok() {
+        let fault = on_fault as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
+            as libc::sighandler_t;
+        for sig in FAULT_SIGNALS {
+            // On the alternate stack: the fault may be a stack overflow.
+            set_action(sig, fault, libc::SA_SIGINFO | libc::SA_ONSTACK)?;
+        }
+    }
+    Ok(())
+}
+
 /// The two fds of a terminal session.
 #[derive(Debug)]
 enum Fds {
@@ -551,17 +587,6 @@ impl Console {
             let old = set_handler(sig, handler)?;
             self.replaced.push((sig, old));
         }
-        if FAULT_NEXT.get().is_none() {
-            let [a, b, c, d] = FAULT_SIGNALS.map(action);
-            let _ = FAULT_NEXT.set([a?, b?, c?, d?]);
-        }
-        let fault = on_fault as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
-            as libc::sighandler_t;
-        for sig in FAULT_SIGNALS {
-            // On the alternate stack: the fault may be a stack overflow.
-            let old = set_action(sig, fault, libc::SA_SIGINFO | libc::SA_ONSTACK)?;
-            self.replaced.push((sig, old));
-        }
         Ok(())
     }
 
@@ -725,6 +750,7 @@ impl Drop for Console {
 
 /// The terminal behind stdin/stdout, or the piped fallback.
 pub(crate) fn open_std() -> io::Result<crate::Inner> {
+    install_fault_handlers()?;
     Ok(match Console::open(Fds::Std)? {
         Ok(c) => crate::Inner::Console(c),
         Err(_) => crate::Inner::Piped(crate::piped::Piped::new(
@@ -736,6 +762,7 @@ pub(crate) fn open_std() -> io::Result<crate::Inner> {
 
 /// The terminal behind caller-owned fds, or the piped fallback over them.
 pub(crate) fn open_fds(input: OwnedFd, output: OwnedFd) -> io::Result<crate::Inner> {
+    install_fault_handlers()?;
     Ok(match Console::open(Fds::Owned { input, output })? {
         Ok(c) => crate::Inner::Console(c),
         Err(Fds::Owned { input, output }) => {

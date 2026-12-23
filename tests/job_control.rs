@@ -127,6 +127,22 @@ fn every_fatal_signal_restores() {
     }
 }
 
+/// Release builds panic by an illegal instruction: the terminal is given back
+/// all the same, and a line says what happened.
+#[test]
+fn a_panic_restores_and_says_so() {
+    for sig in [Signal::ILL, Signal::TRAP] {
+        let mut sh = run(&format!("{RUN}; s=$?; {REPORT}"));
+        let pid = sh.started();
+        rustix::process::kill_process(pid, sig).expect("kill");
+        sh.wait(RESTORED);
+        sh.wait("harness stopped: it ran into a bug of its own.");
+        let modes = sh.wait("EXIT=");
+        assert_cooked(&modes);
+        assert_eq!(sh.wait(";"), format!("{};", 128 + sig.as_raw()));
+    }
+}
+
 /// In the background the terminal is the shell's: a kill must neither stop
 /// on it (SIGTTOU, status 150, which `wait` may also report from before) nor touch its modes.
 #[test]

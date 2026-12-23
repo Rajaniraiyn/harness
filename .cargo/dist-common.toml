@@ -14,5 +14,13 @@ target = "host-tuple"
 rustflags = ["-Zlocation-detail=none", "-Cforce-unwind-tables=no"]
 
 # Packed relative relocations: 20 KB less; glibc 2.36 (2022) reads them.
+# Functions with the same code are one: 3 KB less (Rust never promised them
+# addresses of their own).
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))']
-rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs"]
+rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs", "-Clink-arg=-Wl,--icf=all"]
+
+# A panic is one trap instruction, without the code that would describe it:
+# 37 KB less. `term`'s fault handler gives the terminal back and says so; there
+# is none on Windows, which keeps std's message.
+[target.'cfg(unix)']
+rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort"]

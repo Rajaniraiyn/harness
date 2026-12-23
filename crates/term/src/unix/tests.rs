@@ -335,12 +335,38 @@ fn crash_child() {
         "overflow" => {
             overflow(&[0; 1024]);
         }
+        "trap" => trap(),
+        "worker trap" => {
+            let _ = qos::spawn("w", 64 << 10, qos::Qos::Default, || trap());
+            std::thread::sleep(Duration::from_secs(10));
+        }
         _ => {
             // SAFETY: not sound on purpose: the fault is what is tested.
             unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
         }
     }
 }
+
+/// A panic of a release build (`panic=immediate-abort`).
+fn trap() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: ends the process.
+    unsafe {
+        std::arch::asm!("ud2", options(noreturn))
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: ends the process.
+    unsafe {
+        std::arch::asm!("brk #1", options(noreturn))
+    }
+}
+
+/// The signal [`trap`] raises.
+const TRAP: i32 = if cfg!(target_arch = "x86_64") {
+    libc::SIGILL
+} else {
+    libc::SIGTRAP
+};
 
 #[expect(unconditional_recursion, reason = "overflows the stack on purpose")]
 fn overflow(from: &[u8; 1024]) -> u8 {
@@ -360,6 +386,8 @@ fn a_crash_restores() {
         ("worker", libc::SIGABRT),
         ("overflow", libc::SIGABRT),
         ("fault", libc::SIGSEGV),
+        ("trap", TRAP),
+        ("worker trap", TRAP),
     ] {
         let p = pty();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -379,6 +407,11 @@ fn a_crash_restores() {
             err.contains("overflowed its stack"),
             how == "overflow",
             "{err}"
+        );
+        assert_eq!(
+            err.matches("a bug of its own").count(),
+            usize::from(how.ends_with("trap")),
+            "{how}: {err}"
         );
     }
 }

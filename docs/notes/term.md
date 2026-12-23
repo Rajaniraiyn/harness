@@ -12,11 +12,15 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
   written by `leave_raw`, drop, the panic hook, fatal signals (SIGTERM/HUP/INT/QUIT
   if at default), SIGTSTP (if at default) and the Windows control handler
   (close/logoff/shutdown take the lease to `FATAL`; Ctrl+C/Break restore only).
+* **A panic of a release build** is one trap instruction (SIGILL on x86, SIGTRAP
+  on Arm; `panic=immediate-abort`): no panic hook, no message. The fault handler,
+  there from `Tty::open` on, gives the terminal back and says that it was a bug.
+  Debug builds say which. Windows has no such handler and keeps std's message.
 * **Unix input fd stays blocking.** `O_NONBLOCK` is a property of the open file
   description shared with the shell; reads happen only after a zero-timeout
   `poll(2)` confirmed the (possibly stale) reactor readiness.
-* **Every way out.** Also SIGABRT, and faults (SIGSEGV/BUS/ILL/FPE, on the
-  alternate stack), after which std's own handler still reports a stack
+* **Every way out.** Also SIGABRT, and faults (SIGSEGV/BUS/FPE/ILL/TRAP, on
+  the alternate stack), after which std's own handler still reports a stack
   overflow. A process in the background leaves the terminal to the shell, so
   SIGTTOU cannot stop it inside its exit handler. Restore bytes go out one per
   `POLLOUT`: on our blocking fd more could hang on a stalled terminal.
