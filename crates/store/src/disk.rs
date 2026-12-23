@@ -1,4 +1,3 @@
-use std::fmt;
 use std::io::{self, ErrorKind};
 
 /// What a file is opened for.
@@ -16,7 +15,7 @@ pub enum Access {
 /// Where the sessions are: files in folders, one level deep. [`Os`](crate::Os)
 /// is the real one. Its calls block (never for long, but for
 /// [`File::sync`]).
-pub trait Disk: Send + Sync + fmt::Debug {
+pub trait Disk: Send + Sync {
     /// The names of all folders (none if there is no place for them yet).
     ///
     /// # Errors
@@ -43,7 +42,7 @@ pub trait Disk: Send + Sync + fmt::Debug {
 
 /// An open file. One opened to be written is so by nobody else until it is
 /// dropped, or its process is gone.
-pub trait File: Send + Sync + fmt::Debug {
+pub trait File: Send + Sync {
     /// How long it is.
     ///
     /// # Errors

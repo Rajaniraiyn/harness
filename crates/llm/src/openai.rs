@@ -477,6 +477,10 @@ impl Protocol for OpenAi {
         Duration::from_mins(30)
     }
 
+    fn packs(&self) -> &'static str {
+        "zstd"
+    }
+
     fn serves(&self, model: &str) -> bool {
         let o_series = |m: &str| m.starts_with(|c: char| c.is_ascii_digit());
         model.starts_with("gpt") || model.strip_prefix('o').is_some_and(o_series)

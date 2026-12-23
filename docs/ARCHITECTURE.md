@@ -154,6 +154,15 @@ the server they are of, known by its host; the other facts also hold behind a
 gateway, where three in four of the servers that have the model grant them.
 A DeepSeek price is missing on purpose: it doubles at some hours.
 
+**Requests are compressed.** All of a conversation goes out with every request,
+and uploads are slow. From 16 KB on it is gzip for Anthropic (which refuses
+anything else) and zstd for OpenAI (which documents it), a third of the size;
+435 KB take 4 ms and 1.6 ms. The libraries are the system's: libcurl has both
+in the process already, macOS has zlib, Windows sends as it is. A server that
+is not known to take it gets plain JSON, and so does one that answers 400 or
+415. Only what is new could be compressed each time; that would save those
+milliseconds, and cost the memory of every conversation's compressed form.
+
 **The cache is the budget.** What a conversation costs is mostly how often it
 is read anew, so:
 

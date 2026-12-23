@@ -376,7 +376,7 @@ fn converse(shared: &Arc<Shared>, open: &Arc<Open>, setup: Setup) -> chat::Chat 
 fn resume(
     shared: &Arc<Shared>,
     open: &Open,
-    mut loaded: keep::Loaded,
+    loaded: keep::Loaded,
 ) -> Result<(Arc<Open>, String, session::Past), String> {
     if !shared.background && loaded.cwd != open.cwd {
         return Err(format!("that session is in {}: go on there", loaded.cwd));
@@ -393,7 +393,7 @@ fn resume(
     for event in events {
         log.push(event);
     }
-    let title = std::mem::take(&mut loaded.title);
+    let title = loaded.title.clone();
     chat.resume(loaded)?;
     let past = session::Past {
         chat,

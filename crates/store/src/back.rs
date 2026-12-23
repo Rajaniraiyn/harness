@@ -8,7 +8,6 @@ use crate::disk::{File, read_exact};
 ///
 /// Read in pieces, not mapped: mapping would be no faster and would kill the
 /// process if somebody cut the file off meanwhile (docs/notes/store.md).
-#[derive(Debug)]
 pub(crate) struct Back<'f> {
     file: &'f dyn File,
     /// Bytes to read at once.

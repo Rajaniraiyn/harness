@@ -429,6 +429,11 @@ impl Protocol for Anthropic {
         Duration::from_mins(5)
     }
 
+    fn packs(&self) -> &'static str {
+        // (Nothing else: zstd and Brotli are refused.)
+        "gzip"
+    }
+
     fn serves(&self, model: &str) -> bool {
         model.starts_with("claude")
     }

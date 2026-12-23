@@ -79,6 +79,12 @@ pub mod windows {
     pub use crate::options::windows::{Autologon, ClientOptionsExt};
 }
 
+/// `body` compressed for this `Content-Encoding` (`gzip`, `zstd`), if the OS
+/// has a library for it. Takes milliseconds for a megabyte.
+pub fn pack(body: &[u8], encoding: &str) -> Option<Vec<u8>> {
+    platform::pack(body, encoding)
+}
+
 use std::sync::Arc;
 
 use crate::altsvc::AltSvcCache;

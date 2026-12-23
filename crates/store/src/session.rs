@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{self, ErrorKind};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -20,8 +21,14 @@ const TITLE: usize = 512;
 const FIRST: u64 = 32 << 10;
 
 /// All sessions. See the crate docs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Store(Arc<dyn Disk>);
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Store")
+    }
+}
 
 /// A session on disk, as a list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,7 +328,6 @@ fn path(
 }
 
 /// A session to add to. Nobody else can while it is there.
-#[derive(Debug)]
 pub struct Session {
     id: Id,
     cwd: String,
@@ -335,6 +341,12 @@ pub struct Session {
     last: u64,
     /// And where its line starts.
     title: Option<(u64, String)>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Session {}", self.id)
+    }
 }
 
 impl Session {

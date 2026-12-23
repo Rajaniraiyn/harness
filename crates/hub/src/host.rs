@@ -86,11 +86,49 @@ impl Host for World {
     }
 }
 
-pub(crate) async fn send(client: &net::Client, request: Request) -> Result<net::Response, Error> {
-    let mut to = match request.body {
-        Some(body) => net::Request::post(request.url).body(body.into_bytes()),
-        None => net::Request::get(request.url),
+/// The least worth compressing, in bytes: the first packets of a connection
+/// take as much at once.
+const PACK: usize = 16 << 10;
+
+/// Send it, compressed if it is long and the server is known to take that:
+/// all of a conversation goes out with every request, and uploads are slow.
+pub(crate) async fn send(
+    client: &net::Client,
+    mut request: Request,
+) -> Result<net::Response, Error> {
+    let body = request
+        .body
+        .take()
+        .map(|b| bytes::Bytes::from(b.into_bytes()));
+    if let Some(body) = body.clone().filter(|b| b.len() >= PACK)
+        && !request.packs.is_empty()
+        && let Some(packed) = {
+            let packs = request.packs;
+            rt::spawn_blocking(move || net::pack(&body, packs)).await
+        }
+    {
+        let response = post(client, &request, Some(packed.into()), request.packs).await?;
+        // Something on the way may not know what to do with it.
+        if !matches!(response.status.as_u16(), 400 | 415) {
+            return Ok(response);
+        }
+    }
+    post(client, &request, body, "").await
+}
+
+async fn post(
+    client: &net::Client,
+    request: &Request,
+    body: Option<bytes::Bytes>,
+    encoding: &str,
+) -> Result<net::Response, Error> {
+    let mut to = match body {
+        Some(body) => net::Request::post(&*request.url).body(body),
+        None => net::Request::get(&*request.url),
     };
+    if !encoding.is_empty() {
+        to = to.header("content-encoding", encoding).map_err(failed)?;
+    }
     for (name, value) in &request.headers {
         // Some of them are keys, and only the protocol knows which.
         to = to.secret_header(name, value).map_err(failed)?;

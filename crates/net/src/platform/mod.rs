@@ -23,6 +23,24 @@ mod apple;
 
 mod unsupported;
 
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(kani)))]
+mod pack;
+
+/// `body` in this `Content-Encoding`, where the OS has a library for it.
+pub(crate) fn pack(body: &[u8], encoding: &str) -> Option<Vec<u8>> {
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(kani)))]
+    return match encoding {
+        "gzip" => pack::gzip(body),
+        "zstd" => pack::zstandard(body),
+        _ => None,
+    };
+    #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(kani))))]
+    {
+        let _ = (body, encoding);
+        None
+    }
+}
+
 /// The Apple backend's pure mapping, tested on every host.
 #[cfg(all(test, not(target_vendor = "apple")))]
 #[path = "apple/map.rs"]

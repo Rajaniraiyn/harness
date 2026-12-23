@@ -243,6 +243,14 @@ impl Keeper {
     }
 }
 
+/// What the model does not see any more.
+struct Old {
+    /// A turn begins with it.
+    begins: bool,
+    summary: bool,
+    message: Message,
+}
+
 /// What is found of a session.
 #[derive(Default)]
 struct Found {
@@ -250,7 +258,7 @@ struct Found {
     /// begins with each.
     log: Vec<(Origin, bool, Message)>,
     /// Some of those before, for people.
-    before: Vec<(bool, Body<'static, Message>)>,
+    before: Vec<Old>,
     /// The first of `log` is a summary.
     summed_up: bool,
     model: Option<(String, Option<String>)>,
@@ -281,32 +289,29 @@ fn read(store: &Store, id: Id) -> io::Result<Found> {
                 found.model = Some((model.into_owned(), effort.map(Cow::into_owned)));
             }
             Some(Body::Turn) => {
-                if let Some((begins, _)) = found.before.last_mut() {
-                    *begins = true;
+                if let Some(old) = found.before.last_mut() {
+                    old.begins = true;
                 } else if let Some((_, begins, _)) =
                     found.log.last_mut().filter(|_| !found.summed_up)
                 {
                     *begins = true;
                 }
             }
-            Some(Body::Message(raw)) if !found.summed_up => {
-                found.log.push((origin, false, owned(raw)?));
-            }
-            Some(Body::Summary(raw)) if !found.summed_up => {
-                found.log.push((origin, false, owned(raw)?));
-                found.summed_up = true;
-            }
-            Some(Body::Message(raw)) => {
-                size += raw.text().len();
-                // (An old one nobody can read is not worth a word.)
-                if let Ok(message) = owned(raw) {
-                    found.before.push((false, Body::Message(message)));
-                }
-            }
-            Some(Body::Summary(raw)) => {
-                size += raw.text().len();
-                if let Ok(message) = owned(raw) {
-                    found.before.push((false, Body::Summary(message)));
+            Some(body @ (Body::Message(raw) | Body::Summary(raw))) => {
+                let summary = matches!(body, Body::Summary(_));
+                if found.summed_up {
+                    size += raw.text().len();
+                    // (An old one nobody can read is not worth a word.)
+                    if let Ok(message) = owned(raw) {
+                        found.before.push(Old {
+                            begins: false,
+                            summary,
+                            message,
+                        });
+                    }
+                } else {
+                    found.log.push((origin, false, owned(raw)?));
+                    found.summed_up = summary;
                 }
             }
             _ => {}
@@ -343,8 +348,10 @@ pub(crate) struct Loaded {
     pub(crate) log: Vec<Message>,
     /// Where turns begin in it.
     pub(crate) turns: Vec<usize>,
-    /// What to show of it, and of what came before.
-    shown: Vec<(bool, Body<'static, Message>)>,
+    /// It begins with a summary.
+    summed_up: bool,
+    /// Some of what came before, for people.
+    before: Vec<Old>,
 }
 
 /// Take up session `id`. May take a while.
@@ -357,17 +364,10 @@ pub(crate) fn load(keep: &Keep, id: Id) -> io::Result<Loaded> {
     };
     let cwd = session.cwd().to_owned();
     let title = session.title().unwrap_or_default().to_owned();
-    let mut shown = found.before;
     let mut turns = Vec::new();
     let mut entries = Vec::new();
     let mut log = Vec::new();
     for (at, (entry, begins, message)) in found.log.into_iter().enumerate() {
-        let body = if at == 0 && found.summed_up {
-            Body::Summary(message.clone())
-        } else {
-            Body::Message(message.clone())
-        };
-        shown.push((begins, body));
         if begins {
             turns.push(at);
         }
@@ -388,7 +388,8 @@ pub(crate) fn load(keep: &Keep, id: Id) -> io::Result<Loaded> {
         config,
         log,
         turns,
-        shown,
+        summed_up: found.summed_up,
+        before: found.before,
     })
 }
 
@@ -411,15 +412,19 @@ fn text(part: &Part) -> Option<&str> {
 
 impl Loaded {
     /// What viewers would have seen, about. `title`: what a call is about.
-    pub(crate) fn events(&mut self, title: impl Fn(&str, &str) -> String) -> Vec<Event> {
+    pub(crate) fn events(&self, title: impl Fn(&str, &str) -> String) -> Vec<Event> {
         let mut replay = Replay {
             events: Vec::new(),
             turn: None,
             input: 0,
             ended: true,
         };
-        for (begins, body) in std::mem::take(&mut self.shown) {
-            replay.entry(begins, &body, &title);
+        for old in &self.before {
+            replay.entry(old.begins, old.summary, &old.message, &title);
+        }
+        for (at, message) in self.log.iter().enumerate() {
+            let begins = self.turns.binary_search(&at).is_ok();
+            replay.entry(begins, at == 0 && self.summed_up, message, &title);
         }
         replay.over();
         replay.events
@@ -447,14 +452,12 @@ impl Replay {
     fn entry(
         &mut self,
         begins: bool,
-        body: &Body<'_, Message>,
+        summary: bool,
+        message: &Message,
         title: &impl Fn(&str, &str) -> String,
     ) {
-        match body {
-            Body::Summary(message) => {
-                let Message::User(parts) = message else {
-                    return;
-                };
+        match message {
+            Message::User(parts) if summary => {
                 let (from, to) = (self.input, parts.iter().map(size).sum::<usize>() as u64 / 4);
                 if from > 0 {
                     let usage = proto::Usage::default();
@@ -469,7 +472,7 @@ impl Replay {
                 }
                 self.said(texts(message).skip(1), false);
             }
-            Body::Message(message @ Message::User(_)) => {
+            Message::User(_) => {
                 // (After a note of the loop it goes on.)
                 if begins || self.ended && texts(message).next().is_some() {
                     self.over();
@@ -477,9 +480,9 @@ impl Replay {
                 self.said(texts(message), begins);
             }
             // The end of a turn whose beginning is too long ago.
-            Body::Message(_) if self.turn.is_none() => {}
-            Body::Message(Message::Assistant(reply)) => self.reply(reply, title),
-            Body::Message(Message::Tools(results)) => {
+            _ if self.turn.is_none() => {}
+            Message::Assistant(reply) => self.reply(reply, title),
+            Message::Tools(results) => {
                 for (nth, result) in (0..).zip(&results[..]) {
                     let text: String = result.content.iter().filter_map(text).collect();
                     let error = result.is_error;

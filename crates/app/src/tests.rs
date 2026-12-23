@@ -45,6 +45,8 @@ struct Server {
     window: u64,
     /// How often it was asked for them.
     listed: AtomicUsize,
+    /// Sizes of the compressed requests, which it refuses.
+    packed: Mutex<Vec<usize>>,
 }
 
 impl Server {
@@ -84,6 +86,12 @@ impl Transport for Server {
         }
         let key = if claude { "x-api-key" } else { "authorization" };
         let key = req.headers.get(key).and_then(|v| v.to_str()).unwrap_or("");
+        if req.headers.get("content-encoding").is_some() {
+            let size = req.body.as_deref().map_or(0, <[u8]>::len);
+            self.packed.lock().unwrap().push(size);
+            answer(415, "no");
+            return Ok(());
+        }
         let body = std::str::from_utf8(req.body.as_deref().unwrap_or_default()).unwrap();
         let asked = testing::asked(body).unwrap();
         let echo = asked.users.last().cloned().unwrap_or_default();
@@ -849,6 +857,32 @@ fn a_fork_of_a_summary_goes_on_from_disk() {
     for want in ["> first", "one", "compacted", "> second", "> third"] {
         assert!(r.has(want), "{want}: {:?}", r.lines());
     }
+}
+
+/// Long requests go out compressed, and again as they are where something
+/// on the way does not take that.
+#[test]
+fn long_requests_are_compressed() {
+    let mut config = config();
+    for p in &mut config.providers {
+        Arc::make_mut(p).packs = "gzip";
+    }
+    let server = Server::with(["one", "two"].map(text));
+    let long = format!("{}\r", "all work and no play ".repeat(2_000));
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, "short\r")
+        .bytes(Duration::from_secs(1), long.as_bytes())
+        .bytes(Duration::from_secs(5), b"\x04");
+    let r = session(3, term, Arc::default(), &server, config);
+    assert!(r.has("two"), "{:?}", r.lines());
+    assert_eq!(server.asked.lock().unwrap().len(), 2);
+    let packed = server.packed.lock().unwrap();
+    // (Unless the OS has no such library.)
+    assert!(
+        packed.len() <= 1 && packed.iter().all(|&n| n < 10_000),
+        "{packed:?}"
+    );
+    assert!(!cfg!(target_os = "linux") || packed.len() == 1);
 }
 
 /// The conversation goes on, and the user hears that it is not saved.

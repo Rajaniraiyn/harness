@@ -47,6 +47,12 @@ pub trait Protocol: fmt::Debug + Sync {
         Duration::ZERO
     }
 
+    /// How that server takes compressed requests: a `Content-Encoding`;
+    /// empty: it does not.
+    fn packs(&self) -> &'static str {
+        ""
+    }
+
     /// Whether that server takes a [`Prompt::warm`] for `model`.
     fn warms(&self, _model: &str) -> bool {
         false
@@ -95,6 +101,8 @@ pub struct Provider {
     /// It takes prompts that are only to be kept there ([`Prompt::warm`]),
     /// if the model does.
     pub warms: bool,
+    /// How it takes compressed requests ([`Request::packs`]).
+    pub packs: &'static str,
 }
 
 impl fmt::Debug for Provider {
@@ -117,6 +125,8 @@ pub struct Request {
     pub headers: Vec<(&'static str, String)>,
     /// The body of a `POST`; `None` for a `GET`.
     pub body: Option<String>,
+    /// The `Content-Encoding` the server also takes the body in; empty: none.
+    pub packs: &'static str,
 }
 
 impl fmt::Debug for Request {
@@ -320,6 +330,7 @@ impl Provider {
             name: protocol.name().to_owned(),
             keeps: first_party.then(|| protocol.keeps()),
             warms: first_party,
+            packs: if first_party { protocol.packs() } else { "" },
             base: url,
             key: key.to_owned(),
             bearer: false,
@@ -433,6 +444,7 @@ impl Provider {
         Request {
             url: alloc::format!("{}{path}", self.base),
             headers,
+            packs: self.packs,
             body,
         }
     }

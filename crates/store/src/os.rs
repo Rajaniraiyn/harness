@@ -80,7 +80,6 @@ impl Disk for Os {
     }
 }
 
-#[derive(Debug)]
 struct Open {
     file: fs::File,
     /// The folder of a new file, which must be synced too, once.
