@@ -51,7 +51,7 @@ structure below is what changes.
         └ llm   value → delta + universal reply            one `Protocol` per provider
            └ agent   replies, retries, tool calls → next request     no I/O, no clock
               └ hub      sessions, each one ordered log of events
-                 ⇅ proto     one JSON object a line, any byte stream
+                 ⇅ proto     fields by position, any byte stream
                  app      events → lines, input → requests
                  └ src/      environment, shell tool, wiring
 ```
@@ -285,7 +285,7 @@ What sits at which layer:
 | `altsvc` | parse/serialize round-trip, merge commutative | ✓ | ✓ | |
 | `rt` | task state word; lane consumer counts (inductive: any number of consumers); alarm window and leeway; batch share | | loom, exhaustive lane model | the one place with real concurrency |
 | `net` types | status codes, URL authority, id table | ✓ | | `http` crate as oracle |
-| `proto` | lines cut anywhere, nothing lost | ✓ both ways | ✓ | |
+| `proto` | a stream cut anywhere, nothing lost; one way to write a message | ✓ both ways | ✓ | |
 | `hub`, `ipc` | — | | ✓ many front ends that come, go, stall and lag | the lock between two hubs: a test with threads |
 | `net` backends | — | | sim via the same `Transport` trait | FFI: reviewed, smoke-tested on each OS |
 

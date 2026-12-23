@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 
 use os::Conn;
 
+use crate::wire::{Wire, read, written};
 use crate::{Ask, Event, Link, Open, Tell, Var, pipe};
 
 /// A stream that hands over a few bytes at a time and is often not ready.
@@ -100,8 +101,7 @@ fn prop_total(bytes: &[u8]) {
     drop(a);
     let mut link = Link::new(Box::new(b));
     while let Poll::Ready(Ok(Some(ask))) = link.poll_next::<Ask>(&mut cx) {
-        let again = json::encode(&ask);
-        assert_eq!(json::decode::<Ask>(&again), Ok(ask));
+        assert_eq!(read(&written(&ask)).as_ref(), Some(&ask));
     }
 }
 
@@ -117,24 +117,70 @@ fn total() {
     bolero::check!().for_each(prop_total);
 }
 
+/// Every message there can be is read as it was written, and no part of it
+/// is one.
+fn prop_same<T: Wire + PartialEq + std::fmt::Debug>(message: &T) {
+    let bytes = written(message);
+    assert_eq!(read(&bytes).as_ref(), Some(message));
+    let step = bytes.len() / 64 + 1;
+    for end in (0..bytes.len()).step_by(step) {
+        assert_eq!(read::<T>(&bytes[..end]), None, "cut at {end}");
+    }
+}
+
 #[test]
-fn messages_are_plain_json() {
-    let tell = Tell::Event {
-        event: Event::Output {
-            nth: 1,
-            text: "a\nb".into(),
-        },
-    };
-    let text = r#"{"tell":"event","event":{"type":"output","nth":1,"text":"a\nb"}}"#;
-    assert_eq!(json::encode(&tell), text);
-    let Tell::Event { event } = &tell else {
-        unreachable!()
-    };
-    assert_eq!(crate::event_line(event), text);
-    assert_eq!(json::decode(text), Ok(tell));
-    assert_eq!(json::encode(&Ask::Unsay), r#"{"ask":"unsay"}"#);
-    let leave = json::encode(&Ask::Leave { ask: true });
-    assert_eq!(leave, r#"{"ask":"leave","ask":true}"#);
+fn asks_are_read_as_written() {
+    bolero::check!().with_type::<Ask>().for_each(prop_same);
+}
+
+#[test]
+fn tells_are_read_as_written() {
+    bolero::check!().with_type::<Tell>().for_each(|tell| {
+        prop_same(tell);
+        if let Tell::Event { event } = tell {
+            assert_eq!(crate::event_message(event), written(tell));
+        }
+    });
+}
+
+/// There is one way to write a message: what can be read is written the same.
+#[test]
+fn messages_are_written_one_way() {
+    bolero::check!().for_each(|bytes| {
+        if let Some(tell) = read::<Tell>(bytes) {
+            assert_eq!(written(&tell), bytes);
+        }
+        if let Some(ask) = read::<Ask>(bytes) {
+            assert_eq!(written(&ask), bytes);
+        }
+    });
+}
+
+/// It is what it says and little else: no names.
+#[test]
+fn a_message_is_its_fields() {
+    let event = Event::Text { text: "hi".into() };
+    assert_eq!(
+        crate::event_message(&event),
+        [11, 1, 2, 0, 0, 0, 0, 0, 0, 0, b'h', b'i']
+    );
+    assert_eq!(written(&Ask::Leave { ask: true }), [9, 1]);
+}
+
+/// A length nobody could mean is refused at once, not waited or made room for.
+#[test]
+fn a_huge_length_is_an_error() {
+    let (mut a, b) = pipe();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(a.poll_write(&mut cx, &[0xff; 4]).is_ready());
+    let mut link = Link::new(Box::new(b));
+    assert!(matches!(
+        link.poll_next::<Ask>(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    let mut many = vec![7];
+    u64::MAX.put(&mut many);
+    assert_eq!(read::<Tell>(&many), None);
 }
 
 #[test]

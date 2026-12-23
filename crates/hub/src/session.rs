@@ -219,7 +219,7 @@ impl Session {
             model: self.chat.model(),
         });
         for event in self.log.iter().filter(|_| from.is_none()) {
-            link.send_line(&proto::event_line(event));
+            link.send_written(&proto::event_message(event));
         }
         self.viewers.push(viewer);
     }
@@ -896,18 +896,18 @@ impl Session {
     /// The log goes on.
     fn tell(&mut self, event: Event) {
         if !self.viewers.is_empty() {
-            self.send_line(&proto::event_line(&event));
+            self.send_written(&proto::event_message(&event));
         }
         self.log.push(event);
     }
 
     fn send(&mut self, tell: &Tell) {
-        self.send_line(&json::encode(tell));
+        self.send_written(&proto::written(tell));
     }
 
-    fn send_line(&mut self, line: &str) {
+    fn send_written(&mut self, message: &[u8]) {
         for v in &mut self.viewers {
-            v.link.send_line(line);
+            v.link.send_written(message);
         }
     }
 }

@@ -6,7 +6,7 @@ doc disagree, this file wins (it records deliberate changes).
 
 ```
 pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
-  text ── graphemes, width
+  text ── graphemes, width: one table, made ahead of time          (no deps)
   ansi ── control sequences as values → bytes, `Size`                      (no deps)
   vt ──── bytes / console records → vt::Input                      (dep: ansi, memchr)
   edit ── buffer, tokens, undo, kill ring, history, menu, keymap   (dep: text, vt)
@@ -18,7 +18,7 @@ pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
   llm ─── universal messages ⇄ each provider's protocol            (dep: json, sse)
   agent ─ conversation, retries, tools; `Turn` drives it on a `Host`  (dep: llm)
   os ──── capability traits: Terminal, Fs, Env, Conn, Listener     (dep: vt)
-  proto ─ front end ⇄ hub: `Ask`, `Tell`, `Event`, `Link`          (dep: json, os)
+  proto ─ front end ⇄ hub: `Ask`, `Tell`, `Event`, `Link`          (dep: os)
 async glue (no OS calls of its own; time and tasks via rt)
   hub ─── sessions, models, tools, commands, `@` search, history   (dep: agent, proto, find, edit, net, rt)
   app ─── the terminal front end: prompt, keys, looks              (dep: proto, edit, paint, vt, rt)
@@ -106,7 +106,7 @@ NetError. Deliberate changes:
 * Bytes in, bytes out: framing is `sse`'s, encoding `json`'s, so a body or a
   WebSocket message can feed either.
 
-* Backends: Linux libcurl (dlopen), Apple NSURLSession, Windows **WinHTTP only**
+* Backends: Linux libcurl (`dlopen`, by libc: `platform/dl.rs`), Apple NSURLSession, Windows **WinHTTP only**
   (no Winsock/QUIC stack); elsewhere `Unsupported`.
 * The backend contract is a public trait, so the simulator can plug in:
 
@@ -204,8 +204,11 @@ same bonuses and tie-breaks. Finding the repository is `hub::discover`.
 
 ## proto
 
-One JSON object a line, both ways, over any `os::Conn`. `VERSION` counts every
-change of the format; the hub's socket has it in its name, so two builds that
+Messages by position (`Wire`): both ends are this program, so there are no names
+in them, nothing to escape and nothing to look up, and a field or variant left
+out does not compile. Each comes behind its length, over any `os::Conn`. A front
+end in another language needs something in between that speaks for it. `VERSION`
+counts every change of the format; the hub's socket has it in its name, so two builds that
 differ do not meet. `Link` buffers both directions; `pipe()` is a connection
 inside the process.
 

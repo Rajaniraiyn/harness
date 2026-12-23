@@ -1,8 +1,8 @@
 //! What a front end (a terminal, later a GUI) and the hub say to each
 //! other, and how it goes over a byte stream (pure).
 //!
-//! One JSON object a line each way, so anything that can open the stream can
-//! take part. A front end sends [`Ask`]s, [`Ask::Open`] first; the hub sends
+//! Both ends are the same program, so a message is its fields and nothing
+//! else ([`Wire`]). A front end sends [`Ask`]s, [`Ask::Open`] first; the hub sends
 //! [`Tell`]s. A session is one ordered log of [`Event`]s: whoever attaches
 //! gets the log so far and then what is added to it, so all who watch a
 //! session see the same.
@@ -15,6 +15,7 @@
 
 mod link;
 mod pipe;
+mod wire;
 pub mod words;
 
 #[cfg(test)]
@@ -22,15 +23,16 @@ mod verify;
 
 pub use link::Link;
 pub use pipe::{Pipe, pipe};
+pub use wire::{Wire, written};
 
 use std::fmt;
 use std::num::ParseIntError;
 use std::str::FromStr;
 
-use json::{Decode, Encode};
+use wire::wire;
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Who said what no viewer did: a tool, about something it left running.
 pub const NOBODY: u64 = 0;
@@ -40,6 +42,7 @@ pub const EARLIER: u64 = u64::MAX;
 
 /// A session's number: no viewer's, and no count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "a number with a name")]
 pub struct SessionId(pub u64);
 
@@ -57,20 +60,19 @@ impl FromStr for SessionId {
     }
 }
 
-impl Encode for SessionId {
-    fn encode(&self, w: &mut json::Writer) {
-        self.0.encode(w);
+impl Wire for SessionId {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
     }
-}
 
-impl<'a> Decode<'a> for SessionId {
-    fn decode(r: &mut json::Reader<'a>) -> Result<Self, json::Error> {
-        u64::decode(r).map(Self)
+    fn take(from: &mut &[u8]) -> Option<Self> {
+        u64::take(from).map(Self)
     }
 }
 
 /// An environment variable.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Var {
     /// Its name.
@@ -79,8 +81,11 @@ pub struct Var {
     pub value: String,
 }
 
+wire!(struct Var { name, value });
+
 /// Where and as what a session runs.
-#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Open {
     /// Its working directory.
@@ -88,6 +93,8 @@ pub struct Open {
     /// Its environment: what the tools run with, keys included.
     pub env: Vec<Var>,
 }
+
+wire!(struct Open { cwd, env });
 
 /// (Not the values: there are keys among them.)
 impl std::fmt::Debug for Open {
@@ -100,8 +107,8 @@ impl std::fmt::Debug for Open {
 }
 
 /// What a front end asks for.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[json(tag = "ask")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_enums, reason = "the hub answers all of it")]
 pub enum Ask {
     /// A new session. Always first; answered by [`Tell::Opened`], or by a
@@ -163,8 +170,22 @@ pub enum Ask {
     },
 }
 
+wire!(enum Ask as AskTag {
+    Open { open },
+    Enter { text },
+    Unsay {},
+    Cancel {},
+    Answer { nth, value },
+    Suggest { nth, text, at },
+    Took { value },
+    History {},
+    Warm {},
+    Leave { ask }
+});
+
 /// Something to choose.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Choice {
     /// What choosing it means: the answer, or the text to insert. (One that
@@ -181,6 +202,8 @@ pub struct Choice {
     /// Shown in place of the inserted text, which stays in one piece.
     pub token: Option<String>,
 }
+
+wire!(struct Choice { value, label, detail, marks, detail_marks, token });
 
 impl Choice {
     /// `label`, which means `value`.
@@ -201,7 +224,8 @@ impl Choice {
 }
 
 /// Something the user is to decide.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Question {
     /// What it is about: the name of the command it completes, or [`SURE`].
@@ -220,12 +244,15 @@ pub struct Question {
     pub more: bool,
 }
 
+wire!(struct Question { about, prompt, hint, choices, now, free, more });
+
 /// [`Question::about`] whether to do what was asked for. The first choice
 /// is yes.
 pub const SURE: &str = "sure";
 
 /// Who answers, and how.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Model {
     /// `provider/id`; nothing without a model.
@@ -233,6 +260,8 @@ pub struct Model {
     /// How hard it thinks, if that is set.
     pub effort: Option<String>,
 }
+
+wire!(struct Model { name, effort });
 
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -248,7 +277,8 @@ impl fmt::Display for Model {
 }
 
 /// Token counts, over all requests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Usage {
     /// Input tokens, cached ones included.
@@ -263,9 +293,11 @@ pub struct Usage {
     pub more: bool,
 }
 
+wire!(struct Usage { input, cached, output, cost, more });
+
 /// What the hub says.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[json(tag = "tell")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_enums, reason = "front ends show all of it")]
 pub enum Tell {
     /// You watch this session. Its model and its log follow.
@@ -351,9 +383,24 @@ pub enum Tell {
     },
 }
 
+wire!(enum Tell as TellTag {
+    Opened { session, viewer, note, from },
+    Model { model },
+    State { seen, busy, waits },
+    Ran { text },
+    Note { text, failed },
+    Help { commands },
+    Question { nth, question },
+    Suggestions { nth, start, choices },
+    History { lines },
+    Unsaid { texts },
+    Bye { background },
+    Event { event }
+});
+
 /// An entry of a session's log.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[json(tag = "type")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(bolero::TypeGenerator))]
 #[expect(clippy::exhaustive_enums, reason = "front ends show all of it")]
 pub enum Event {
     /// A user said this, and the model hears it: a turn begins, or goes on
@@ -452,14 +499,30 @@ pub enum Event {
     },
 }
 
-/// [`Tell::Event`] with an `event` that stays where it is, encoded.
-pub fn event_line(event: &Event) -> String {
-    #[derive(Encode)]
-    #[json(tag = "tell", name = "event")]
-    struct Borrowed<'a> {
-        event: &'a Event,
-    }
-    json::encode(&Borrowed { event })
+wire!(enum Event as EventTag {
+    Said { by, text },
+    Text { text },
+    Thinking { text },
+    Calling { name },
+    Started { nth, title },
+    Output { nth, text },
+    Finished { nth, error },
+    Retrying { wait, error },
+    Done { error, usage },
+    Cancelled { usage },
+    Compacting { idle },
+    Shortening {},
+    Compacted { from, to },
+    Rewound { by, text },
+    Cleared {},
+    Unsaved { error }
+});
+
+/// [`Tell::Event`] with an `event` that stays where it is, written.
+pub fn event_message(event: &Event) -> Vec<u8> {
+    let mut out = vec![TellTag::Event as u8];
+    event.put(&mut out);
+    out
 }
 
 impl Event {
