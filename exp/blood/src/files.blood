@@ -1,0 +1,403 @@
+/// `@path` mentions: the files and folders git knows of, read from `.git/index`.
+///
+/// Nothing is read before the first `@`. Each new one looks whether git wrote the index anew.
+namespace harness.files
+
+// ── the index ───────────────────────────────────────────────────────────────
+
+const MAX_INDEX: u64 = 268_435_456
+const MAX_PATH: u64 = 4096
+/// Paths of version 4 share their start with the one before: real ones a few times over, but
+/// never this much.
+const MAX_GROWTH: u64 = 16
+
+pub enum BadIndex { BadIndex }
+
+/// Files under `prefix`, which is left out, in the order of their bytes, each with a `\0` behind
+/// it. `id`: the bytes of an object's name.
+pub fn read_index(all: [u8], id: u64, prefix: str) -> str fails { BadIndex } {
+    if all.len() < 12 + id || all.len() > MAX_INDEX { return fail .BadIndex }
+    // (What is at the end is a checksum.)
+    let end = all.len() - id
+    let version = std.bytes.load_u32_be(all, 4)
+    if !std.bytes.starts_with(all, "DIRC") || version < 2 || version > 4 { return fail .BadIndex }
+    let start: [u8] = prefix
+    let out = std.bytes.Bytes.new()
+    let last: (u64, u64) = (0, 0)
+    let name = std.bytes.Bytes.new()
+    let at: u64 = 12
+    for _ in 0..std.bytes.load_u32_be(all, 8) {
+        // Times and owners, the object's name, flags, maybe more flags, the path.
+        let p = at + 40 + id
+        if p + 5 > end { return fail .BadIndex }
+        let folder = std.bytes.load_u32_be(all, at + 24) & 0xf000 == 0x4000
+        let more = version > 2 && all[p] & 0x40 != 0
+        // Not in the work tree: a sparse checkout.
+        let absent = more && all[p + 2] & 0x40 != 0
+        p += if more { 4 } else { 2 }
+        let keep: u64 = 0
+        if version == 4 {
+            // How much of the path before goes.
+            let c = all[p]
+            let drop = (c & 0x7f).to_u64()
+            p += 1
+            while c & 0x80 != 0 {
+                if p >= end || drop > MAX_INDEX { return fail .BadIndex }
+                c = all[p]
+                drop = ((drop + 1) << 7) | (c & 0x7f).to_u64()
+                p += 1
+            }
+            if drop > name.len() { return fail .BadIndex }
+            keep = name.len() - drop
+        }
+        if p >= end { return fail .BadIndex }
+        let to = std.bytes.find_byte(all, p, end, 0)
+        if to == end { return fail .BadIndex }
+        name.truncate(keep)
+        name.push_bytes(all[p..to])
+        at = if version == 4 { to + 1 } else { at + ((to - at + 8) & 0xffff_ffff_ffff_fff8) }
+        if folder || absent || name.len() > MAX_PATH || !std.bytes.starts_with(name.view_of(), start) { continue }
+        let path = name.view_of()[start.len()..]
+        if path.is_empty() || !std.bytes.is_valid_utf8(path) { continue }
+        if out.len() > 0 {
+            match std.bytes.cmp(path, out.view_of()[last.0..last.1]) {
+                .Greater => {},
+                // A conflict has it more than once.
+                .Equal => continue,
+                .Less => return fail .BadIndex,
+            }
+        }
+        if out.len() + path.len() + 1 > std.num.min(all.len() * MAX_GROWTH, 0xffff_ffff) { return fail .BadIndex }
+        let from = out.len()
+        out.push_bytes(path)
+        last = (from, out.len())
+        out.push_byte(0)
+    }
+    // `link`: most of it is in another file. Lower case is what a reader has to know.
+    while at < end {
+        if at + 8 > end { return fail .BadIndex }
+        if (all[at] < 'A' || all[at] > 'Z') && !std.bytes.starts_with(all[at..], "sdir") { return fail .BadIndex }
+        at += 8 + std.bytes.load_u32_be(all, at + 4).to_u64()
+    }
+    if at != end { return fail .BadIndex }
+    let text: Option<str> = try out.into_str()
+    if move text is .Some(s) { return s }
+    fail .BadIndex
+}
+
+// ── all of them, to be searched ─────────────────────────────────────────────
+
+/// A path is the start of a file's: folders have no text of their own.
+@derive(Copy)
+struct Entry { start: u32, len: u16, base: u16 }
+
+pub struct Files {
+    priv paths: str = ""
+    priv entries: Vec<Entry> = []
+    /// Which kinds of characters each has: most need no other look.
+    priv masks: Vec<u32> = []
+}
+
+priv fn kind_of(c: u8) -> u32 {
+    let l = c | 0x20
+    if l >= 'a' && l <= 'z' { return 1 << (l - 'a').to_u32() }
+    if c >= '0' && c <= '9' { return 1 << 26 }
+    match c { '.' => 1 << 27, '/' => 1 << 28, '_' => 1 << 29, '-' => 1 << 30, _ => if c >= 0x80 { 1 << 31 } else { 0 } }
+}
+
+/// `paths` as `read_index` gives them.
+pub fn Files.new(move paths: str) -> Files {
+    let f = Files { paths: move paths }
+    let b: [u8] = f.paths
+    // The folders the path before is in: how long, and their mask.
+    let folders: Vec<(u64, u32)> = []
+    let (was, was_len): (u64, u64) = (0, 0)
+    let start: u64 = 0
+    while start < b.len() {
+        let end = std.bytes.find_byte(b, start, b.len(), 0)
+        let len = end - start
+        let shared = std.bytes.common_prefix_len(b[was..was + was_len], b[start..end])
+        while folders.len() > 0 && folders[folders.len() - 1].0 > shared { let _ = folders.try_pop() }
+        let (base, mask): (u64, u32) = if folders.len() > 0 { folders[folders.len() - 1] } else { (0, 0) }
+        for i in base..len {
+            let c = b[start + i]
+            mask = mask | kind_of(c)
+            if c == '/' {
+                f.add(start, i + 1, base, mask)
+                base = i + 1
+                folders.push((base, mask))
+            }
+        }
+        f.add(start, len, base, mask)
+        was = start
+        was_len = len
+        start = end + 1
+    }
+    f
+}
+
+priv fn Files.add(mut f: Files, start: u64, len: u64, base: u64, mask: u32) {
+    f.entries.push(Entry { start: start.to_u32(), len: len.to_u16(), base: base.to_u16() })
+    f.masks.push(mask)
+}
+
+pub fn Files.len(f: Files) -> u64 { f.entries.len() }
+fn Files.path(f: Files, i: u64) -> str { f.paths[f.entries[i].start.to_u64()..f.entries[i].start.to_u64() + f.entries[i].len.to_u64()].clone() }
+
+// ── how well one fits ───────────────────────────────────────────────────────
+
+const HIT: i64 = 16
+const RUN: i64 = 4
+/// Matched in its name, not in the folders it is in.
+const NAME: i64 = 24
+const PREFIX: i64 = 16
+const EXACT: i64 = 64
+const TAKEN: i64 = 48
+
+/// How much better a match is where a word starts.
+priv fn start_bonus(h: [u8], i: u64) -> i64 {
+    if i == 0 { return 10 }
+    let (p, c) = (h[i - 1], h[i])
+    if p == '/' { 10 } else if p == '_' || p == '-' || p == '.' || p == ' ' { 8 } else if p >= 'a' && p <= 'z' && c >= 'A' && c <= 'Z' { 7 } else if (p < '0' || p > '9') && c >= '0' && c <= '9' { 7 } else { 0 }
+}
+
+/// Capitals count only in a query that has some.
+struct Query { q: [u8], fold: bool, mask: u32 }
+
+fn Query.of(q: str) -> Query {
+    let b: [u8] = q
+    let mask: u32 = 0
+    let fold = true
+    for c in b {
+        mask = mask | kind_of(c)
+        if c >= 'A' && c <= 'Z' { fold = false }
+    }
+    Query { q: b, fold, mask }
+}
+
+fn Query.is(q: Query, j: u64, c: u8) -> bool { q.q[j] == (if q.fold { std.text.ascii_lower(c) } else { c }) }
+
+priv fn Query.starts(q: Query, h: [u8]) -> bool {
+    if h.len() < q.q.len() { return false }
+    for j in 0..q.q.len() { if !q.is(j, h[j]) { return false } }
+    true
+}
+
+/// The first place in `h[from..]` that has all of it in order, made as short as it can be.
+fn Query.place(q: Query, h: [u8], from: u64) -> Option<(u64, u64)> {
+    let j: u64 = 0
+    let i = from
+    while i < h.len() && j < q.q.len() {
+        if q.is(j, h[i]) { j += 1 }
+        i += 1
+    }
+    if j < q.q.len() { return .None }
+    let end = i
+    while j > 0 {
+        i -= 1
+        if q.is(j - 1, h[i]) { j -= 1 }
+    }
+    .Some((i, end))
+}
+
+/// The bytes that match go to `marks`, if somebody wants them.
+priv fn Query.score(q: Query, h: [u8], base: u64, mut marks: Vec<u64>, mark: bool) -> Option<i64> {
+    let score: i64 = 0
+    let place = q.place(h, base)
+    if place is .None { place = q.place(h, 0) } else { score = NAME }
+    let .Some((from, end)) = place else { return .None }
+    let j: u64 = 0
+    // Behind a match, in a gap, or neither.
+    let (hit, gap) = (false, false)
+    for i in from..end {
+        if j < q.q.len() && q.is(j, h[i]) {
+            let b = start_bonus(h, i)
+            score += HIT + (if j == 0 { 2 * b } else if hit && b < RUN { RUN } else { b })
+            j += 1
+            hit = true
+            gap = false
+            if mark { marks.push(i) }
+        } else {
+            score -= if gap { 1 } else { 3 }
+            hit = false
+            gap = true
+        }
+    }
+    let name = h[base..]
+    if q.starts(name) {
+        // All of it, but for a `/` or an extension.
+        let next: u8 = if name.len() > q.q.len() { name[q.q.len()] } else { '/' }
+        score += if next == '/' || next == '.' { EXACT } else { PREFIX }
+    }
+    .Some(score)
+}
+
+@derive(Copy)
+struct Hit { score: i64, len: u16, id: u32 }
+
+priv fn better(a: Hit, b: Hit) -> bool {
+    if a.score != b.score { a.score > b.score } else if a.len != b.len { a.len < b.len } else { a.id < b.id }
+}
+
+pub struct Match { pub path: str, pub marks: Vec<u64> }
+
+/// The best ones, best first; one of `taken` is more likely wanted again. For nothing, what is at the top; behind a `/`, only what is in there.
+pub fn Files.search(f: Files, query: str, taken: Vec<str>, limit: u64) -> Vec<Match> {
+    if query.is_empty() {
+        let top: Vec<Match> = []
+        for i in 0..f.entries.len() {
+            if f.entries[i].base == 0 {
+                if top.len() == limit { break }
+                top.push(Match { path: f.path(i), marks: [] })
+            }
+        }
+        return top
+    }
+    let q = Query.of(query)
+    let within = query.ends_with("/")
+    let best: Vec<Hit> = []
+    let none: Vec<u64> = []
+    let bytes: [u8] = f.paths
+    for i in 0..f.masks.len() {
+        if q.mask & f.masks[i] != q.mask { continue }
+        let e = f.entries[i]
+        let h = bytes[e.start.to_u64()..e.start.to_u64() + e.len.to_u64()]
+        if within && !std.bytes.starts_with(h, q.q) { continue }
+        if q.score(h, e.base.to_u64(), mut none, false) is .Some(score) {
+            if taken.any({ t => std.bytes.starts_with(h, t) && t.len() == h.len() }) { score += TAKEN }
+            best.insert_top_k(Hit { score, len: e.len, id: i.to_u32() }, limit, { a, b => better(a, b) })
+        }
+    }
+    let out: Vec<Match> = []
+    for b in best {
+        let i = b.id.to_u64()
+        let marks: Vec<u64> = []
+        let _ = q.score(f.path(i), f.entries[i].base.to_u64(), mut marks, true)
+        out.push(Match { path: f.path(i), marks: move marks })
+    }
+    out
+}
+
+// ── mentions ────────────────────────────────────────────────────────────────
+
+/// The one the cursor is in, at the end of `before`: where its `@` is, what of it is there, and
+/// whether it is quoted. A word starts with it; without a quote it ends at a space.
+pub fn mention(before: str) -> Option<(u64, str, bool)> {
+    let last: Option<u64> = .None
+    for at in 0..before.len() {
+        if before.byte(at) != '@' { continue }
+        let p: u8 = if at == 0 { ' ' } else { before.byte(at - 1) }
+        if !(p == ' ' || p == '\n' || p == '\t' || p == '(' || p == '[' || p == '{' || p == '\'') { continue }
+        // The first open quote goes up to the cursor.
+        if at + 1 < before.len() && before.byte(at + 1) == '"' && std.text.find_byte_in(before, at + 2, before.len(), '"') == before.len() {
+            return .Some((at, before[at + 2..].clone(), true))
+        }
+        last = .Some(at)
+    }
+    let .Some(at) = last else { return .None }
+    for i in at + 1..before.len() {
+        let c = before.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || (c == '"' && i == at + 1) { return .None }
+    }
+    .Some((at, before[at + 1..].clone(), false))
+}
+
+/// What a match puts into the text: a folder is left open, to go on in it.
+priv fn suggestion(m: Match, quoted: bool) -> harness.edit.Suggestion {
+    let quote = if quoted || m.path.contains(" ") { "\"" } else { "" }
+    let folder = m.path.ends_with("/")
+    let base = if folder { m.path.len() - 1 } else { m.path.len() }
+    let bare = base
+    while base > 0 && m.path.byte(base - 1) != '/' { base -= 1 }
+    harness.edit.Suggestion {
+        insert: if folder { "@$quote${m.path}" } else { "@$quote${m.path}$quote " }, label: m.path[base..].clone(), detail: m.path[..base].clone(),
+        label_marks: [p - base for p in m.marks if p >= base], detail_marks: [p for p in m.marks if p < base],
+        token: .Some("@${m.path[base..bare]}"),
+    }
+}
+
+const LIMIT: u64 = 50
+
+pub struct Mentions {
+    priv cwd: str
+    priv files: Option<Files> = .None
+    priv index: str = ""
+    priv prefix: str = ""
+    priv id: u64 = 20
+    /// The size and time of the index that was read.
+    priv stamp: Option<(u64, i64)> = .None
+    priv taken: Vec<str> = []
+    priv looked: bool = false
+    /// The mention it was looked at for.
+    priv checked: Option<u64> = .None
+}
+
+pub fn Mentions.new(cwd: str) -> Mentions { Mentions { cwd: cwd.clone() } }
+
+/// For the mention the cursor is in, if it is in one.
+pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harness.edit.Suggestion>)> needs { std.sys.Fs } {
+    let .Some((at, query, quoted)) = mention(before) else {
+        m.checked = .None
+        return .None
+    };
+    if m.checked != .Some(at) && (query.is_empty() || m.files is .None) {
+        m.checked = .Some(at)
+        m.load()
+    }
+    let .Some(f) = m.files else { return .None };
+    .Some((at, [suggestion(x, quoted) for x in f.search(query, m.taken, LIMIT) if !x.path.contains("\"")]))
+}
+
+/// `insert` was taken: it is more likely the next time.
+pub fn Mentions.taken(mut m: Mentions, insert: str) {
+    let path = insert.trim_end().replace("\"", "")
+    if !path.starts_with("@") || path.ends_with("/") { return }
+    if m.taken.len() == 32 { let _ = m.taken.try_remove(0) }
+    m.taken.push(path[1..].clone())
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    move text ?? ""
+}
+priv fn from(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
+
+/// Goes up to the folder that has a `.git`.
+priv fn Mentions.discover(mut m: Mentions) needs { std.sys.Fs } {
+    m.looked = true
+    let root = m.cwd.clone()
+    loop {
+        let git = "$root/.git"
+        if (try std.sys.Fs.stat(git)) is .Ok(st) {
+            if !(st.kind is .Dir) {
+                // A work tree of its own, or a submodule: the file has where it is.
+                let text = text_of(git)
+                if !text.starts_with("gitdir:") { return }
+                git = from(root, text[7..].trim())
+            }
+            let shared = text_of("$git/commondir").trim()
+            let config = text_of("${if shared.is_empty() { git } else { from(git, shared) }}/config").lower().replace(" ", "").replace("\t", "")
+            if config.contains("objectformat=sha256") { m.id = 32 }
+            m.index = "$git/index"
+            if m.cwd.len() > root.len() { m.prefix = "${m.cwd[root.len() + 1..]}/" }
+            return
+        }
+        let .Some(cut) = std.bytes.rfind_byte(root, '/') else { return }
+        root = root[..cut].clone()
+    }
+}
+
+/// Reads the index, unless it is the one that was read before. What was there stays when it is
+/// no good.
+priv fn Mentions.load(mut m: Mentions) needs { std.sys.Fs } {
+    if !m.looked { m.discover() }
+    if m.index.is_empty() { return }
+    let .Ok(st) = try std.sys.Fs.stat(m.index) else { return }
+    let stamp = (st.len, st.modified.ns)
+    if m.stamp == .Some(stamp) { return }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(m.index, MAX_INDEX) else { return }
+    if (try read_index(bytes.view_of(), m.id, m.prefix)) is .Ok(paths) {
+        m.files = .Some(Files.new(move paths))
+        m.stamp = .Some(stamp)
+    }
+}
