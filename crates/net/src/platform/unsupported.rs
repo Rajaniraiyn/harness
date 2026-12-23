@@ -1,4 +1,4 @@
-//! The transport of targets without a backend (Android for now).
+//! The transport of targets without a backend (proofs, for now).
 
 use crate::NetError;
 use crate::transport::{ChunkSender, Prepared, Transport};

@@ -29,10 +29,12 @@ pub(crate) fn gzip(body: &[u8]) -> Vec<u8> {
     const LEVEL: u8 = 1;
     /// Deflate; no name, no time, made on whatever.
     const HEADER: [u8; 10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF];
-    let packed = miniz_oxide::deflate::compress_to_vec(body, LEVEL);
+    let mut packed = miniz_oxide::deflate::compress_to_vec(body, LEVEL);
     // (The length is counted modulo 2³².)
     let end = [crc32(body), body.len() as u32].map(u32::to_le_bytes);
-    [&HEADER[..], &packed, end.as_flattened()].concat()
+    packed.splice(..0, HEADER);
+    packed.extend(end.as_flattened());
+    packed
 }
 
 #[cfg(test)]

@@ -94,7 +94,7 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
 ## qos
 
 Reference §3. Same API (`Qos` classes, per-thread apply, OS mappings), plus
-`spawn` (Linux, Android): every worker thread starts through it, with signals
+`spawn` (Linux): every worker thread starts through it, with signals
 sent to the process blocked, so they reach only the main thread, which owns
 the terminal.
 
@@ -102,13 +102,15 @@ the terminal.
 
 References: [net-core.md](reference/net-core.md), [net-backends.md](reference/net-backends.md).
 Client, ClientOptions, Request, Response, BodyStream, WsConnection/WsMessage,
-NetError, per-OS ext traits. Deliberate changes:
+NetError. Deliberate changes:
 
+* One set of options for every OS. Left out, as nobody set them: a preferred
+  HTTP version, what a network may cost, accepting certificates unseen.
 * Bytes in, bytes out: framing is `sse`'s, encoding `json`'s, so a body or a
   WebSocket message can feed either.
 
 * Backends: Linux libcurl (dlopen), Apple NSURLSession, Windows **WinHTTP only**
-  (no Winsock/QUIC stack), Android out of scope for now (`Unsupported`).
+  (no Winsock/QUIC stack); elsewhere `Unsupported`.
 * The backend contract is a public trait, so the simulator can plug in:
 
 ```rust
@@ -206,12 +208,13 @@ same bonuses and tie-breaks. Finding the repository is `hub::discover`.
 ## proto
 
 One JSON object a line, both ways, over any `os::Conn`. `VERSION` counts every
-change of the format. `Link` buffers both directions; `pipe()` is a connection
+change of the format; the hub's socket has it in its name, so two builds that
+differ do not meet. `Link` buffers both directions; `pipe()` is a connection
 inside the process.
 
 | A front end asks | and is told |
 |---|---|
-| `Open` (version, directory, environment), first | `Opened`, then the log so far as `Event`s and what follows |
+| `Open` (directory, environment), first | `Opened`, then the log so far as `Event`s and what follows |
 | `Enter`: a line the user entered, a message or a `/` command | `Event`s, `Ran`, `Note`, `Help`, or a `Question` |
 | `Answer`: a choice's value, or none | what the command would have been told |
 | `Suggest`: a text and where the cursor is; `Took`: what was picked | `Suggestions`: what fits there |
@@ -249,8 +252,10 @@ last 4 MB.
 ## ipc
 
 `connect(dir, version, argument)` finds the hub or starts one, `inherit(dir,
-version)` is the hub's side; what differs between Unix and Windows is in `sys`. The directory must be the user's alone (0700), or it is
-refused: keys go through the socket.
+version)` is the hub's side; what differs between Unix and Windows is in `sys`.
+The directory must be the user's alone (0700), or it is refused: keys go
+through the socket. `keep_files` has no new process inherit a file (one system
+call on Linux).
 
 ## store
 

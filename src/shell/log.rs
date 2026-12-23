@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 pub(super) const KEEP: usize = 16 << 10;
 /// The most a file takes.
 const MOST: usize = 64 << 20;
-/// Files older than this go when a new one is made.
+/// Files older than this go, now and then when a new one is made.
 const OLD: Duration = Duration::from_hours(7 * 24);
 /// Bytes of output that go with the news of a command's end.
 const LAST: usize = 2 << 10;
@@ -186,7 +186,7 @@ pub(super) fn script(dir: &Path, script: &str) -> Option<PathBuf> {
     reason = "real files, with real times, are what this is about"
 )]
 fn create(dir: &Path) -> io::Result<(PathBuf, File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut maker = DirBuilder::new();
     maker.recursive(true);
     let mut options = OpenOptions::new();
@@ -203,18 +203,20 @@ fn create(dir: &Path) -> io::Result<(PathBuf, File)> {
     #[cfg(unix)]
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let now = SystemTime::now();
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let changed = entry.metadata().and_then(|m| m.modified());
-        if changed.is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > OLD)) {
-            let _ = std::fs::remove_file(entry.path());
+    let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+    if nth.is_multiple_of(64) {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let changed = entry.metadata().and_then(|m| m.modified());
+            if changed.is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > OLD)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
     let seconds = now.duration_since(SystemTime::UNIX_EPOCH);
     let path = dir.join(format!(
-        "{}-{}-{}.txt",
+        "{}-{}-{nth}.txt",
         seconds.unwrap_or_default().as_secs(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        std::process::id()
     ));
     let file = options.open(&path)?;
     Ok((path, file))

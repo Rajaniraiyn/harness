@@ -39,7 +39,6 @@ fn meta(m: &std::fs::Metadata) -> Meta {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos()),
         is_dir: m.is_dir(),
-        is_file: m.is_file(),
     }
 }
 
@@ -128,7 +127,7 @@ mod tests {
             fs.write_atomic(&file, b"second".to_vec()).await.unwrap();
             assert_eq!(fs.read(&file).await.unwrap(), b"second");
             let m = fs.metadata(&file).await.unwrap();
-            assert!(m.is_file && !m.is_dir);
+            assert!(!m.is_dir);
             assert_eq!(m.len, 6);
             assert!(m.modified_ns.is_some());
             assert!(fs.metadata(&dir).await.unwrap().is_dir);

@@ -8,7 +8,7 @@
 //! illegal instruction, and the fault handler says what can be said. A background process leaves the terminal alone.
 //!
 //! Signals reach the session on its own thread, so a restore interrupts
-//! drawing and never mixes with it: on Linux and Android every other thread
+//! drawing and never mixes with it: on Linux every other thread
 //! is started by `qos::spawn`, which blocks them. (Elsewhere GCD and the OS
 //! stacks start theirs, and a signal may land on one: the lease then keeps
 //! the restores apart, but not a frame being drawn.)

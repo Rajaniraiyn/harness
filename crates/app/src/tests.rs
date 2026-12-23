@@ -233,7 +233,6 @@ fn caps(term: ScriptTerm, hub: &Hub) -> Caps {
         env: env(),
         hub: Box::new(ours),
         open: proto::Open {
-            version: proto::VERSION,
             cwd: "/w".into(),
             env: Vec::new(),
         },

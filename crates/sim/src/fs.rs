@@ -270,13 +270,11 @@ impl os::Fs for SimFs {
                     len: bytes.len() as u64,
                     modified_ns: Some(*modified_ns),
                     is_dir: false,
-                    is_file: true,
                 }),
                 Some(Node::Dir) => Ok(Meta {
                     len: 0,
                     modified_ns: None,
                     is_dir: true,
-                    is_file: false,
                 }),
                 None => Err(not_found(path)),
             }

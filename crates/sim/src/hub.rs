@@ -90,7 +90,6 @@ impl World {
         }
         let mut link = Link::new(Box::new(ours));
         let open = Open {
-            version: proto::VERSION,
             cwd: ["/a", "/b"][rng.urange(0, 1)].to_owned(),
             env: Vec::new(),
         };

@@ -5,14 +5,14 @@
 //! curl's timer, a socket event or a wakeup. Upgraded `WebSockets`
 //! ([`super::ws`]) are polled as extra descriptors.
 
-use std::ffi::{c_int, c_long, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
 use super::ffi::{
     Api, CURL_LOCK_DATA_COOKIE, CURL_LOCK_DATA_SSL_SESSION, CURLE_ABORTED_BY_CALLBACK, CURLE_OK,
-    CURLINFO_PRIVATE, CURLMOPT_MAX_HOST_CONNECTIONS, CURLMSG_DONE, CURLPAUSE_CONT, CURLSHOPT_SHARE,
-    Easy, RawEasy, RawMulti, RawShare,
+    CURLINFO_PRIVATE, CURLMSG_DONE, CURLPAUSE_CONT, CURLSHOPT_SHARE, Easy, RawEasy, RawMulti,
+    RawShare,
 };
 use super::transfer::{Intake, NextHop, TransferBox, transfer};
 #[cfg(feature = "ws")]
@@ -124,11 +124,6 @@ impl Multi {
         // SAFETY: plain constructor.
         let raw = unsafe { (api.multi_init)() };
         let raw = NonNull::new(raw).ok_or_else(|| NetError::io("curl_multi_init failed"))?;
-        if let Some(n) = options.max_connections_per_host {
-            let n = c_long::try_from(n.get()).unwrap_or(c_long::MAX);
-            // SAFETY: CURLMOPT_MAX_HOST_CONNECTIONS takes a `long`.
-            let _ = unsafe { (api.multi_setopt)(raw.as_ptr(), CURLMOPT_MAX_HOST_CONNECTIONS, n) };
-        }
         let share = |data: &[c_int]| {
             // SAFETY: plain constructor (null on OOM).
             let share = unsafe { (api.share_init)() };

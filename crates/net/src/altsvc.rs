@@ -17,7 +17,6 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -559,16 +558,6 @@ impl AltSvcCache {
             .knows_h3(host, port, Self::now(), crate::network::current())
     }
 
-    /// `uri`'s origin serves an HTTP/3 penalty on this network.
-    pub(crate) fn h3_penalized(&self, uri: &Url) -> bool {
-        self.learns
-            && https_origin(uri).is_some_and(|(host, port)| {
-                self.lock()
-                    .table
-                    .penalized(host, port, Self::now(), crate::network::current())
-            })
-    }
-
     /// Record a response's `Alt-Svc` fields from `uri`'s origin.
     pub(crate) fn observe(&self, uri: &Url, headers: &HeaderMap) {
         if !self.learns {
@@ -600,9 +589,7 @@ impl AltSvcCache {
         let Some((host, port)) = https_origin(uri) else {
             return;
         };
-        #[cfg(windows)]
-        crate::platform::watch_network();
-        let network = crate::network::current();
+        let network = crate::network::watched();
         self.lock()
             .table
             .h3_failed(host, port, attempt, Self::now(), network);
@@ -642,11 +629,10 @@ fn load(file: &Path) -> Vec<Entry> {
     load_text(&read_store(file), rtx::now().since_origin(), unix_now())
 }
 
-/// Write-then-rename through a unique temporary file, serialized within
-/// the process; across processes the last rename wins.
+/// Write-then-rename through a temporary file of this process, which does it
+/// once at a time; across processes the last rename wins.
 fn save(file: &Path, table: &Table) -> std::io::Result<()> {
     static WRITING: Mutex<()> = Mutex::new(());
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let _writing = crate::util::lock(&WRITING);
     let (now, wall) = (rtx::now().since_origin(), unix_now());
     let h3 = table.merged_for_save(load_text(&read_store(file), now, wall));
@@ -654,8 +640,7 @@ fn save(file: &Path, table: &Table) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = file.with_extension(format!("{}-{seq}.tmp", std::process::id()));
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, file))
         .inspect_err(|_| {

@@ -83,7 +83,8 @@ The agent runs shell commands without asking and without a sandbox. A command
 that outlasts its timeout (2 minutes, or what the model says) goes on in the
 background until it ends or the session does. Output too long for the model is
 kept whole for a week, readable by you alone: in `~/.local/state/harness/output`
-on Linux, in `harness/output` in your temporary directory on macOS and Windows.
+on Linux, in `harness/output` in your temporary directory on macOS, in
+`%LOCALAPPDATA%\harness\output` on Windows.
 
 ### Many terminals, one core
 
@@ -167,7 +168,7 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run miri` | L5 undefined-behaviour check |
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
 | `mise run verify` | the everyday gate: lint, L0/L1 and the proofs, e2e, a short DST sweep |
-| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, tests included, and the pure crates for no OS at all |
+| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, tests included, with the flags of the release builds too, and the pure crates for no OS at all |
 | `mise run models` | the table of models (windows, efforts, prices) anew from [models.dev](https://models.dev); review the diff |
 
 ## Building alongside agents

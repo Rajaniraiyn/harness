@@ -101,7 +101,6 @@ fn a_place_of_its_own() {
         value: value.into(),
     };
     let place = proto::Open {
-        version: proto::VERSION,
         cwd: "/".into(),
         env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
     };

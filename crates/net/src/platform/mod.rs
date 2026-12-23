@@ -15,8 +15,6 @@ mod curl;
 mod windows;
 #[cfg(all(windows, not(kani)))]
 pub(crate) use windows::watch_network;
-#[cfg(all(windows, kani))]
-pub(crate) fn watch_network() {}
 
 #[cfg(all(target_vendor = "apple", not(kani)))]
 mod apple;

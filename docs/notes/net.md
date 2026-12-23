@@ -13,7 +13,7 @@ CRATES.md §net wins where they differ.
   backend contract (`Transport`, `WsTransport`, `ChunkSender`,
   `BodyControl`, `Prepared`), with a who-calls-what table in its docs.
 - Shell: `platform/curl` (Linux, dlopen), `platform/windows` (WinHTTP),
-  `platform/apple` (NSURLSession), `platform/unsupported` (Android and others).
+  `platform/apple` (NSURLSession), `platform/unsupported` (others).
 - `rtx.rs` re-exports the slice of `rt` used: every deadline is an
   `rt::Instant`, so it runs on virtual time under `rt::sim`.
 
@@ -34,7 +34,7 @@ CRATES.md §net wins where they differ.
   same trait.
 - `Transport::learns_alt_svc` replaces the per-platform cfg that decided
   whether the core learns HTTP/3 from `Alt-Svc`.
-- Windows: WinHTTP only (no Winsock/QUIC stack). Android: `Unsupported`.
+- Windows: WinHTTP only (no Winsock/QUIC stack).
 
 ## libcurl backend
 

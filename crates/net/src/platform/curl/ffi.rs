@@ -61,9 +61,7 @@ pub(super) const CURLOPT_LOW_SPEED_LIMIT: LongOpt = LongOpt(19);
 pub(super) const CURLOPT_LOW_SPEED_TIME: LongOpt = LongOpt(20);
 pub(super) const CURLOPT_NOBODY: LongOpt = LongOpt(44);
 pub(super) const CURLOPT_POST: LongOpt = LongOpt(47);
-pub(super) const CURLOPT_SSL_VERIFYPEER: LongOpt = LongOpt(64);
 pub(super) const CURLOPT_FORBID_REUSE: LongOpt = LongOpt(75);
-pub(super) const CURLOPT_SSL_VERIFYHOST: LongOpt = LongOpt(81);
 pub(super) const CURLOPT_HTTP_VERSION: LongOpt = LongOpt(84);
 pub(super) const CURLOPT_BUFFERSIZE: LongOpt = LongOpt(98);
 pub(super) const CURLOPT_NOSIGNAL: LongOpt = LongOpt(99);
@@ -97,7 +95,6 @@ pub(super) const CURL_ERROR_SIZE: usize = 256;
 pub(super) const CURL_PREREQFUNC_OK: c_int = 0;
 pub(super) const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
 pub(super) const CURLPAUSE_CONT: c_int = 0;
-pub(super) const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
 pub(super) const CURLMSG_DONE: c_int = 1;
 pub(super) const CURLSHOPT_SHARE: c_int = 1;
 pub(super) const CURL_LOCK_DATA_COOKIE: c_int = 2;
@@ -219,7 +216,6 @@ pub(super) struct Api {
     pub(super) multi_poll:
         unsafe extern "C" fn(RawMulti, *mut WaitFd, c_uint, c_int, *mut c_int) -> c_int,
     pub(super) multi_wakeup: unsafe extern "C" fn(RawMulti) -> c_int,
-    pub(super) multi_setopt: unsafe extern "C" fn(RawMulti, c_int, ...) -> c_int,
     pub(super) share_init: unsafe extern "C" fn() -> RawShare,
     pub(super) share_cleanup: unsafe extern "C" fn(RawShare) -> c_int,
     pub(super) share_setopt: unsafe extern "C" fn(RawShare, c_int, ...) -> c_int,
@@ -335,7 +331,6 @@ fn qualify(lib: libloading::Library) -> Result<Api, String> {
         multi_info_read: sym!(lib, c"curl_multi_info_read"),
         multi_poll,
         multi_wakeup,
-        multi_setopt: sym!(lib, c"curl_multi_setopt"),
         share_init: sym!(lib, c"curl_share_init"),
         share_cleanup: sym!(lib, c"curl_share_cleanup"),
         share_setopt: sym!(lib, c"curl_share_setopt"),

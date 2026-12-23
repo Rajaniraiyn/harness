@@ -8,7 +8,7 @@
 //! ```text
 //! <state dir>/sessions/home-u-app-1f3c…/019b4aa6bd10-9f3c2a7b.jsonl
 //!
-//! {"type":"session","version":1,"id":"019b4aa6bd10-9f3c2a7b","cwd":"/home/u/app","at":1766484000016}
+//! {"type":"session","cwd":"/home/u/app"}
 //! {"type":"title","id":1,"parent":0,"at":1766484000016,"title":"fix the build"}
 //! {"type":"message","id":2,"parent":1,"at":1766484000016,"message":{"role":"user",…}}
 //! ```
@@ -17,7 +17,7 @@
 //! to go on with a long session takes as long as with the part of it the
 //! model still sees. Nothing is kept in memory but the last entry's number.
 //!
-//! What cannot be read is passed over: a kind of entry a later version adds,
+//! What cannot be read is passed over: a kind of entry another version writes,
 //! a line the disk lost. Only what a crash left unfinished at the very end is
 //! cut off, by the next one to [open](Store::open) the session, which nobody
 //! else can meanwhile.

@@ -1,8 +1,10 @@
-//! Job objects.
+//! `PowerShell`; and job objects.
 
+use std::borrow::Cow;
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::os::windows::process::{ChildExt as _, CommandExt as _};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 
 use windows_sys::Win32::System::JobObjects::{
@@ -11,6 +13,36 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
+
+/// Bytes of a command that go in one argument: there may be 32,767
+/// characters in all, quotes twice.
+pub(super) const LONG: usize = 14 << 10;
+
+/// `PowerShell` 7 if it is there. (Its file may be a link only the system can
+/// follow.)
+#[expect(clippy::disallowed_methods, reason = "where programs are")]
+pub(super) fn program() -> &'static str {
+    let there = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join("pwsh.exe").symlink_metadata().is_ok())
+    });
+    if there { "pwsh" } else { "powershell" }
+}
+
+/// Have `command` run `script`, which is in `file` if it is a long one, and
+/// say what a shell elsewhere would.
+pub(super) fn run(command: &mut Command, script: &str, file: Option<PathBuf>) {
+    let script = file.map_or(Cow::Borrowed(script), |file| {
+        let file = file.display().to_string().replace('\'', "''");
+        format!(". ([scriptblock]::Create([IO.File]::ReadAllText('{file}')))").into()
+    });
+    // Its output is in the system's old code page otherwise.
+    let before = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}";
+    // It ends with 1 whatever the last program ended with.
+    let after = "if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }";
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("{before}\n{script}\n{after}"));
+}
 
 /// A command's job: it and all its descendants. They end when the last
 /// handle on it closes, so with this process at the latest.

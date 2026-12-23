@@ -89,8 +89,18 @@ run = [
   "cargo doc --workspace --no-deps --keep-going",
 ]
 
+# With the flags of the release builds: a target may refuse one.
+[tasks."check-targets:release"]
+extends = "nightly"
+hide = true
+run = [
+  "cargo --config .cargo/dist.toml check --release -p harness --target aarch64-apple-darwin --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc",
+  "cargo --config .cargo/dist-min.toml check --profile min -p harness --target aarch64-apple-darwin --target x86_64-pc-windows-msvc",
+]
+
 [tasks.check-targets]
 extends = "cargo"
+depends_post = ["check-targets:release"]
 description = "clippy for every OS from this host, tests included, and for no OS at all"
 run = [
   "cargo clippy -p ansi -p json -p sse -p llm -p agent -p text -p vt -p edit -p find -p paint -p screen --target x86_64-unknown-none -- -D warnings",

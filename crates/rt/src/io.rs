@@ -47,7 +47,7 @@ pub(crate) mod ready_bits {
     /// Writable (or error / hang-up).
     pub(crate) const WRITABLE: u8 = 0b10;
     /// Both directions.
-    #[cfg(any(test, target_os = "linux", target_os = "android", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) const BOTH: u8 = READABLE | WRITABLE;
 }
 

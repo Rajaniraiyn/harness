@@ -9,7 +9,8 @@ build-std-features = []
 [build]
 artifact-dir = "target/dist"
 
-[target.'cfg(all())']
+# (What it makes does not fit Windows' unwind tables.)
+[target.'cfg(not(windows))']
 rustflags = ["-Cllvm-args=-enable-machine-outliner=optimistic-pgo"]
 
 # std's hot crates, at the level of ours.

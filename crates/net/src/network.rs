@@ -13,6 +13,13 @@ pub(crate) fn current() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+/// The same, by one who is to be told when it is over.
+pub(crate) fn watched() -> u64 {
+    #[cfg(all(windows, not(kani)))]
+    crate::platform::watch_network();
+    current()
+}
+
 /// The default network may have changed.
 #[cfg_attr(
     not(any(windows, target_os = "linux", test)),

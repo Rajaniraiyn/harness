@@ -39,7 +39,7 @@ pub(crate) fn private(dir: &Path) -> io::Result<()> {
 
 /// Start `program` on its own, with `listener` as its input.
 pub(crate) fn start(program: &Path, listener: Bound, argument: &str) -> io::Result<()> {
-    keep_files()?;
+    keep_files();
     Command::new(program)
         .arg0(NAME)
         .arg(argument)
@@ -50,23 +50,33 @@ pub(crate) fn start(program: &Path, listener: Bound, argument: &str) -> io::Resu
         .map(drop)
 }
 
-/// Have no new process inherit what whoever started us left open (`3>&1` in
-/// a pipeline): the hub would hold it long after we are gone. Input, output
-/// and errors are given to each process anyway.
-pub(crate) fn keep_files() -> io::Result<()> {
-    for entry in std::fs::read_dir("/dev/fd")? {
-        let name = entry?.file_name();
-        let Some(fd) = name.to_str().and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        if fd > 2 {
-            // SAFETY: only this one call uses it. It was open just now, and
-            // if it no longer is, the call fails and nothing is changed.
-            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-            let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
-        }
+/// Have no program started from here on inherit a file of ours but input,
+/// output and errors: neither what whoever started us left open (`3>&1` in a
+/// pipeline), nor what foreign code opens, nor what macOS cannot open and
+/// mark in one step. (Only system calls: for a new process, too.)
+pub fn keep_files() {
+    /// Files looked at. (Usually there cannot be more than 1024.)
+    const MOST: u64 = 4096;
+    #[cfg(target_os = "linux")]
+    // SAFETY: it marks files; nobody relies on one of ours being inherited.
+    // (By number: glibc has a function for it only since 2.34.)
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } == 0
+    {
+        return;
     }
-    Ok(())
+    let most = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    for fd in 3..most.unwrap_or(MOST).min(MOST) {
+        // SAFETY: used by this call only, which fails if it is not open.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd as i32) };
+        let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
+    }
 }
 
 /// Take the socket this was started with, and leave the terminal.

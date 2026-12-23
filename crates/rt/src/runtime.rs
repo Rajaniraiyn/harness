@@ -425,7 +425,7 @@ impl Builder {
         self
     }
 
-    /// Max concurrent blocking jobs (Windows, Linux, Android; GCD autoscales).
+    /// Max concurrent blocking jobs (Windows, Linux; GCD autoscales).
     /// Default: 512 on Linux, the OS pool's own limit on Windows.
     #[cfg(not(target_vendor = "apple"))]
     #[must_use]
@@ -472,12 +472,12 @@ impl Builder {
 /// `available_parallelism` also reads and parses the cgroup files, which is
 /// work (and code) before the first frame.
 fn cpus() -> Option<usize> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         let set = rustix::thread::sched_getaffinity(None).ok()?;
         usize::try_from(set.count()).ok().filter(|&n| n > 0)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     {
         std::thread::available_parallelism()
             .ok()

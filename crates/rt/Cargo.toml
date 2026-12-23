@@ -20,7 +20,7 @@ qos = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 dispatch2 = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["event", "time", "rand", "thread"] }
 
 [target.'cfg(windows)'.dependencies]

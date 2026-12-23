@@ -96,8 +96,6 @@ pub struct Meta {
     pub modified_ns: Option<u128>,
     /// A directory.
     pub is_dir: bool,
-    /// A regular file.
-    pub is_file: bool,
 }
 
 /// The filesystem, as far as the core touches it.

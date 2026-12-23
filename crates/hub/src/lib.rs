@@ -369,11 +369,10 @@ impl Hub {
 async fn greet(shared: &Arc<Shared>, mut link: Link) -> Option<(Past, Viewer)> {
     let first = rt::timeout(GREETING, poll_fn(|cx| link.poll_next::<Ask>(cx))).await;
     let begun = match first {
-        Ok(Ok(Some(Ask::Open { open }))) if open.version == proto::VERSION => {
+        Ok(Ok(Some(Ask::Open { open }))) => {
             let open = Arc::new(open);
             (shared.prepare)(Arc::clone(&open)).map(|setup| (open, setup))
         }
-        Ok(Ok(Some(Ask::Open { .. }))) => Err("another version of harness is running".to_owned()),
         Ok(Ok(Some(_))) => Err("the session has to be opened first".to_owned()),
         _ => return None,
     };

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 /// |----|------|
 /// | Linux & other Unix | `$XDG_STATE_HOME` if absolute, else `~/.local/state` |
 /// | macOS | `~/Library/Application Support` |
-/// | Windows | `FOLDERID_LocalAppData` (`SHGetKnownFolderPath`) |
+/// | Windows | `%LOCALAPPDATA%` (what the shell says would load it, and half of the desktop) |
 pub fn env() -> os::Env {
     os::Env {
         cwd: std::env::current_dir().unwrap_or_default(),
@@ -23,20 +23,19 @@ pub fn env() -> os::Env {
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn state_base() -> Option<PathBuf> {
-    state_base_from(std::env::var_os("XDG_STATE_HOME"), home())
+    state_base_from(absolute("XDG_STATE_HOME"), absolute("HOME"))
 }
 
 #[cfg(target_vendor = "apple")]
 fn state_base() -> Option<PathBuf> {
-    home().map(|h| h.join("Library").join("Application Support"))
+    absolute("HOME").map(|h| h.join("Library").join("Application Support"))
 }
 
 #[cfg(windows)]
 fn state_base() -> Option<PathBuf> {
-    crate::windows::local_app_data()
+    absolute("LOCALAPPDATA")
 }
 
-/// XDG rule: a relative `XDG_STATE_HOME` is ignored.
 #[cfg_attr(
     all(not(test), any(target_vendor = "apple", windows)),
     expect(
@@ -44,23 +43,22 @@ fn state_base() -> Option<PathBuf> {
         reason = "the XDG rule is non-Apple Unix only; tested everywhere"
     )
 )]
-fn state_base_from(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
-    xdg.map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| home.map(|h| h.join(".local").join("state")))
+fn state_base_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    xdg.or_else(|| home.map(|h| h.join(".local").join("state")))
 }
 
-/// `$HOME` if absolute (an empty or relative value is no home).
-#[cfg(unix)]
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+/// The directory in this variable: an empty or relative one is none.
+fn absolute(name: &str) -> Option<PathBuf> {
+    absolute_path(std::env::var_os(name)?)
+}
+
+fn absolute_path(value: OsString) -> Option<PathBuf> {
+    Some(PathBuf::from(value)).filter(|p| p.is_absolute())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::state_base_from;
+    use super::{absolute_path, state_base_from};
     use std::path::PathBuf;
 
     #[test]
@@ -70,10 +68,8 @@ mod tests {
             state_base_from(Some("/x/state".into()), home.clone()),
             Some(PathBuf::from("/x/state"))
         );
-        assert_eq!(
-            state_base_from(Some("rel".into()), home.clone()),
-            Some(PathBuf::from("/home/u/.local/state"))
-        );
+        assert_eq!(absolute_path("rel".into()), None);
+        assert_eq!(absolute_path("".into()), None);
         assert_eq!(
             state_base_from(None, home),
             Some(PathBuf::from("/home/u/.local/state"))

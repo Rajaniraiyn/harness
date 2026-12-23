@@ -83,7 +83,6 @@ type Way = (Box<dyn os::Conn>, proto::Open);
 /// be.
 fn shared(env: &os::Env) -> Option<Way> {
     let open = proto::Open {
-        version: proto::VERSION,
         cwd: env.cwd.to_str()?.to_owned(),
         env: std::env::vars_os()
             .filter_map(|(name, value)| {
@@ -112,7 +111,6 @@ fn own(env: &os::Env, keep: bool) -> Result<Way, String> {
     let (ours, theirs) = proto::pipe();
     hub.attach(Box::new(theirs));
     let open = proto::Open {
-        version: proto::VERSION,
         cwd: env.cwd.to_string_lossy().into_owned(),
         env: Vec::new(),
     };
@@ -134,14 +132,8 @@ fn serve() -> Result<u8, String> {
     let outputs = outputs(&env);
     let hub = hub(&env, true, true, move |open| {
         let var = |name: &str| {
-            // (Any case will do on Windows, and there is but one of each.)
-            let same = |v: &&proto::Var| {
-                if cfg!(windows) {
-                    v.name.eq_ignore_ascii_case(name)
-                } else {
-                    v.name == name
-                }
-            };
+            // (Any case will do on Windows, and nobody else has two of one.)
+            let same = |v: &&proto::Var| v.name.eq_ignore_ascii_case(name);
             let found = open.env.iter().find(same);
             found.map(|v| v.value.clone())
         };
@@ -158,10 +150,10 @@ fn serve() -> Result<u8, String> {
 ///
 /// | OS | directory |
 /// |----|-----------|
-/// | macOS, Windows | `harness/output` in the user's temporary directory (private, on disk, in no backup) |
-/// | other Unix | `output` in the state directory: `/tmp` is everybody's, and often memory |
+/// | macOS | `harness/output` in the user's temporary directory (private, on disk, in no backup) |
+/// | others | `output` in the state directory: `/tmp` is everybody's, and often memory |
 fn outputs(env: &os::Env) -> Option<PathBuf> {
-    if cfg!(any(target_vendor = "apple", windows)) {
+    if cfg!(target_vendor = "apple") {
         Some(std::env::temp_dir().join("harness").join("output"))
     } else {
         env.state_dir.as_ref().map(|dir| dir.join("output"))

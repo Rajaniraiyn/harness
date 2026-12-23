@@ -1,10 +1,7 @@
 //! Linux: policy, nice and uclamp in one `sched_setattr`, plus timer slack.
-//! Android: `setpriority` bands plus timer slack (the framework owns
-//! cgroups and policies).
 //!
 //! `sched_setattr` with the uclamp fields is a raw syscall: neither libc's
-//! struct nor rustix covers it. Timer slack and `setpriority` go through
-//! rustix.
+//! struct nor rustix covers it. Timer slack goes through rustix.
 //!
 //! New threads inherit their creator's nice value, policy and timer slack.
 //! Raising priority or leaving `SCHED_IDLE` may fail with `EPERM` without
@@ -19,32 +16,25 @@ use crate::Qos;
 /// Every priority / low-power knob for one class.
 #[derive(Debug, Clone, Copy)]
 struct Knobs {
-    /// Absolute nice value (Android: `THREAD_PRIORITY_*` bands). Linux uses
-    /// it for `SCHED_OTHER` / `SCHED_BATCH`; `SCHED_IDLE` ignores it.
+    /// Absolute nice value for `SCHED_OTHER` / `SCHED_BATCH`; `SCHED_IDLE` ignores it.
     nice: i32,
     /// `PR_SET_TIMERSLACK` in ns; 0 restores the thread's inherited default.
     slack_ns: u64,
     /// Scheduler policy: `SCHED_IDLE` runs only on otherwise idle CPUs,
     /// `SCHED_BATCH` skips wakeup preemption.
-    #[cfg(target_os = "linux")]
     policy: u32,
     /// uclamp max (0..=1024): caps the frequency schedutil picks (1024 = none).
-    #[cfg(target_os = "linux")]
     util_max: u32,
 }
 
 /// `SCHED_OTHER` / `SCHED_NORMAL`.
-#[cfg(target_os = "linux")]
 const SCHED_OTHER: u32 = 0;
 /// `SCHED_BATCH`.
-#[cfg(target_os = "linux")]
 const SCHED_BATCH: u32 = 3;
 /// `SCHED_IDLE`.
-#[cfg(target_os = "linux")]
 const SCHED_IDLE: u32 = 5;
 
 const fn knobs(qos: Qos) -> Knobs {
-    #[cfg(target_os = "linux")]
     let (policy, util_max) = match qos {
         Qos::Background => (SCHED_IDLE, 256),
         Qos::Utility => (SCHED_BATCH, 1024),
@@ -60,14 +50,11 @@ const fn knobs(qos: Qos) -> Knobs {
     Knobs {
         nice,
         slack_ns,
-        #[cfg(target_os = "linux")]
         policy,
-        #[cfg(target_os = "linux")]
         util_max,
     }
 }
 
-#[cfg(target_os = "linux")]
 fn set_sched(k: Knobs) -> io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -128,13 +115,6 @@ fn set_sched(k: Knobs) -> io::Result<()> {
     attr.flags = 0;
     attr.util_max = 0;
     call(&mut attr)
-}
-
-#[cfg(target_os = "android")]
-fn set_sched(k: Knobs) -> io::Result<()> {
-    // Niceness is per thread: PRIO_PROCESS with a tid sets just this one.
-    let tid = rustix::thread::gettid();
-    Ok(rustix::process::setpriority_process(Some(tid), k.nice)?)
 }
 
 pub(crate) fn apply(_prev: Option<Qos>, qos: Qos) -> io::Result<()> {
@@ -211,7 +191,7 @@ pub fn spawn(
     started
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::{Qos, SCHED_IDLE, knobs};
 

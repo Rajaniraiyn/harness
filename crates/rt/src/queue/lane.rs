@@ -202,7 +202,7 @@ impl LaneState {
     /// refused a thread): undo its claim. If that leaves no consumer to
     /// drain the queue, the backlog is cancelled as a closed lane's would be,
     /// instead of waiting for a push that may never come.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn unstart(&self) {
         let stranded = {
             let mut q = self.lock();
@@ -272,7 +272,7 @@ impl LaneState {
     /// `wait` (which releases the lock while it waits and returns whether it
     /// timed out) until a push unparks it, and retire once the lane closes
     /// or a wait times out with nothing queued.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn run_thread<'a, S: Submit>(
         lane: &'a Arc<S>,
         mut wait: impl FnMut(MutexGuard<'a, Queue>) -> (MutexGuard<'a, Queue>, bool),

@@ -1,6 +1,5 @@
 //! Pure `NSURLSession` mappings: `NSError` codes → [`NetError`], request
-//! headers → `setValue:forHTTPHeaderField:` fields, [`qos::Qos`] → network
-//! service type. Nothing here touches Objective-C, so the tests run on every
+//! headers → `setValue:forHTTPHeaderField:` fields. Nothing here touches Objective-C, so the tests run on every
 //! host.
 
 #![cfg(any(target_vendor = "apple", test))]
@@ -50,26 +49,6 @@ pub(crate) fn ns_url_error(code: isize, desc: impl FnOnce() -> String) -> NetErr
         // `NetworkConnectionLost`, `DataNotAllowed`.
         -1009 | -1004 | -1005 | -1020 => NetError::Connect(desc()),
         _ => NetError::backend("NSURLErrorDomain", code as i64, desc()),
-    }
-}
-
-/// `NSURLRequestNetworkServiceType` for a client's [`qos::Qos`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ServiceType {
-    /// `NSURLNetworkServiceTypeDefault` (left unset on the request).
-    Default,
-    /// `NSURLNetworkServiceTypeBackground`: LEDBAT-style yielding.
-    Background,
-    /// `NSURLNetworkServiceTypeResponsiveData`: the user is waiting.
-    ResponsiveData,
-}
-
-/// The service type that expresses `qos`.
-pub(crate) const fn service_type(qos: qos::Qos) -> ServiceType {
-    match qos {
-        qos::Qos::Background => ServiceType::Background,
-        qos::Qos::UserInitiated | qos::Qos::UserInteractive => ServiceType::ResponsiveData,
-        qos::Qos::Utility | qos::Qos::Default => ServiceType::Default,
     }
 }
 
@@ -193,21 +172,6 @@ mod tests {
             NetError::backend("NSError", -9806, "d")
         );
         assert_eq!(ns_error(Domain::Url, -999, desc), NetError::Cancelled);
-    }
-
-    #[test]
-    fn service_types() {
-        assert_eq!(service_type(qos::Qos::Background), ServiceType::Background);
-        assert_eq!(service_type(qos::Qos::Utility), ServiceType::Default);
-        assert_eq!(service_type(qos::Qos::Default), ServiceType::Default);
-        assert_eq!(
-            service_type(qos::Qos::UserInitiated),
-            ServiceType::ResponsiveData
-        );
-        assert_eq!(
-            service_type(qos::Qos::UserInteractive),
-            ServiceType::ResponsiveData
-        );
     }
 
     fn fields(headers: &HeaderMap) -> Result<Vec<(String, String)>, NetError> {

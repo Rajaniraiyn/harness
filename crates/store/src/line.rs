@@ -7,10 +7,6 @@ use std::time::Duration;
 
 use json::{Decode, Encode, Raw, Reader, Writer};
 
-/// Changes when an older version could not make sense of a file. (New kinds
-/// of entries and members are no such change.)
-pub(crate) const VERSION: u64 = 1;
-
 /// A session's name: when it began, and chance. Sorts by time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Id {
@@ -94,10 +90,7 @@ pub struct Origin {
 #[derive(Debug, Encode, Decode)]
 #[json(tag = "type", name = "session")]
 pub(crate) struct Header<'a> {
-    pub(crate) version: u64,
-    pub(crate) id: Id,
     pub(crate) cwd: Cow<'a, str>,
-    pub(crate) at: u64,
     pub(crate) from: Option<Origin>,
 }
 

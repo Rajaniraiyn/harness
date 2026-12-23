@@ -1,15 +1,28 @@
-//! Process groups.
+//! `bash`, else `sh`; and process groups.
 
 use std::io;
-use std::os::fd::BorrowedFd;
 use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use rustix::io::FdFlags;
-use rustix::process::{self, Pid, Resource, Signal, WaitId, WaitIdOptions};
+use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
 
-/// Files looked at to be closed. (Usually there cannot be more than 1024.)
-const FILES: u64 = 4096;
+/// Bytes of a command that go in one argument: Linux takes 128 KB.
+pub(super) const LONG: usize = 120 << 10;
+
+pub(super) fn program() -> &'static str {
+    let bash = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"];
+    let there = |p: &&str| Path::new(p).exists();
+    if bash.iter().any(there) { "bash" } else { "sh" }
+}
+
+/// Have `command` run `script`, which is in `file` if it is a long one.
+pub(super) fn run(command: &mut Command, script: &str, file: Option<PathBuf>) {
+    match file {
+        Some(file) => command.arg(file),
+        None => command.arg("-c").arg(script),
+    };
+}
 
 /// A command's session: what it started and did not leave its group.
 #[derive(Debug)]
@@ -89,17 +102,10 @@ impl Drop for Group {
     }
 }
 
-/// In a new process: a session of its own, and none of our files. They are
-/// opened to be closed on `exec`, but foreign code opens some too, and macOS
-/// cannot do both in one step.
+/// In a new process: a session of its own, and none of our files.
 fn alone() -> io::Result<()> {
     process::setsid()?;
-    let most = process::getrlimit(Resource::Nofile).current;
-    for fd in 3..most.unwrap_or(FILES).min(FILES) {
-        // SAFETY: used by this call only, which fails if it is not open.
-        let fd = unsafe { BorrowedFd::borrow_raw(fd as i32) };
-        let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
-    }
+    ipc::keep_files();
     Ok(())
 }
 

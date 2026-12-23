@@ -7,8 +7,6 @@ use std::fmt;
 use crate::http::{HeaderMap, Method};
 use crate::url::Url;
 
-use crate::options::HttpVersionPref;
-
 /// `version_num` (`0xXXYYZZ`) at which each libcurl capability used appeared.
 pub(crate) mod since {
     /// Floor: `curl_multi_poll` (7.66) and `curl_multi_wakeup` (7.68).
@@ -47,7 +45,6 @@ pub(crate) const CURL_VERSION_BROTLI: c_int = 1 << 23;
 pub(crate) const CURL_VERSION_HTTP3: c_int = 1 << 25;
 pub(crate) const CURL_VERSION_ZSTD: c_int = 1 << 26;
 pub(crate) const CURL_HTTP_VERSION_NONE: c_long = 0;
-pub(crate) const CURL_HTTP_VERSION_1_1: c_long = 2;
 pub(crate) const CURL_HTTP_VERSION_2TLS: c_long = 4;
 pub(crate) const CURL_HTTP_VERSION_3: c_long = 30;
 pub(crate) const CURLE_NOT_BUILT_IN: c_int = 4;
@@ -71,18 +68,11 @@ pub(crate) fn refusal(version: u32, features: c_int) -> Option<String> {
 /// `CURLOPT_HTTP_VERSION` for a request. `CURL_HTTP_VERSION_3` = h3 raced
 /// against TCP with fallback (curl ≥ 7.88; https only), on a new
 /// connection only. `h3_for`: the request's URL when the core asks for h3.
-pub(crate) fn http_version(
-    pref: HttpVersionPref,
-    h3_for: Option<&Url>,
-    version: u32,
-    features: c_int,
-) -> c_long {
+pub(crate) fn http_version(h3_for: Option<&Url>, version: u32, features: c_int) -> c_long {
     let h3 = h3_for.is_some_and(|uri| uri.scheme() == "https")
         && version >= since::H3_FALLBACK
         && features & CURL_VERSION_HTTP3 != 0;
-    if pref == HttpVersionPref::Http1 {
-        CURL_HTTP_VERSION_1_1
-    } else if h3 {
+    if h3 {
         CURL_HTTP_VERSION_3
     } else if features & CURL_VERSION_HTTP2 != 0 {
         CURL_HTTP_VERSION_2TLS
@@ -167,9 +157,7 @@ mod tests {
         const NEW: u32 = since::H3_FALLBACK;
         let https: Url = "https://example.com/".parse().expect("url");
         let http: Url = "http://example.com/".parse().expect("url");
-        let v = |h3_for, version, features| {
-            http_version(HttpVersionPref::Auto, h3_for, version, features)
-        };
+        let v = http_version;
         assert_eq!(v(Some(&https), NEW, ALL), CURL_HTTP_VERSION_3);
         assert_eq!(v(Some(&https), NEW - 1, ALL), CURL_HTTP_VERSION_2TLS);
         assert_eq!(v(Some(&http), NEW, ALL), CURL_HTTP_VERSION_2TLS);
@@ -179,10 +167,6 @@ mod tests {
             CURL_HTTP_VERSION_2TLS
         );
         assert_eq!(v(None, NEW, 0), CURL_HTTP_VERSION_NONE);
-        assert_eq!(
-            http_version(HttpVersionPref::Http1, Some(&https), NEW, ALL),
-            CURL_HTTP_VERSION_1_1
-        );
     }
 
     #[test]

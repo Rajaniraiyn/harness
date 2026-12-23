@@ -57,27 +57,13 @@ mod dst;
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use exchange::BodyStream;
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
-pub use options::{
-    ClientOptions, ConstrainedNetworks, CookiePolicy, HttpVersionPref, RequestOptions,
-};
+pub use options::{ClientOptions, CookiePolicy, RequestOptions};
 pub use policy::{CustomProxy, ProxyOptions, ProxyScheme, ProxyUrl, Redirects, Timeouts};
 pub use request::Request;
 pub use response::Response;
 pub use url::Url;
 #[cfg(feature = "ws")]
 pub use ws::{WsConnection, WsMessage};
-
-/// Apple-only API: the `NSURLSession` options with no portable counterpart.
-#[cfg(target_vendor = "apple")]
-pub mod apple {
-    pub use crate::options::apple::ClientOptionsExt;
-}
-
-/// Windows-only API: the options with no portable counterpart.
-#[cfg(windows)]
-pub mod windows {
-    pub use crate::options::windows::{Autologon, ClientOptionsExt};
-}
 
 /// `body` compressed for this `Content-Encoding` (`gzip`, `zstd`), if the OS
 /// has a library for it. Takes milliseconds for a megabyte.
@@ -244,14 +230,9 @@ impl Client {
         }
         let body =
             body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
-        let h3 = match opts.http_version {
-            HttpVersionPref::Http3 => !inner.alt_svc.h3_penalized(&url),
-            HttpVersionPref::Auto => inner.alt_svc.knows_h3(&url),
-            _ => false,
-        };
+        let h3 = inner.alt_svc.knows_h3(&url);
         Ok(Prepared {
-            decompress: opts.decompress
-                && !headers.contains_key(crate::http::header::ACCEPT_ENCODING),
+            decompress: !headers.contains_key(crate::http::header::ACCEPT_ENCODING),
             method,
             url,
             headers,

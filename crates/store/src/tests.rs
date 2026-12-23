@@ -79,7 +79,7 @@ fn conversation(store: &Store, id: Id, entry: Option<u64>) -> Vec<String> {
     said
 }
 
-/// What is on disk today has to be read by every later version.
+/// What is on disk, to the byte.
 #[test]
 fn format() {
     let disk = Memory::default();
@@ -113,7 +113,7 @@ fn format() {
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
     assert_eq!(
         text(&one.2),
-        r#"{"type":"session","version":1,"id":"019b4aa6bd10-00000007","cwd":"/home/u/a-b","at":1766484000016}
+        r#"{"type":"session","cwd":"/home/u/a-b"}
 {"type":"title","id":1,"parent":0,"at":1766484000016,"title":"a \"b\""}
 {"type":"model","id":2,"parent":1,"at":1766484000016,"model":"anthropic/claude-opus-5-6","effort":"high"}
 {"type":"message","id":3,"parent":2,"at":1766484000016,"message":{"role":"user","content":[{"type":"text","text":"hi\nthere"}]}}
@@ -124,7 +124,7 @@ fn format() {
     );
     assert_eq!(
         text(&two.2),
-        r#"{"type":"session","version":1,"id":"019b4aa6bd10-00000008","cwd":"/home/u/a/b","at":1766484000016,"from":{"session":"019b4aa6bd10-00000007","entry":3}}
+        r#"{"type":"session","cwd":"/home/u/a/b","from":{"session":"019b4aa6bd10-00000007","entry":3}}
 "#
     );
     assert_eq!(conversation(&store, id, None), [""; 0]);
@@ -302,20 +302,6 @@ fn unknown_and_damaged() {
         kinds,
         [(6, true), (5, true), (3, true), (2, false), (1, true)]
     );
-}
-
-#[test]
-fn newer_version() {
-    let disk = Memory::default();
-    let store = Store::new(Arc::new(disk.clone()));
-    let id = store.create(NOW, 1, "/p", None).unwrap().id();
-    let (folder, name, bytes) = disk.files().remove(0);
-    let text = String::from_utf8(bytes).unwrap();
-    let newer = text.replace("\"version\":1", "\"version\":2,\"with\":[]");
-    disk.put(&folder, &name, newer.into());
-    let error = store.open(id).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert_eq!(store.recent(None, 9).unwrap(), []);
 }
 
 /// One reads and writes, others only read; also from another process, and

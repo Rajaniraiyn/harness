@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::core::w;
 
-use super::logic::{self, ConnectivityHint, GateState};
+use super::logic::{self, GateState};
 use crate::error::NetError;
 use crate::util::{append_header_line, try_append_header_bytes};
 
@@ -589,22 +589,6 @@ pub(super) unsafe fn read_data(h: Hinternet, dst: *mut u8, len: u32) -> Result<(
         // SAFETY: the caller's contract; the count arrives with READ_COMPLETE.
         None => pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len, ptr::null_mut()) }),
     }
-}
-
-type ConnectivityHintFn = unsafe extern "system" fn(*mut ConnectivityHint) -> u32;
-
-/// `GetNetworkConnectivityHint` (Windows 10 2004+): the OS's cached view of
-/// the preferred interface, ~1 µs and no I/O. `None` when unavailable.
-pub(super) fn connectivity_hint() -> Option<ConnectivityHint> {
-    static API: OnceLock<Option<ConnectivityHintFn>> = OnceLock::new();
-    let f = (*API.get_or_init(|| {
-        let p = system_export(w!("iphlpapi.dll"), c"GetNetworkConnectivityHint");
-        // SAFETY: the export has exactly this documented signature (netioapi.h).
-        unsafe { std::mem::transmute::<FARPROC, Option<ConnectivityHintFn>>(p) }
-    }))?;
-    let mut hint = ConnectivityHint::default();
-    // SAFETY: valid out-pointer to the documented struct layout.
-    (unsafe { f(&raw mut hint) } == 0).then_some(hint)
 }
 
 /// `MIB_NOTIFICATION_TYPE` (netioapi.h): an address appeared.

@@ -8,7 +8,7 @@ use json::Encode;
 
 use crate::back::Back;
 use crate::disk::{Access, Disk, File, read_exact};
-use crate::line::{self, Body, Entry, Header, Id, Origin, VERSION};
+use crate::line::{self, Body, Entry, Header, Id, Origin};
 
 /// Bytes read at once when more follow.
 const PIECE: usize = 64 << 10;
@@ -71,10 +71,6 @@ fn header(file: &dyn File, size: u64) -> io::Result<Header<'static>> {
     let text = str::from_utf8(&first[..end]).ok();
     let header: Option<Header<'_>> = text.and_then(|t| json::decode(t).ok());
     let header = header.ok_or_else(|| bad("not a session"))?;
-    if header.version > VERSION {
-        let why = "the session is from a newer version";
-        return Err(io::Error::new(ErrorKind::Unsupported, why));
-    }
     Ok(Header {
         cwd: header.cwd.into_owned().into(),
         ..header
@@ -150,10 +146,7 @@ impl Store {
     ) -> io::Result<Session> {
         let id = Id::new(now, random);
         let header = Header {
-            version: VERSION,
-            id,
             cwd: cwd.into(),
-            at: line::millis(now),
             from,
         };
         let mut first = json::encode(&header);
@@ -181,8 +174,7 @@ impl Store {
     /// # Errors
     /// [`ErrorKind::ResourceBusy`]: somebody, maybe in another process, has it
     /// open; [`ErrorKind::NotFound`]; [`ErrorKind::InvalidData`]: that is no
-    /// session; [`ErrorKind::Unsupported`]: it is from a newer version; or
-    /// the disk's.
+    /// session; or the disk's.
     pub fn open(&self, id: Id) -> io::Result<Session> {
         let file = self.find(id, Access::Write)?;
         let mut size = file.size()?;

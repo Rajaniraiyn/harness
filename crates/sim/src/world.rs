@@ -187,7 +187,6 @@ pub fn run_session(session: &Session, record: bool) -> Report {
         env,
         hub: conn(ours, "front"),
         open: proto::Open {
-            version: proto::VERSION,
             cwd: session.cwd.to_owned(),
             env: Vec::new(),
         },

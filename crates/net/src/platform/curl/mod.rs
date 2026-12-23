@@ -94,9 +94,10 @@ impl Curl {
     fn spawn_reactor(&self, api: &'static ffi::Api) -> Result<Running, NetError> {
         // Owns the multi: freed even if the thread never starts.
         let (reactor, handle) = Reactor::new(api, Arc::clone(&self.options))?;
-        let qos = self.options.network_qos;
-        let thread =
-            qos::spawn("net-curl", REACTOR_STACK, qos, || reactor.run()).map_err(NetError::from)?;
+        let thread = qos::spawn("net-curl", REACTOR_STACK, qos::Qos::Default, || {
+            reactor.run();
+        });
+        let thread = thread.map_err(NetError::from)?;
         Ok(Running { handle, thread })
     }
 }

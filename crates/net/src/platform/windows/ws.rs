@@ -36,7 +36,6 @@ use windows_sys::Win32::Networking::WinHttp as wh;
 use super::ffi::{self, Gate, Hinternet};
 use super::{Opened, Session, Strip, open_request};
 use crate::error::{NetError, TimeoutPhase};
-use crate::options::ClientOptions;
 use crate::rtx;
 use crate::transport::{BoxFuture, Prepared, WsTransport};
 use crate::util::oneshot;
@@ -170,13 +169,12 @@ fn raw(payload: &Bytes) -> (*const c_void, u32) {
 /// Upgrade `req` (a `ws(s)` URL; the method is always `GET`).
 pub(super) async fn connect(
     session: &Arc<Session>,
-    options: &ClientOptions,
     mut req: Prepared,
 ) -> Result<WinHttpWebSocket, NetError> {
     req.method = crate::http::Method::GET;
     // The upgrade is a plain HTTP/1.1 exchange: no QUIC, no body decoding.
     (req.h3, req.decompress) = (false, false);
-    let opened = open_request(session, &req, options)?;
+    let opened = open_request(session, &req)?;
     let h = opened.request.raw();
     ffi::set_flag_option(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET)?;
     // Keep the upgrade off HTTP/2 (best effort; WinHTTP has no RFC 8441).

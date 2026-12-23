@@ -362,7 +362,7 @@ pub(super) fn transfer(
         e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every coding curl supports
     }
     let h3_for = req.h3.then_some(&req.url);
-    let version = gate::http_version(options.http_version, h3_for, api.version_num, api.features);
+    let version = gate::http_version(h3_for, api.version_num, api.features);
     e.long(CURLOPT_HTTP_VERSION, version)?;
     if matches!(version, CURL_HTTP_VERSION_2TLS | CURL_HTTP_VERSION_3) {
         e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
@@ -387,10 +387,6 @@ pub(super) fn transfer(
 
 /// Options shared by HTTP transfers and WebSocket upgrades.
 pub(super) fn common(options: &ClientOptions, e: &Easy, req: &Prepared) -> Result<(), NetError> {
-    if options.accept_invalid_certs {
-        e.long(ffi::CURLOPT_SSL_VERIFYPEER, 0)?;
-        e.long(ffi::CURLOPT_SSL_VERIFYHOST, 0)?;
-    }
     e.set_proxy(&options.proxy, &req.url)?;
     if req.use_cookies {
         // Empty COOKIEFILE enables the in-memory cookie engine.

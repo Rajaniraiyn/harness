@@ -116,7 +116,7 @@ impl Crew {
 
     /// A submitted consumer did not start. `true`: nobody is left to drain
     /// the queue.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", test))]
     #[cfg_attr(verus_only, verus_spec(r =>
         requires old(self).valid(), old(self).submitted() > 0,
         ensures final(self).valid(), r == (final(self).live() == final(self).blocked()),
@@ -163,7 +163,7 @@ impl Crew {
     }
 
     /// A draining thread parks.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", test))]
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).valid(), old(self).draining() > 0,
         ensures final(self).valid(),
@@ -175,7 +175,7 @@ impl Crew {
     /// A parked thread woke (unparked, timed out or spuriously). An unpark
     /// is consumed by whichever wakes first; one left over beyond the
     /// threads still parked found nobody to wake.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", test))]
     #[cfg_attr(verus_only, verus_spec(
         requires old(self).valid(), old(self).parked() > 0,
         ensures final(self).valid(), final(self).submitted() == old(self).submitted(),

@@ -8,10 +8,8 @@
 //! queue. Dropping the last client calls `finishTasksAndInvalidate`: bodies
 //! and `WebSockets` still open keep their tasks, whose own drops cancel them.
 //!
-//! `CFNetwork` has no public switch to disable HTTP/2, so
-//! [`HttpVersionPref::Http1`] fails [`Session::open`]; HTTP/3 comes from
-//! `CFNetwork`'s own Alt-Svc discovery (or `assumesHTTP3Capable` under
-//! `Http3`), so the core learns nothing here.
+//! HTTP/3 comes from `CFNetwork`'s own Alt-Svc discovery, so the core learns
+//! nothing here.
 
 mod bridge;
 mod delegate;
@@ -28,18 +26,17 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, Message};
 use objc2_foundation::{
     NSArray, NSDictionary, NSMutableDictionary, NSMutableURLRequest, NSNumber, NSOperationQueue,
-    NSQualityOfService, NSString, NSURLRequestCachePolicy, NSURLRequestNetworkServiceType,
-    NSURLSession, NSURLSessionConfiguration, ns_string,
+    NSQualityOfService, NSString, NSURLRequestCachePolicy, NSURLSession, NSURLSessionConfiguration,
+    ns_string,
 };
 
 use self::bridge::{nsdata_from_bytes, nsstring, nsurl};
 use self::delegate::{Hop, PendingHttp, SessionDelegate, TaskControl, sensitive_names};
-use self::map::ServiceType;
 #[cfg(feature = "ws")]
 use self::ws::WebSocket;
 use crate::error::NetError;
 use crate::exchange::{BodyControl, ChunkSender};
-use crate::options::{ClientOptions, HttpVersionPref};
+use crate::options::ClientOptions;
 use crate::policy::ProxyOptions;
 #[cfg(feature = "ws")]
 use crate::transport::{BoxFuture, WsTransport};
@@ -93,14 +90,9 @@ impl Session {
     /// Check `options` against what `NSURLSession` can do (no session yet).
     ///
     /// # Errors
-    /// [`NetError::Unsupported`] for HTTP/1-only or an `https://` proxy
+    /// [`NetError::Unsupported`] for an `https://` proxy
     /// (the connection dictionary's `HTTPSProxy` speaks plaintext CONNECT).
     pub(crate) fn open(options: &Arc<ClientOptions>) -> Result<Self, NetError> {
-        if options.http_version == HttpVersionPref::Http1 {
-            return Err(NetError::Unsupported(
-                "HttpVersionPref::Http1: NSURLSession cannot disable HTTP/2",
-            ));
-        }
         if options.proxy.wants_tls_proxy() {
             return Err(NetError::Unsupported("https:// proxies on NSURLSession"));
         }
@@ -123,7 +115,7 @@ impl Session {
         let inner = self.inner()?;
         autoreleasepool(|_| {
             let body = req.body.take();
-            let ns_req = self.url_request(&req, body)?;
+            let ns_req = Self::url_request(&req, body)?;
             let task = inner.session.dataTaskWithRequest(&ns_req);
             let control = Arc::new(TaskControl {
                 task,
@@ -156,7 +148,7 @@ impl Session {
     fn start_ws(&self, req: &Prepared) -> Result<(WebSocket, oneshot::Receiver<()>), NetError> {
         let inner = self.inner()?;
         autoreleasepool(|_| {
-            let ns_req = self.url_request(req, None)?;
+            let ns_req = Self::url_request(req, None)?;
             let task = inner.session.webSocketTaskWithRequest(&ns_req);
             // The core's cap (NSURLSession's default is 1 MiB).
             task.setMaximumMessageSize(isize::try_from(req.max_ws_message).unwrap_or(isize::MAX));
@@ -173,7 +165,6 @@ impl Session {
 
     /// `req` as an `NSMutableURLRequest`.
     fn url_request(
-        &self,
         req: &Prepared,
         body: Option<Bytes>,
     ) -> Result<Retained<NSMutableURLRequest>, NetError> {
@@ -185,15 +176,6 @@ impl Session {
         }
         if !req.use_cookies {
             ns_req.setHTTPShouldHandleCookies(false);
-        }
-        match map::service_type(self.options.network_qos) {
-            ServiceType::Default => {}
-            ServiceType::Background => ns_req.setNetworkServiceType(
-                NSURLRequestNetworkServiceType::NetworkServiceTypeBackground,
-            ),
-            ServiceType::ResponsiveData => ns_req.setNetworkServiceType(
-                NSURLRequestNetworkServiceType::NetworkServiceTypeResponsiveData,
-            ),
         }
         if req.h3 {
             ns_req.setAssumesHTTP3Capable(true);
@@ -248,25 +230,10 @@ fn method_string(method: &Method) -> Retained<NSString> {
 
 /// A configured session over a fresh delegate and serial queue.
 fn open_session(options: &ClientOptions) -> Inner {
-    let config = if options.url_cache {
-        NSURLSessionConfiguration::defaultSessionConfiguration()
-    } else {
-        let c = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-        c.setURLCache(None);
-        c.setRequestCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
-        c
-    };
+    let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+    config.setURLCache(None);
+    config.setRequestCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
     config.setHTTPShouldSetCookies(options.use_cookies);
-    if let Some(n) = options.max_connections_per_host {
-        config.setHTTPMaximumConnectionsPerHost(isize::try_from(n.get()).unwrap_or(isize::MAX));
-    }
-    config.setWaitsForConnectivity(options.waits_for_connectivity);
-    // No `discretionary`: Apple ignores it outside background sessions, so
-    // `Qos::Background` is the service type plus the queue's QoS.
-    config.setAllowsCellularAccess(options.allows_cellular);
-    let access = options.network_access();
-    config.setAllowsExpensiveNetworkAccess(access.expensive);
-    config.setAllowsConstrainedNetworkAccess(access.constrained);
     config
         .setTimeoutIntervalForRequest(options.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
     config.setTimeoutIntervalForResource(UNLIMITED);
@@ -276,11 +243,10 @@ fn open_session(options: &ClientOptions) -> Inner {
     // Serial: in-order `didReceiveData:` per task.
     queue.setMaxConcurrentOperationCount(1);
     queue.setName(Some(ns_string!("net.nsurlsession")));
-    queue.setQualityOfService(NSQualityOfService(
-        options.network_qos.to_ns_quality_of_service(),
-    ));
+    // (A queue of one's own is in the background otherwise.)
+    queue.setQualityOfService(NSQualityOfService::Default);
 
-    let delegate = SessionDelegate::new(options.accept_invalid_certs);
+    let delegate = SessionDelegate::new();
     // SAFETY: a valid configuration, delegate and queue; the session
     // retains all three.
     let session = unsafe {

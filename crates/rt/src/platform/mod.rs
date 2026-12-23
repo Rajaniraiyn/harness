@@ -77,9 +77,9 @@ pub(crate) mod apple;
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::{OsIo, OsScheduler, OsTimer, OwnedIo, RawIo};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub(crate) use linux::{OsIo, OsScheduler, OsTimer, OwnedIo, RawIo};
 
 #[cfg(windows)]
@@ -87,10 +87,5 @@ pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{OsIo, OsScheduler, OsTimer, OwnedIo, RawIo};
 
-#[cfg(not(any(
-    target_vendor = "apple",
-    windows,
-    target_os = "linux",
-    target_os = "android"
-)))]
-compile_error!("rt: unsupported target (need Apple, Windows, Linux or Android)");
+#[cfg(not(any(target_vendor = "apple", windows, target_os = "linux")))]
+compile_error!("rt: unsupported target (need Apple, Windows or Linux)");

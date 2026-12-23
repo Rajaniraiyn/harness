@@ -231,7 +231,6 @@ impl MemFs {
                 len: b.len() as u64,
                 modified_ns: Some(*t),
                 is_dir: false,
-                is_file: true,
             });
         }
         if files.keys().any(|k| k.starts_with(path)) {
@@ -239,7 +238,6 @@ impl MemFs {
                 len: 0,
                 modified_ns: None,
                 is_dir: true,
-                is_file: false,
             });
         }
         Err(io::ErrorKind::NotFound.into())

@@ -48,7 +48,6 @@ use super::logic::{self, Admit, Ended, UNKNOWN};
 use super::{Opened, Session, Strip, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo};
-use crate::options::ClientOptions;
 use crate::policy;
 use crate::rtx::{self, Sleep};
 use crate::transport::Prepared;
@@ -127,7 +126,6 @@ pub(super) struct Transfer {
 /// What a resend needs; `attempt` counts the sends so far.
 struct Resend {
     req: Prepared,
-    options: Arc<ClientOptions>,
     attempt: u8,
 }
 
@@ -312,18 +310,16 @@ impl<'t> Claim<'t> {
 /// directly; later ones arrive through `body_tx`.
 pub(super) fn start(
     session: &Arc<Session>,
-    options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
 ) -> Result<(), NetError> {
-    open(session, options, req, body_tx, 1, 0)
+    open(session, req, body_tx, 1, 0)
 }
 
 /// [`start`] as send number `attempt` ([`policy::resend`]); `role` = the
 /// [`PILOT`] / [`WARM`] flag a resend keeps (the first send asks the gate).
 fn open(
     session: &Arc<Session>,
-    options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
     attempt: u8,
@@ -341,7 +337,7 @@ fn open(
             "request body of 4 GiB or more is not supported by WinHTTP".into(),
         ));
     }
-    let opened = open_request(session, &req, options)?;
+    let opened = open_request(session, &req)?;
     // `REDIRECT` reports the effective URL (and strips credentials).
     let follows = req.redirects.follows();
     let mut flags = if follows {
@@ -377,11 +373,7 @@ fn open(
         head: req.method == crate::http::Method::HEAD,
         held: Mutex::new(None),
         pumps: AtomicUsize::new(0),
-        resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend {
-            req,
-            options: Arc::clone(options),
-            attempt,
-        })),
+        resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend { req, attempt })),
         connect: timeouts.connect,
         idle: timeouts.idle,
         deadline: Deadline {
@@ -680,20 +672,9 @@ impl Transfer {
             // This attempt ends quietly; the consumer's sender moves on.
             self.gate.close();
             let tx = self.body_tx.clone();
-            let Resend {
-                req,
-                options,
-                attempt,
-            } = again;
+            let Resend { req, attempt } = again;
             let role = self.flags.load(Ordering::Acquire) & (PILOT | WARM);
-            if let Err(err) = open(
-                &self.session.1,
-                &options,
-                req,
-                tx.clone(),
-                attempt + 1,
-                role,
-            ) {
+            if let Err(err) = open(&self.session.1, req, tx.clone(), attempt + 1, role) {
                 self.end_dial(Some(&err));
                 tx.fail(err);
             }

@@ -170,7 +170,7 @@ fn the_hub_has_a_name_of_its_own() {
 fn a_new_process_inherits_no_files() {
     let (mut reader, writer) = std::io::pipe().unwrap();
     rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).unwrap();
-    sys::keep_files().unwrap();
+    sys::keep_files();
     let mut child = std::process::Command::new("sleep").arg("30").spawn();
     drop(writer);
     let mut rest = Vec::new();

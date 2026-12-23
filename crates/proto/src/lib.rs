@@ -83,8 +83,6 @@ pub struct Var {
 #[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Open {
-    /// [`VERSION`].
-    pub version: u64,
     /// Its working directory.
     pub cwd: String,
     /// Its environment: what the tools run with, keys included.
@@ -95,7 +93,6 @@ pub struct Open {
 impl std::fmt::Debug for Open {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Open")
-            .field("version", &self.version)
             .field("cwd", &self.cwd)
             .field("env", &self.env.len())
             .finish()

@@ -167,7 +167,7 @@ pub fn random_u64() -> u64 {
     os_random()
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn os_random() -> u64 {
     let mut b = [0u8; 8];
     let mut got = 0;

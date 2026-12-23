@@ -4,7 +4,7 @@ Files: `<state dir>/sessions/<end of the cwd>-<FNV-1a of all of it>/<ms>-<random
 The first line is about the session, every further one is an entry:
 
 ```
-{"type":"session","version":1,"id":"019b4aa6bd10-00000008","cwd":"/home/u/a/b","at":1766484000016,"from":{"session":"019b4aa6bd10-00000007","entry":3}}
+{"type":"session","cwd":"/home/u/a/b","from":{"session":"019b4aa6bd10-00000007","entry":3}}
 {"type":"title","id":1,"parent":0,"at":…,"title":"fix the build"}
 {"type":"model","id":2,"parent":1,"at":…,"model":"anthropic/claude-opus-5-6","effort":"high"}
 {"type":"message","id":3,"parent":2,"at":…,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}
@@ -66,9 +66,9 @@ The first line is about the session, every further one is an entry:
   second file can go missing, and one is read only if the way leads past it.
   Should they become too many: `{"type":"image","media_type":…,"file":…}`,
   beside the session's file.
-* **Versions.** New kinds and members are no new version: they are passed over.
+* **Versions.** There are none: kinds and members nobody knows are passed over.
   A message with a part, block or role this version lacks fails to decode; the
-  reader decides. A higher `version` is refused, and untouched.
+  reader decides.
 
 Open: Windows and macOS code is type-checked only from Linux. A session open on
 Windows may show an old time in lists (NTFS updates the folder's when the file

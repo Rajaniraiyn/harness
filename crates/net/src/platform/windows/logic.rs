@@ -14,7 +14,6 @@ use std::time::Duration;
 use crate::url::Url;
 
 use crate::error::{NetError, TimeoutPhase};
-use crate::options::NetworkAccess;
 use crate::policy::{self, CustomProxy};
 
 // —— winhttp.h numbers ——
@@ -226,45 +225,6 @@ pub(super) fn quic_handshake_budget(connect: Duration) -> Duration {
 /// "infinite". A zero duration would read as infinite: clamped to 1 ms.
 pub(super) fn timeout_ms(t: Option<Duration>) -> i32 {
     t.map_or(0, |t| t.as_millis().clamp(1, i32::MAX as u128) as i32)
-}
-
-/// `NL_NETWORK_CONNECTIVITY_HINT` (netioapi.h).
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct ConnectivityHint {
-    /// `NL_NETWORK_CONNECTIVITY_LEVEL_HINT` (unused).
-    pub(super) level: i32,
-    /// `NL_NETWORK_CONNECTIVITY_COST_HINT`: 0 unknown, 1 unrestricted,
-    /// 2 fixed, 3 variable.
-    pub(super) cost: i32,
-    /// `ApproachingDataLimit` (a `BOOLEAN`).
-    pub(super) approaching_data_limit: u8,
-    /// `OverDataLimit`.
-    pub(super) over_data_limit: u8,
-    /// `Roaming`.
-    pub(super) roaming: u8,
-}
-
-/// Cost of the network `hint` describes: metered (fixed / variable cost)
-/// or roaming is expensive; near or over its data limit is constrained.
-pub(super) fn cost(hint: ConnectivityHint) -> NetworkAccess {
-    NetworkAccess {
-        expensive: matches!(hint.cost, 2 | 3) || hint.roaming != 0,
-        constrained: hint.approaching_data_limit != 0 || hint.over_data_limit != 0,
-    }
-}
-
-/// [`NetworkAccess::deny`] for an optional hint (`None`: the OS has no
-/// opinion, so nothing is known to cost anything).
-pub(super) fn denied(
-    access: NetworkAccess,
-    hint: Option<ConnectivityHint>,
-) -> Option<&'static str> {
-    let unknown = NetworkAccess {
-        expensive: false,
-        constrained: false,
-    };
-    access.deny(hint.map_or(unknown, cost))
 }
 
 // —— reads ——
@@ -681,60 +641,6 @@ mod tests {
         assert_eq!(timeout_ms(Some(Duration::ZERO)), 1, "zero is not infinite");
         assert_eq!(timeout_ms(Some(Duration::from_millis(1500))), 1500);
         assert_eq!(timeout_ms(Some(Duration::from_secs(u64::MAX))), i32::MAX);
-    }
-
-    #[test]
-    fn data_cost_policy() {
-        let unmetered = ConnectivityHint {
-            cost: 1,
-            ..ConnectivityHint::default()
-        };
-        let metered = ConnectivityHint {
-            cost: 3,
-            ..unmetered
-        };
-        let roaming = ConnectivityHint {
-            roaming: 1,
-            ..unmetered
-        };
-        let near_limit = ConnectivityHint {
-            approaching_data_limit: 1,
-            ..metered
-        };
-        let deny_all = NetworkAccess {
-            expensive: false,
-            constrained: false,
-        };
-        let background = NetworkAccess {
-            expensive: true,
-            constrained: false,
-        };
-        assert_eq!(denied(deny_all, Some(unmetered)), None);
-        assert_eq!(denied(deny_all, None), None, "no hint: nothing known");
-        assert!(denied(deny_all, Some(metered)).is_some());
-        assert!(denied(deny_all, Some(roaming)).is_some());
-        assert_eq!(
-            denied(background, Some(metered)),
-            None,
-            "metered is not constrained"
-        );
-        assert!(denied(background, Some(near_limit)).is_some());
-        let all = NetworkAccess {
-            expensive: true,
-            constrained: true,
-        };
-        assert!(all.all());
-        assert_eq!(denied(all, Some(near_limit)), None);
-        assert_eq!(
-            cost(ConnectivityHint {
-                over_data_limit: 1,
-                ..unmetered
-            }),
-            NetworkAccess {
-                expensive: false,
-                constrained: true
-            }
-        );
     }
 
     #[test]

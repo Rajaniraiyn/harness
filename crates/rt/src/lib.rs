@@ -9,7 +9,7 @@
 //!
 //! | OS | Scheduler | I/O readiness | Timer alarm |
 //! |----|-----------|---------------|-------------|
-//! | Linux, Android | lazy thread pool | epoll (`rt-epoll` thread) | timerfd per class |
+//! | Linux | lazy thread pool | epoll (`rt-epoll` thread) | timerfd per class |
 //! | Apple | GCD global queues | dispatch read/write sources | dispatch timer source per class |
 //! | Windows | Thread Pool (private pools) | `ProcessSocketNotifications` + IOCP | TP timer + high-res waitable timer |
 //!

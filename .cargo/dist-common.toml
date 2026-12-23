@@ -11,7 +11,7 @@ unstable-options = true
 target = "host-tuple"
 
 [target.'cfg(all())']
-rustflags = ["-Zlocation-detail=none", "-Cforce-unwind-tables=no"]
+rustflags = ["-Zlocation-detail=none"]
 
 # Packed relative relocations: 20 KB less; glibc 2.36 (2022) reads them.
 # Functions with the same code are one: 3 KB less (Rust never promised them
@@ -22,15 +22,23 @@ rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs", "-Clink-arg=-Wl,--icf=all
 # A panic is one trap instruction, without the code that would describe it:
 # 37 KB less. `term`'s fault handler gives the terminal back and says so; there
 # is none on Windows, which keeps std's message.
+# (Nor can Windows do without unwind tables.)
 [target.'cfg(unix)']
-rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort"]
+rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort", "-Cforce-unwind-tables=no"]
+
+# Frameworks nobody calls directly are not loaded at start: Foundation is when
+# there is a request.
+[target.'cfg(target_vendor = "apple")']
+rustflags = ["-Clink-arg=-Wl,-dead_strip_dylibs"]
 
 # Windows: Microsoft's compiler runtime is in the program, which so runs where
 # nobody installed it; the C library proper stays the system's own (it is part
-# of Windows since 10).
+# of Windows since 10). WinHTTP is loaded when there is a request.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = [
   "-Ctarget-feature=+crt-static",
   "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
   "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+  "-Clink-arg=/DELAYLOAD:winhttp.dll",
+  "-Clink-arg=delayimp.lib",
 ]

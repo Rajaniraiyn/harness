@@ -18,6 +18,7 @@ rt = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "stdio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 rustix = { workspace = true, features = ["thread"] }
 
 [target.'cfg(windows)'.dependencies]

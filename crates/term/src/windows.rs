@@ -80,25 +80,12 @@ static SHARED: Shared = Shared {
 /// # Safety
 /// The caller moved the lease from `RAW` to `RESTORING` or `FATAL`.
 unsafe fn put_back(sh: &Shared) -> io::Result<()> {
-    let out = sh.out_h.load(Ordering::Acquire);
-    let check = |ok: BOOL| {
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    };
-    // SAFETY: handles and modes were captured from these handles in `enter_raw`.
-    let input = check(unsafe {
-        SetConsoleMode(
-            sh.in_h.load(Ordering::Acquire),
-            sh.in_mode.load(Ordering::Acquire),
-        )
-    });
+    let input = Handle(sh.in_h.load(Ordering::Acquire));
+    let out = Handle(sh.out_h.load(Ordering::Acquire));
+    let input = input.set_mode(sh.in_mode.load(Ordering::Acquire));
     // SAFETY: per the contract, no writer exists while we read.
-    let bytes = write_console(out, unsafe { sh.restore.get() });
-    // SAFETY: as above.
-    let output = check(unsafe { SetConsoleMode(out, sh.out_mode.load(Ordering::Acquire)) });
+    let bytes = write_console(out.0, unsafe { sh.restore.get() });
+    let output = out.set_mode(sh.out_mode.load(Ordering::Acquire));
     input.and(bytes).and(output)
 }
 
@@ -568,7 +555,11 @@ impl Console {
         self.wide.clear();
         self.wide
             .extend(String::from_utf8_lossy(bytes).encode_utf16());
-        write_console(self.hout.0, &self.wide)
+        let written = write_console(self.hout.0, &self.wide);
+        // (A long session is painted at once when it is opened.)
+        self.wide.clear();
+        self.wide.shrink_to(CHUNK);
+        written
     }
 }
 
@@ -576,39 +567,4 @@ impl Drop for Console {
     fn drop(&mut self) {
         let _ = self.leave_raw();
     }
-}
-
-/// `FOLDERID_LocalAppData` (`%LOCALAPPDATA%`, from the shell, not the environment).
-pub(crate) fn local_app_data() -> Option<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt as _;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
-
-    let id = FOLDERID_LocalAppData;
-    let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
-    // SAFETY: valid GUID pointer and out-param; default flags, current user.
-    let hr = unsafe { SHGetKnownFolderPath(&raw const id, 0, std::ptr::null_mut(), &raw mut path) };
-    let out = if hr >= 0 && !path.is_null() {
-        let mut len = 0;
-        // SAFETY: the shell returns a NUL-terminated string; scan to the NUL.
-        loop {
-            // SAFETY: within the string (we stop at its NUL).
-            let unit = unsafe { path.add(len) };
-            // SAFETY: as above.
-            if unsafe { *unit } == 0 {
-                break;
-            }
-            len += 1;
-        }
-        // SAFETY: `len` units before the NUL are initialized.
-        let units = unsafe { std::slice::from_raw_parts(path, len) };
-        Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-            units,
-        )))
-    } else {
-        None
-    };
-    // SAFETY: the buffer is freed with CoTaskMemFree even on failure (null is fine).
-    unsafe { CoTaskMemFree(path.cast_const().cast()) };
-    out
 }

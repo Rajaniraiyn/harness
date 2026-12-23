@@ -16,6 +16,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 [target.'cfg(target_vendor = "apple")'.dependencies]
 dispatch2 = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 rustix = { workspace = true, features = ["thread", "process"] }

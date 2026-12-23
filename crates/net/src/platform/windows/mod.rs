@@ -21,8 +21,7 @@ use windows_sys::Win32::Networking::WinHttp as wh;
 use self::ffi::{Handle, Hinternet};
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
-use crate::options::windows::Autologon;
-use crate::options::{ClientOptions, HttpVersionPref};
+use crate::options::ClientOptions;
 use crate::policy::{self, ProxyOptions};
 #[cfg(feature = "ws")]
 use crate::transport::{BoxFuture, WsTransport};
@@ -117,8 +116,7 @@ impl WinHttp {
 
 impl Transport for WinHttp {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
-        check_network(&self.options)?;
-        transfer::start(self.session()?, &self.options, req, tx)
+        transfer::start(self.session()?, req, tx)
     }
 
     #[cfg(feature = "ws")]
@@ -126,11 +124,10 @@ impl Transport for WinHttp {
         &self,
         req: Prepared,
     ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        let ready = check_network(&self.options).and_then(|()| self.session().map(Arc::clone));
-        let options = Arc::clone(&self.options);
+        let ready = self.session().map(Arc::clone);
         Box::pin(async move {
             let session = ready?;
-            let socket = ws::connect(&session, &options, req).await?;
+            let socket = ws::connect(&session, req).await?;
             Ok(Box::new(socket) as Box<dyn WsTransport>)
         })
     }
@@ -138,18 +135,6 @@ impl Transport for WinHttp {
     fn learns_alt_svc(&self) -> bool {
         true
     }
-}
-
-/// Data-cost policy ([`crate::options::NetworkAccess::deny`]): free while
-/// nothing is denied; otherwise one connectivity-hint query (no polling, no
-/// notification registration).
-fn check_network(options: &ClientOptions) -> Result<(), NetError> {
-    let access = options.network_access();
-    if access.all() {
-        return Ok(());
-    }
-    logic::denied(access, ffi::connectivity_hint())
-        .map_or(Ok(()), |why| Err(NetError::Connect(why.into())))
 }
 
 /// The session's proxy configuration for `options`.
@@ -194,7 +179,7 @@ fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, Net
     };
     let handle = Handle::new(raw, "WinHttpOpen")?;
     let h = handle.raw();
-    let h3 = enable_protocols(h, options.http_version);
+    let h3 = enable_protocols(h);
     if h3 {
         // Session-only option.
         let connect = options.timeouts.connect.unwrap_or(policy::DEFAULT_CONNECT);
@@ -202,13 +187,7 @@ fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, Net
         let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
     }
-    let autologon = match options.autologon {
-        Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-        Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
-        _ => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
-    };
-    ffi::tune(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, autologon);
-    tune_transfers(h, options);
+    tune_transfers(h);
     // Our callbacks only flip atomics, take uncontended locks, issue async
     // WinHTTP calls and wake wakers: let WinHTTP run them inline on its I/O
     // threads (an assumption about the executor: its wakers do not block).
@@ -222,54 +201,22 @@ fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, Net
 
 /// Session options for `WinHTTP`'s connections. They go on before the
 /// session's first `WinHttpConnect`: several fail after it.
-fn tune_transfers(h: Hinternet, options: &ClientOptions) {
-    if let Some(n) = options.max_connections_per_host {
-        let n = u32::try_from(n.get()).unwrap_or(u32::MAX);
-        ffi::tune(h, wh::WINHTTP_OPTION_MAX_CONNS_PER_SERVER, n);
-        ffi::tune(h, wh::WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, n);
-    }
+fn tune_transfers(h: Hinternet) {
     // Latency knobs, ignored on builds that predate them. No TCP Fast Open:
     // it cost new TLS connections 37% of their rate in measurements.
     ffi::tune(h, wh::WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1u32);
     ffi::tune(h, wh::WINHTTP_OPTION_TLS_FALSE_START, 1u32);
-    // Unverified TLS (test servers) skips the server chain build too: a
-    // process's first request measured 23 → 12 ms.
-    if options.accept_invalid_certs {
-        ffi::tune(h, wh::WINHTTP_OPTION_DISABLE_CERT_CHAIN_BUILDING, 1u32);
-    }
-    // Deferrable traffic yields to everything else on the link (the socket
-    // `VeryLow` priority hint: LEDBAT-style background transport).
-    if options.network_qos == qos::Qos::Background {
-        ffi::tune(
-            h,
-            wh::WINHTTP_OPTION_TCP_PRIORITY_HINT,
-            SOCKET_PRIORITY_HINT_VERY_LOW,
-        );
-    }
 }
 
-/// `SocketPriorityHintVeryLow` (ws2def.h), passed on to `SIO_PRIORITY_HINT`.
-const SOCKET_PRIORITY_HINT_VERY_LOW: u32 = 0;
-
-/// Session `ENABLE_HTTP_PROTOCOL` for `pref`; `true` when the build has
+/// Session `ENABLE_HTTP_PROTOCOL` ; `true` when the build has
 /// HTTP/3 (it rejects a mask naming it otherwise). The session mask keeps
-/// HTTP/2 only: HTTP/3 is per request (`Prepared::h3`), so a penalized
-/// origin stays on TCP under `Http3` too.
-fn enable_protocols(h: Hinternet, pref: HttpVersionPref) -> bool {
+/// HTTP/2 only: HTTP/3 is per request (`Prepared::h3`).
+fn enable_protocols(h: Hinternet) -> bool {
     use wh::{WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL as ENABLE, WINHTTP_PROTOCOL_FLAG_HTTP2 as H2};
-    if pref == HttpVersionPref::Http1 {
-        return false;
-    }
     let h3 = ffi::set_option(h, ENABLE, &(H2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3)).is_ok();
     ffi::tune(h, ENABLE, H2);
     h3
 }
-
-/// Security flags for `accept_invalid_certs`.
-const INSECURE_FLAGS: u32 = wh::SECURITY_FLAG_IGNORE_UNKNOWN_CA
-    | wh::SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
-    | wh::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-    | wh::SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
 
 /// An opened, fully configured request (callback and context not yet set).
 struct Opened {
@@ -298,11 +245,7 @@ impl Opened {
 /// Open + configure a request on a fresh connect handle (`WinHttpConnect`
 /// does no I/O; `WinHTTP` pools connections per session, so back-to-back
 /// requests to one origin skip TCP + TLS).
-fn open_request(
-    session: &Session,
-    req: &Prepared,
-    options: &ClientOptions,
-) -> Result<Opened, NetError> {
+fn open_request(session: &Session, req: &Prepared) -> Result<Opened, NetError> {
     let origin = Origin::of(&req.url);
     let path = req.url.path_and_query();
     // Host + NUL + path + NUL in one buffer.
@@ -335,7 +278,7 @@ fn open_request(
         )
     };
     let request = Handle::new(raw, "WinHttpOpenRequest")?;
-    configure(request.raw(), session, req, options)?;
+    configure(request.raw(), session, req)?;
     Ok(Opened {
         request,
         connect,
@@ -344,12 +287,7 @@ fn open_request(
 }
 
 /// Per-request policy mapping (before the callback / context exist).
-fn configure(
-    h: Hinternet,
-    session: &Session,
-    req: &Prepared,
-    options: &ClientOptions,
-) -> Result<(), NetError> {
+fn configure(h: Hinternet, session: &Session, req: &Prepared) -> Result<(), NetError> {
     use wh::WINHTTP_OPTION_REDIRECT_POLICY as REDIRECT_POLICY;
     if req.h3 && session.h3 {
         let h3 = wh::WINHTTP_PROTOCOL_FLAG_HTTP2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3;
@@ -378,9 +316,6 @@ fn configure(
             wh::WINHTTP_OPTION_DISABLE_FEATURE,
             wh::WINHTTP_DISABLE_COOKIES,
         )?;
-    }
-    if options.accept_invalid_certs {
-        ffi::require(h, wh::WINHTTP_OPTION_SECURITY_FLAGS, INSECURE_FLAGS)?;
     }
     ffi::set_timeouts(h, req.timeouts.connect, req.timeouts.idle)?;
     ffi::add_request_headers(h, &req.headers)

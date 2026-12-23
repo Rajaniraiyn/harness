@@ -15,6 +15,9 @@
 #[cfg_attr(windows, path = "sys/windows.rs")]
 mod sys;
 
+#[cfg(unix)]
+pub use sys::keep_files;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};

@@ -11,16 +11,15 @@
 //! background, its output in the file, until it ends (which is
 //! [news](Tool::poll_news)) or the [`Shell`], and so the session, does.
 
+mod log;
 #[cfg_attr(unix, path = "shell/unix.rs")]
 #[cfg_attr(windows, path = "shell/windows.rs")]
-mod group;
-mod log;
+mod sys;
 
-use std::borrow::Cow;
 use std::io::{PipeReader, Read as _};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use std::{fmt, io, thread};
@@ -29,8 +28,8 @@ use agent::{Progress, Ready, Running, Tool};
 use json::{Decode, Schema};
 use llm::ToolResult;
 
-use group::Group;
 use log::Log;
+use sys::Group;
 
 /// Seconds the model waits for a command unless it says otherwise.
 const TIMEOUT: u64 = 120;
@@ -48,9 +47,6 @@ const PIECE: usize = 16 << 10;
 const GRACE: Duration = Duration::from_millis(100);
 /// The threads read into a buffer and wait; they need no more.
 const STACK: usize = 128 << 10;
-/// Bytes of a command beyond which it goes through a file: Linux takes 128 KB
-/// in one argument, Windows 32,767 characters in all, quotes twice.
-const LONG: usize = if cfg!(windows) { 14 << 10 } else { 120 << 10 };
 /// Bytes of a command that name it once it ended in the background.
 const NAME: usize = 200;
 
@@ -80,16 +76,9 @@ pub(crate) struct Shell {
 impl Shell {
     /// Output that is too long for the model goes to files in `outputs`.
     pub(crate) fn new(place: Option<Arc<proto::Open>>, outputs: Option<PathBuf>) -> Self {
-        let program = if cfg!(windows) {
-            if has_pwsh() { "pwsh" } else { "powershell" }
-        } else if ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
-            .iter()
-            .any(|p| std::path::Path::new(p).exists())
-        {
-            "bash"
-        } else {
-            "sh"
-        };
+        // (The hub makes one of these for each session.)
+        static PROGRAM: OnceLock<&str> = OnceLock::new();
+        let program = *PROGRAM.get_or_init(sys::program);
         let spec = llm::Tool {
             name: program.into(),
             description: format!(
@@ -121,26 +110,9 @@ impl Shell {
             let env = place.env.iter().map(|v| (&v.name, &v.value));
             command.current_dir(&place.cwd).env_clear().envs(env);
         }
-        let file = (script.len() > LONG)
-            .then(|| {
-                self.outputs
-                    .as_deref()
-                    .and_then(|dir| log::script(dir, script))
-            })
-            .flatten();
-        if cfg!(windows) {
-            let script = file.map_or(Cow::Borrowed(script), |file| {
-                let file = file.display().to_string().replace('\'', "''");
-                format!(". ([scriptblock]::Create([IO.File]::ReadAllText('{file}')))").into()
-            });
-            command
-                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-                .arg(powershell(&script));
-        } else if let Some(file) = file {
-            command.arg(file);
-        } else {
-            command.arg("-c").arg(script);
-        }
+        let outputs = self.outputs.as_deref().filter(|_| script.len() > sys::LONG);
+        let file = outputs.and_then(|dir| log::script(dir, script));
+        sys::run(&mut command, script, file);
         // Output is read by a model: no colors, no pagers, no editors.
         command
             .stdin(Stdio::null())
@@ -151,24 +123,6 @@ impl Shell {
             .env("GIT_EDITOR", "true");
         command
     }
-}
-
-/// `script`, saying what a shell elsewhere would.
-fn powershell(script: &str) -> String {
-    // Its output is in the system's old code page otherwise.
-    let before = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}";
-    // It ends with 1 whatever the last program ended with.
-    let after = "if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }";
-    format!("{before}\n{script}\n{after}")
-}
-
-/// `PowerShell` 7 is there. (Its file may be a link only the system can
-/// follow.)
-#[expect(clippy::disallowed_methods, reason = "where programs are")]
-fn has_pwsh() -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| dir.join("pwsh.exe").symlink_metadata().is_ok())
-    })
 }
 
 impl Tool for Shell {
@@ -400,7 +354,7 @@ impl Shared {
         if reading.is_err() {
             self.stop();
         }
-        let waited = group::wait(&mut child);
+        let waited = sys::wait(&mut child);
         // Not yet reaped, so the id is still this process's: from here on
         // nobody signals it.
         let group = self.lock().group.take();

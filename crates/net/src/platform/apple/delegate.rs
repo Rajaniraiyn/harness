@@ -13,16 +13,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::http::{HeaderMap, HeaderName, Method};
 use crate::url::Url;
 use block2::{Block, StackBlock};
-use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::{AutoreleasePool, Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
     NSData, NSError, NSHTTPURLResponse, NSMutableCopying, NSObject, NSObjectProtocol, NSString,
-    NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest, NSURLResponse, NSURLSession,
-    NSURLSessionAuthChallengeDisposition, NSURLSessionDataDelegate, NSURLSessionDataTask,
+    NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask,
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate, NSURLSessionTaskMetrics, ns_string,
+    NSURLSessionTaskDelegate, NSURLSessionTaskMetrics,
 };
 #[cfg(feature = "ws")]
 use objc2_foundation::{NSURLSessionWebSocketDelegate, NSURLSessionWebSocketTask};
@@ -87,8 +85,6 @@ pub(super) struct Ivars {
     /// WebSocket tasks awaiting `didOpenWithProtocol:` (or failure).
     #[cfg(feature = "ws")]
     opening: Mutex<Table<oneshot::Sender<()>>>,
-    /// Trust any server certificate.
-    accept_invalid_certs: bool,
 }
 
 impl Ivars {
@@ -111,19 +107,6 @@ impl Ivars {
     }
 }
 
-/// `SecTrustRef`'s pointee, typed only so `msg_send!` checks the
-/// `^{__SecTrust=}` encoding without the Security crate.
-#[repr(C)]
-struct SecTrust {
-    /// Opaque.
-    _opaque: [u8; 0],
-}
-
-// SAFETY: `SecTrustRef` is `struct __SecTrust *`, encoded `^{__SecTrust=}`.
-unsafe impl RefEncode for SecTrust {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__SecTrust", &[]));
-}
-
 define_class!(
     /// `NSURLSession{,Task,Data,WebSocket}Delegate` over [`Ivars`].
     // SAFETY: `NSObject` has no subclassing requirements; `Drop` is not
@@ -136,35 +119,8 @@ define_class!(
     // SAFETY: `NSObjectProtocol` has no extra requirements.
     unsafe impl NSObjectProtocol for SessionDelegate {}
 
-    // SAFETY: the signature matches `URLSession:didReceiveChallenge:completionHandler:`.
-    unsafe impl NSURLSessionDelegate for SessionDelegate {
-        /// Server trust: accept any certificate when configured to;
-        /// everything else gets the system's handling.
-        #[unsafe(method(URLSession:didReceiveChallenge:completionHandler:))]
-        fn did_receive_challenge(
-            &self,
-            _session: &NSURLSession,
-            challenge: &NSURLAuthenticationChallenge,
-            completion_handler: &Block<
-                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
-            >,
-        ) {
-            autoreleasepool(|_| {
-                let credential =
-                    crate::rtx::os_callback(|| self.trust_credential(challenge)).flatten();
-                match credential {
-                    Some(cred) => completion_handler.call((
-                        NSURLSessionAuthChallengeDisposition::UseCredential,
-                        Retained::as_ptr(&cred).cast_mut(),
-                    )),
-                    None => completion_handler.call((
-                        NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
-                        std::ptr::null_mut(),
-                    )),
-                }
-            });
-        }
-    }
+    // SAFETY: none of its methods is there, and none has to be.
+    unsafe impl NSURLSessionDelegate for SessionDelegate {}
 
     // SAFETY: the signatures match `NSURLSessionTaskDelegate`'s methods.
     unsafe impl NSURLSessionTaskDelegate for SessionDelegate {
@@ -313,42 +269,14 @@ define_class!(
 
 impl SessionDelegate {
     /// A delegate with empty tables.
-    pub(super) fn new(accept_invalid_certs: bool) -> Retained<Self> {
+    pub(super) fn new() -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars {
             pending: Mutex::new(Table::default()),
             #[cfg(feature = "ws")]
             opening: Mutex::new(Table::default()),
-            accept_invalid_certs,
         });
         // SAFETY: `NSObject`'s designated initialiser on a fresh allocation.
         unsafe { msg_send![super(this), init] }
-    }
-
-    /// The credential that trusts the presented chain, when configured
-    /// to and the challenge is for server trust.
-    fn trust_credential(
-        &self,
-        challenge: &NSURLAuthenticationChallenge,
-    ) -> Option<Retained<NSURLCredential>> {
-        if !self.ivars().accept_invalid_certs {
-            return None;
-        }
-        let space = challenge.protectionSpace();
-        let server_trust = ns_string!("NSURLAuthenticationMethodServerTrust");
-        if !space.authenticationMethod().isEqualToString(server_trust) {
-            return None;
-        }
-        // `serverTrust` / `credentialForTrust:` are Security-gated in
-        // objc2-foundation; sent directly to avoid the Security crate.
-        // SAFETY: `serverTrust` takes no arguments and returns a +0
-        // `SecTrustRef` (non-null for server-trust challenges).
-        let trust: *mut SecTrust = unsafe { msg_send![&*space, serverTrust] };
-        if trust.is_null() {
-            return None;
-        }
-        // SAFETY: `credentialForTrust:` takes the `SecTrustRef` above and
-        // returns an autoreleased credential, retained here.
-        unsafe { msg_send![NSURLCredential::class(), credentialForTrust: trust] }
     }
 
     /// `didCompleteWithError:` for `task`.

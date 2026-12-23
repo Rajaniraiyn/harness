@@ -21,7 +21,7 @@ qos = { workspace = true }
 rt = { workspace = true }
 
 # Linux: libcurl is loaded at run time (no link-time dependency, no headers).
-[target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libloading = { workspace = true }
 
 # Apple: NSURLSession. macOS maps Foundation lazily (libloading) on the first session.
@@ -43,10 +43,7 @@ objc2-foundation = { workspace = true, features = [
     "NSRange",
     "NSString",
     "NSURL",
-    "NSURLAuthenticationChallenge",
     "NSURLCache",
-    "NSURLCredential",
-    "NSURLProtectionSpace",
     "NSURLRequest",
     "NSURLResponse",
     "NSURLSession",
