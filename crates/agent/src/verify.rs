@@ -451,13 +451,14 @@ fn every(mut test: impl FnMut(&mut dyn FnMut(usize) -> usize)) -> usize {
 /// each kind, stopped, steered or summed up at every point that differs.
 #[test]
 fn every_small_conversation() {
-    // Under Miri one in a few hundred.
+    // Under Miri half a dozen of those with one answer less, seconds each.
+    let most = if cfg!(miri) { 2 } else { 3 };
     let mut nth = 0_u32;
     let runs = every(|pick| {
         let claude = pick(2) == 0;
         // The first also decides whether the model's window is small.
         let luck = [vec![0], vec![1, 2], vec![3, 0, 1]][pick(3)].clone();
-        let answers = (0..pick(4)).map(|_| match pick(7) {
+        let answers = (0..pick(most + 1)).map(|_| match pick(7) {
             0 => Answer::Refuse,
             1 => Answer::Status(true, 12),
             2 => Answer::Status(false, 0),
@@ -472,11 +473,12 @@ fn every_small_conversation() {
         let turn = |k| [510, 508, 5 * 512 + 508, 2, 9, 511][k];
         let turns = vec![turn(pick(6)), turn(pick(6))];
         nth += 1;
-        if !cfg!(miri) || nth.is_multiple_of(977) {
+        if !cfg!(miri) || nth.is_multiple_of(1999) {
             prop_turns(&(claude, answers, luck, turns));
         }
     });
-    assert_eq!(runs, 2 * 3 * (1 + 7 + 49 + 343) * 36);
+    let answers: usize = [1, 7, 49, 343][..=most].iter().sum();
+    assert_eq!(runs, 2 * 3 * answers * 36);
 }
 
 #[test]

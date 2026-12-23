@@ -250,7 +250,8 @@ mod tests {
     fn every_model_is_found() {
         let ids = ids();
         assert!(ids.is_sorted() && ids.len() > 100, "{}", ids.len());
-        for (id, at) in ids {
+        let step = if cfg!(miri) { 97 } else { 1 };
+        for (id, at) in ids.into_iter().step_by(step) {
             let host = usize::from(at).checked_sub(1);
             let host = host.map_or("gateway.test", |at| HOSTS.split(' ').nth(at).unwrap());
             let base = format!("https://{host}/v1");

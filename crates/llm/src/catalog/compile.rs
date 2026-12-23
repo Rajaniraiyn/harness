@@ -606,6 +606,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "runs when the table is made; half an hour under Miri")]
     fn what_goes_in_comes_out() {
         let text = download(|_, server| server);
         let entries = entries(&text).unwrap();
@@ -663,6 +664,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "runs when the table is made; half an hour under Miri")]
     fn nonsense_is_refused() {
         for (from, to, why) in [
             (r#""input":2,"#, r#""input":-2,"#, "no price"),

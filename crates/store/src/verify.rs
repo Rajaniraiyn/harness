@@ -293,7 +293,11 @@ mod tests {
 
     #[test]
     fn sessions() {
-        bolero::check!()
+        let check = bolero::check!();
+        // (Each is read back after every step.)
+        #[cfg(miri)]
+        let check = check.with_max_len(64);
+        check
             .with_type::<Vec<super::Act>>()
             .for_each(|acts| super::prop_sessions(acts));
     }
