@@ -16,7 +16,7 @@ struct Price {
 
 const GPT_LONG: u64 = 272_000
 
-priv fn claude(input: u64, cached: u64, output: u64) -> Option<Price> { .Some(Price { input, cached, output }) }
+priv fn flat(input: u64, cached: u64, output: u64) -> Option<Price> { .Some(Price { input, cached, output }) }
 priv fn gpt(input: u64, cached: u64, output: u64) -> Option<Price> {
     .Some(Price { input, cached, output, over: GPT_LONG, long_in: 4, long_out: 3 })
 }
@@ -25,16 +25,16 @@ priv fn find(model: str) -> Option<Price> {
     // An id may end in a date: `-20…`.
     let at = model.find("-20") ?? model.len()
     match model[..at] {
-        "claude-fable-5-2" | "claude-mythos-5-2" => claude(8_000, 200, 40_000),
-        "claude-fable-5-1" | "claude-mythos-5-1" => claude(10_000, 250, 50_000),
-        "claude-fable-5" | "claude-mythos-5" => claude(10_000, 1_000, 50_000),
-        "claude-opus-5-6" | "claude-opus-5-5" => claude(4_000, 200, 20_000),
-        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => claude(5_000, 500, 25_000),
-        "claude-sonnet-5-6" | "claude-sonnet-5-5" => claude(2_000, 100, 10_000),
-        "claude-sonnet-5" => claude(2_000, 200, 10_000),
-        "claude-sonnet-4-6" => claude(3_000, 300, 15_000),
+        "claude-fable-5-2" | "claude-mythos-5-2" => flat(8_000, 200, 40_000),
+        "claude-fable-5-1" | "claude-mythos-5-1" => flat(10_000, 250, 50_000),
+        "claude-fable-5" | "claude-mythos-5" => flat(10_000, 1_000, 50_000),
+        "claude-opus-5-6" | "claude-opus-5-5" => flat(4_000, 200, 20_000),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => flat(5_000, 500, 25_000),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => flat(2_000, 100, 10_000),
+        "claude-sonnet-5" => flat(2_000, 200, 10_000),
+        "claude-sonnet-4-6" => flat(3_000, 300, 15_000),
         "claude-haiku-5-5" => .Some(Price { input: 100, cached: 10, output: 500, over: 100_000, long_in: 10, long_out: 10 }),
-        "claude-haiku-4-5" => claude(1_000, 100, 5_000),
+        "claude-haiku-4-5" => flat(1_000, 100, 5_000),
         "gpt-6.3-astra" | "gpt-6.2-astra" => gpt(8_000, 400, 40_000),
         "gpt-6-astra" => gpt(10_000, 1_000, 50_000),
         "gpt-6.2-sol" | "gpt-6.1-sol" => gpt(2_000, 100, 10_000),
@@ -45,21 +45,40 @@ priv fn find(model: str) -> Option<Price> {
         "gpt-5.6-terra" => gpt(2_000, 200, 12_000),
         "gpt-5.6-luna" => gpt(200, 20, 1_200),
         "gpt-5.4" => gpt(2_500, 250, 15_000),
+        "gpt-5.5-pro" | "gpt-5.4-pro" => gpt(30_000, 30_000, 180_000),
+        "gpt-5.4-mini" => flat(750, 75, 4_500),
+        "gpt-5.4-nano" => flat(200, 20, 1_250),
+        "gpt-5.2" => flat(1_750, 175, 14_000),
+        "gpt-5.2-pro" => flat(21_000, 21_000, 168_000),
+        "gpt-5.1" => flat(1_250, 125, 10_000),
         _ => .None,
     }
 }
 
-/// Fills in what the request cost.
-pub fn apply(to: harness.llm.Provider, model: str, mut u: harness.llm.Usage) {
-    let known = if to.is_first_party() { find(model) } else { Option<Price>.None }
+/// What a request that used `u` costs. (Written to the cache, a token is a quarter more.)
+priv fn Price.of(p: Price, u: harness.llm.Usage) -> u64 {
+    let fresh = u.input.saturating_sub(u.cached).saturating_sub(u.written)
+    let (hin, hout): (u64, u64) = if u.input > p.over { (p.long_in, p.long_out) } else { (2, 2) }
+    let input = fresh.saturating_mul(p.input).saturating_add(u.cached.saturating_mul(p.cached)).saturating_add(u.written.saturating_mul(p.input + p.input / 4))
+    (input.saturating_mul(hin) / 2).saturating_add(u.output.saturating_mul(p.output).saturating_mul(hout) / 2)
+}
+
+/// Fills in what the reply cost.
+pub fn apply(to: harness.llm.Provider, mut r: harness.llm.Reply) {
+    let known = if to.is_first_party() { find(r.model) } else { Option<Price>.None }
     match known {
-        .None => u.priced = u.input == 0 && u.output == 0,
-        .Some(p) => {
-            let fresh = u.input.saturating_sub(u.cached).saturating_sub(u.written)
-            let (hin, hout): (u64, u64) = if u.input > p.over { (p.long_in, p.long_out) } else { (2, 2) }
-            // (Written to the cache, a token is a quarter more.)
-            let input = fresh * p.input + u.cached * p.cached + u.written * p.input / 4 * 5
-            u.cost = input * hin / 2 + u.output * p.output * hout / 2
-        }
+        .None => r.usage.priced = false,
+        .Some(p) => r.usage.cost = p.of(r.usage),
     }
+}
+
+/// What it costs to read so many tokens that are in no cache; 0: nobody knows.
+pub fn reading(to: harness.llm.Provider, model: str, tokens: u64) -> u64 {
+    if !to.is_first_party() { return 0 }
+    match find(model) { .None => 0, .Some(p) => p.of(harness.llm.Usage { input: tokens, written: tokens }) }
+}
+
+/// The most tokens a GPT reads. (Only those that read more have a price for it.)
+pub fn window(model: str) -> u64 {
+    match find(model) { .None => 0, .Some(p) => if p.over == GPT_LONG { 1_050_000 } else { 272_000 } }
 }

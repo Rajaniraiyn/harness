@@ -8,17 +8,71 @@ pub enum Api { Anthropic, OpenAi }
 @derive(Eq)
 pub struct Provider {
     pub api: Api
+    /// What users call it.
+    pub name: str
     pub base: str
-    pub key: str
+    /// Empty sends none.
+    pub key: str = ""
+    /// The key is a bearer token, where the API tells the two apart.
+    pub bearer: bool = false
+    /// How long it keeps a prompt in its cache, in milliseconds; 0: nobody knows.
+    pub keeps: u64 = 0
 }
 
 pub const ANTHROPIC: str = "https://api.anthropic.com"
 pub const OPENAI: str = "https://api.openai.com/v1"
+const MINUTE: u64 = 60_000
 
-/// Whether it is the vendor's own server: others may not know every option.
+/// `https://` is implied, a `/` at the end dropped.
+pub fn Provider.new(api: Api, name: str, base: str, key: str) -> Provider {
+    let url = base.trim().clone()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    if !url.contains("://") { url = "https://$url" }
+    let p = Provider { api, name: name.clone(), base: move url, key: key.clone() }
+    if p.is_first_party() { p.keeps = match api { .Anthropic => 5 * MINUTE, .OpenAi => 30 * MINUTE } }
+    p
+}
+
+/// Whether it is the vendor's own server: it knows more than the others, and refuses more.
 pub fn Provider.is_first_party(p: Provider) -> bool {
     p.base == (match p.api { .Anthropic => ANTHROPIC, .OpenAi => OPENAI })
 }
+
+/// Whether `model` sounds like one of its own.
+pub fn Provider.serves(p: Provider, model: str) -> bool {
+    match p.name {
+        "anthropic" => model.starts_with("claude"),
+        "openai" => model.starts_with("gpt") || is_o(model),
+        _ => false,
+    }
+}
+
+/// Whether it takes a prompt that is only to stay in its cache.
+pub fn Provider.warms(p: Provider, model: str) -> bool {
+    p.is_first_party() && match p.api {
+        .Anthropic => true,
+        // From GPT-5.6 on.
+        .OpenAi => {
+            if !model.starts_with("gpt-") { return false }
+            let major = leading(model, 4)
+            let dot = 4 + "$major".len()
+            let minor = if dot < model.len() && model.byte(dot) == '.' { leading(model, dot + 1) } else { 0 }
+            major * 100 + minor >= 506
+        }
+    }
+}
+
+/// The most tokens `model` reads, as far as its name tells; 0: it does not.
+pub fn window(api: Api, model: str) -> u64 {
+    match api {
+        // (The first to take an effort by name was the first with a million.)
+        .Anthropic => if !model.starts_with("claude-") { 0 } else if efforts(api, model).is_empty() { 200_000 } else { 1_000_000 },
+        .OpenAi => harness.price.window(model),
+    }
+}
+
+/// OpenAI's `o3` and the like.
+priv fn is_o(model: str) -> bool { model.len() > 1 && model.byte(0) == 'o' && std.text.is_ascii_digit(model.byte(1)) }
 
 @derive(Copy, Eq, Show)
 pub enum Kind { Text, Thinking, Call, Raw }
@@ -32,7 +86,7 @@ pub struct Block {
     pub id: str = ""
     pub name: str = ""
     /// What only its provider can read, to be sent back as it came: the signature of Anthropic's
-    /// thinking, the whole item from OpenAI, the JSON of a block of unknown kind.
+    /// thinking, the whole item from OpenAI, the JSON of a block of unknown kind (`name` is that).
     pub native: str = ""
 }
 
@@ -65,9 +119,43 @@ pub struct Reply {
     pub api: Api
     /// Whose it is: `native` parts mean nothing to another server.
     pub base: str
+    /// Who answered: not always who was asked.
+    pub model: str = ""
     pub blocks: Vec<Block> = []
     pub stop: Stop = Stop.Unfinished
     pub usage: Usage = Usage {}
+    /// How long the server keeps the prompt in its cache, in milliseconds, if it says.
+    pub keeps: u64 = 0
+}
+
+/// What of a finished reply goes on being part of the conversation. Only a reply that asks for its
+/// calls has any; one that was cut has nothing but text. Where a server handed over to another
+/// model half way it left a `fallback` block: thinking and calls before that are void.
+pub fn Reply.settle(mut r: Reply) {
+    let live: u64 = 0
+    for i in 0..r.blocks.len() { if r.blocks[i].kind is .Raw && r.blocks[i].name == "fallback" { live = i } }
+    let whole = !(r.stop is .Unfinished)
+    let asks = r.stop is .Tools
+    let at: u64 = 0
+    r.blocks.retain { b =>
+        at += 1
+        let is_live = at > live
+        match b.kind {
+            .Text => !b.text.trim().is_empty(),
+            .Call => asks && is_live,
+            .Thinking => whole && is_live && b.text.len() + b.native.len() > 0,
+            .Raw => whole && (is_live || b.name == "fallback"),
+        }
+    }
+    // Thinking is only taken ahead of something else.
+    while r.blocks.len() > 0 && r.blocks[r.blocks.len() - 1].kind is .Thinking { let _ = r.blocks.try_pop() }
+}
+
+/// What it says.
+pub fn Reply.text(r: Reply) -> str {
+    let out = ""
+    for b in r.blocks { if b.kind is .Text { out.push(b.text) } }
+    out
 }
 
 /// What a tool call came to.
@@ -95,6 +183,10 @@ pub struct Prompt {
     pub effort: str
     pub system: str
     pub tool: Tool
+    /// The most tokens it generates, if known.
+    pub max_output: u64 = MAX_OUTPUT
+    /// Say nothing: the prompt is only to stay in the server's cache.
+    pub warm: bool = false
 }
 
 pub struct Tool {
@@ -107,16 +199,22 @@ pub struct Tool {
 pub struct Request {
     pub url: str
     pub headers: Vec<str>
-    pub body: std.bytes.Bytes
+    /// None: a `GET`.
+    pub body: Option<std.bytes.Bytes>
 }
 
-const MAX_OUTPUT: u64 = 64_000
+/// A model on offer; 0: nobody said.
+@derive(Eq)
+pub struct Model { pub id: str, pub name: str = "", pub max_output: u64 = 0, pub window: u64 = 0 }
+
+pub const MAX_OUTPUT: u64 = 64_000
 
 /// How hard a model can be asked to think; none: it is not to be asked.
 pub fn efforts(api: Api, model: str) -> Vec<str> {
     let version = match api {
         .Anthropic => if model.starts_with("claude-") { claude_version(model) } else { 0 },
-        .OpenAi => if model.starts_with("gpt-") { leading(model, 4) * 100 } else { 0 },
+        // (Some take fewer, some others too.)
+        .OpenAi => if model.starts_with("gpt-") { leading(model, 4) * 100 } else if is_o(model) { 500 } else { 0 },
     }
     if version >= 407 {
         ["low", "medium", "high", "xhigh", "max"]
@@ -157,24 +255,88 @@ pub fn is_object(s: str) -> bool {
 
 // ── what is sent ────────────────────────────────────────────────────────────
 
-pub fn request(to: Provider, p: Prompt, log: Vec<Message>) -> Request {
+pub fn request(to: Provider, p: Prompt, log: [Message]) -> Request {
     let w = std.bytes.Bytes.with_capacity(4096)
-    match to.api {
+    let path = match to.api {
         .Anthropic => {
             anthropic_body(mut w, to, p, log)
-            let headers: Vec<str> = ["anthropic-version: 2026-10-21"]
-            if to.key.len() > 0 { headers.push("x-api-key: ${to.key}") }
-            if to.is_first_party() { headers.push("anthropic-beta: server-side-fallback-2026-07-01") }
-            Request { url: "${to.base}/v1/messages", headers, body: move w }
+            "/v1/messages"
         }
         .OpenAi => {
             openai_body(mut w, to, p, log)
-            let headers: Vec<str> = []
-            if to.key.len() > 0 { headers.push("authorization: Bearer ${to.key}") }
-            Request { url: "${to.base}/responses", headers, body: move w }
+            "/responses"
         }
     }
+    Request { url: "${to.base}$path", headers: to.headers(), body: .Some(move w) }
 }
+
+priv fn Provider.headers(to: Provider) -> Vec<str> {
+    let out: Vec<str> = []
+    if to.api is .Anthropic {
+        out.push("anthropic-version: 2026-10-21")
+        if to.is_first_party() { out.push("anthropic-beta: server-side-fallback-2026-07-01") }
+    }
+    if to.key.len() > 0 { out.push(if to.api is .OpenAi || to.bearer { "authorization: Bearer ${to.key}" } else { "x-api-key: ${to.key}" }) }
+    out
+}
+
+/// Asks which models there are; `after`: the page after that one.
+pub fn Provider.list(to: Provider, after: str) -> Request {
+    let path = match to.api {
+        .Anthropic => if after.is_empty() { "/v1/models?limit=1000" } else { "/v1/models?limit=1000&after_id=${plain(after)}" },
+        .OpenAi => "/models",
+    }
+    Request { url: "${to.base}$path", headers: to.headers(), body: .None }
+}
+
+/// (Ids are plain; anything else would not be one.)
+priv fn plain(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = id
+    for c in b { if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' { out.push_byte(c) } }
+    out.to_str() ?? ""
+}
+
+/// A page of that list, and what comes after it (nothing: ""). A list of something else is none.
+pub fn page(api: Api, body: [u8]) -> (Vec<Model>, str) fails { Error } {
+    try { read_page(api, body)? } catch { std.json.Bad { .. } => fail Error { message: UNREADABLE } }
+}
+
+priv fn read_page(api: Api, body: [u8]) -> (Vec<Model>, str) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    let out: Vec<Model> = []
+    if doc.opt_field("data")? is .Some(data) {
+        let all = data
+        while all.next_elem()? is .Some(m) {
+            out.push(match api {
+                .Anthropic => Model {
+                    id: m.field("id")?.as_str()?, name: text_of(m, "display_name")?,
+                    max_output: m.opt_u64("max_tokens")? ?? 0, window: m.opt_u64("max_input_tokens")? ?? 0,
+                },
+                // (OpenRouter and others say this, vLLM that.)
+                .OpenAi => Model { id: m.field("id")?.as_str()?, window: m.opt_u64("context_length")? ?? m.opt_u64("max_model_len")? ?? 0 },
+            })
+        }
+    }
+    // An empty page has nothing after it, whatever it claims.
+    let more = api is .Anthropic && !out.is_empty() && doc.bool_or("has_more", false)?
+    let next = if more { text_of(doc, "last_id")? } else { "" }
+    (move out, move next)
+}
+
+/// What keeping a prompt warm took: the response to that is a whole reply, not a stream.
+pub fn warmed(to: Provider, body: [u8]) -> Usage fails { Error } {
+    let d = Draft.new(to)
+    try {
+        let c = std.json.Cursor.new(body)
+        d.reply.model = text_of(c, "model")?
+        match to.api { .Anthropic => d.anthropic_usage(c)?, .OpenAi => d.openai_usage(c)? }
+    } catch { std.json.Bad { .. } => fail Error { message: UNREADABLE } }
+    harness.price.apply(to, mut d.reply)
+    d.reply.usage
+}
+
+const UNREADABLE: str = "the server's answer is unreadable"
 
 /// `,"key":"value"`
 priv fn member(mut w: std.bytes.Bytes, key: str, value: str) {
@@ -197,10 +359,11 @@ priv fn falls_back(model: str) -> bool {
     false
 }
 
-priv fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec<Message>) {
+priv fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) {
     let own = to.is_first_party()
-    w.push_str("{\"stream\":true,\"max_tokens\":")
-    w.push_u64(MAX_OUTPUT)
+    // (Without output there is nothing to stream, nor to fall back for.)
+    w.push_str(if p.warm { "{\"stream\":false,\"max_tokens\":" } else { "{\"stream\":true,\"max_tokens\":" })
+    w.push_u64(if p.warm { 0 } else { std.num.min(p.max_output, MAX_OUTPUT) })
     member(mut w, "model", p.model)
     // The growing end of the conversation; the mark at `system` keeps its fixed start.
     w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
@@ -212,7 +375,7 @@ priv fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec
         std.json.push_str(mut w, p.effort)
         w.push_byte('}')
     }
-    if own && falls_back(p.model) { member(mut w, "fallbacks", "default") }
+    if own && !p.warm && falls_back(p.model) { member(mut w, "fallbacks", "default") }
     w.push_str(",\"tools\":[{\"input_schema\":")
     w.push_str(p.tool.schema)
     member(mut w, "name", p.tool.name)
@@ -239,7 +402,7 @@ priv fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec
                 for n in 0..answers.len() {
                     comma(mut w)
                     w.push_str("{\"type\":\"tool_result\"")
-                    member(mut w, "tool_use_id", call_id(log, i, n))
+                    member(mut w, "tool_use_id", answered_id(log, i, n, to))
                     member(mut w, "content", answers[n].text)
                     if answers[n].is_error { w.push_str(",\"is_error\":true") }
                     w.push_byte('}')
@@ -248,8 +411,12 @@ priv fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec
             .Assistant(reply) => {
                 w.push_str("{\"role\":\"assistant\",\"content\":[")
                 let start = w.len()
-                let known = reply.api is .Anthropic && reply.base == to.base
-                for b in reply.blocks { anthropic_block(mut w, b, known) }
+                let known = reply.is_from(to)
+                let nth: u64 = 0
+                for b in reply.blocks {
+                    anthropic_block(mut w, b, known, own, call_id(b, known, i, nth))
+                    if b.kind is .Call { nth += 1 }
+                }
                 if w.len() == start {
                     // Nothing in it that this server could read.
                     w.truncate(at)
@@ -262,17 +429,17 @@ priv fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec
     w.push_str("]}")
 }
 
-priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool) {
+priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
     match b.kind {
         .Text => {
-            if b.text.len() == 0 { return }
             comma(mut w)
             w.push_str("{\"type\":\"text\"")
             member(mut w, "text", b.text)
         }
         .Thinking => {
-            // Without its signature, or by another server, it is refused.
-            if !known || b.native.len() == 0 { return }
+            // Another server cannot read it; without its signature the first refuses it, while others
+            // want it back.
+            if !known || (own && b.native.len() == 0) { return }
             comma(mut w)
             w.push_str("{\"type\":\"thinking\"")
             member(mut w, "thinking", b.text)
@@ -281,10 +448,10 @@ priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool) {
         .Call => {
             comma(mut w)
             w.push_str("{\"type\":\"tool_use\"")
-            member(mut w, "id", b.id)
+            member(mut w, "id", id)
             member(mut w, "name", b.name)
             w.push_str(",\"input\":")
-            w.push_str(if is_object(b.text) { b.text } else { "{}" })
+            w.push_str(input(b.text))
         }
         .Raw => {
             if !known { return }
@@ -296,13 +463,31 @@ priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool) {
     w.push_byte('}')
 }
 
-/// The id of the call that answer `nth` of the message at `at` is for.
-priv fn call_id(log: Vec<Message>, at: u64, nth: u64) -> str {
+/// The id a call goes by: its server's own; for another server, which has its own idea of an id,
+/// its place in the log.
+priv fn call_id(b: Block, known: bool, at: u64, nth: u64) -> str { if known && b.id.len() > 0 { b.id.clone() } else { "call_${at}_$nth" } }
+
+/// That of the call that answer `nth` of the message at `at` is for.
+priv fn answered_id(log: [Message], at: u64, nth: u64, to: Provider) -> str {
     if at == 0 { return "" }
-    match log[at - 1] {
-        .Assistant(reply) => reply.call(nth).map({ move b => b.id }) ?? "",
-        _ => "",
-    }
+    let .Assistant(reply) = log[at - 1] else { return "" }
+    let .Some(b) = reply.call(nth) else { return "" }
+    call_id(b, reply.is_from(to), at - 1, nth)
+}
+
+/// Whether `to` said it: only that server knows its ids, signatures and sealed reasoning.
+pub fn Reply.is_from(r: Reply, to: Provider) -> bool { r.api == to.api && r.base == to.base }
+
+/// Servers only take objects as a call's input. What is none goes back wrapped, so that the model
+/// sees what it wrote.
+priv fn input(text: str) -> str {
+    if text.is_empty() { return "{}" }
+    if is_object(text) { return text.clone() }
+    let w = std.bytes.Bytes.new()
+    w.push_str("{\"INVALID_JSON\":")
+    std.json.push_str(mut w, text)
+    w.push_byte('}')
+    w.to_str() ?? "{}"
 }
 
 /// Call number `nth` of the reply.
@@ -332,13 +517,17 @@ priv fn fnv(hash: u64, s: str) -> u64 {
     h
 }
 
-priv fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec<Message>) {
+priv fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) {
     let own = to.is_first_party()
-    w.push_str("{\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]")
+    w.push_str(if p.warm { "{\"stream\":false,\"prompt_cache_options\":{\"prewarm\":true}" } else { "{\"stream\":true" })
+    // (Claude behind a gateway caches only if asked to.)
+    if p.model.starts_with("anthropic/") { w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+    w.push_str(",\"store\":false,\"include\":[\"reasoning.encrypted_content\"]")
     member(mut w, "model", p.model)
     let reasons = efforts(.OpenAi, p.model).len() > 0
     if reasons || p.effort.len() > 0 {
-        w.push_str(",\"reasoning\":{\"summary\":\"auto\"")
+        w.push_str(",\"reasoning\":{\"summary\":")
+        w.push_str(if reasons { "\"auto\"" } else { "null" })
         if p.effort.len() > 0 { member(mut w, "effort", p.effort) }
         w.push_byte('}')
     }
@@ -372,14 +561,19 @@ priv fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: Vec<Me
                 for n in 0..answers.len() {
                     comma(mut w)
                     w.push_str("{\"type\":\"function_call_output\"")
-                    member(mut w, "call_id", call_id(log, i, n))
+                    member(mut w, "call_id", answered_id(log, i, n, to))
                     member(mut w, "output", answers[n].text)
                     w.push_byte('}')
                 }
             }
             .Assistant(reply) => {
-                let known = reply.api is .OpenAi && reply.base == to.base && !(reply.stop is .Unfinished)
-                for b in reply.blocks { openai_item(mut w, b, known, own) }
+                let known = reply.is_from(to)
+                let nth: u64 = 0
+                for b in reply.blocks {
+                    // (What was cut is no item of the server's.)
+                    openai_item(mut w, b, known && !(reply.stop is .Unfinished), own, call_id(b, known, i, nth))
+                    if b.kind is .Call { nth += 1 }
+                }
             }
         }
     }
@@ -394,8 +588,8 @@ priv fn openai_message(mut w: std.bytes.Bytes, role: str, text: str) {
     w.push_byte('}')
 }
 
-priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool) {
-    if known && b.native.len() > 0 {
+priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
+    if known && b.native.len() > 0 && (!(b.kind is .Call) || is_object(b.text)) {
         // Reasoning the server cannot read again it refuses.
         if b.kind is .Thinking && own && !is_sealed(b.native) { return }
         comma(mut w)
@@ -403,13 +597,13 @@ priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool) {
         return
     }
     match b.kind {
-        .Text => if b.text.len() > 0 { openai_message(mut w, "assistant", b.text) },
+        .Text => openai_message(mut w, "assistant", b.text),
         .Call => {
             comma(mut w)
             w.push_str("{\"type\":\"function_call\"")
-            member(mut w, "call_id", b.id)
+            member(mut w, "call_id", id)
             member(mut w, "name", b.name)
-            member(mut w, "arguments", if is_object(b.text) { b.text } else { "{}" })
+            member(mut w, "arguments", input(b.text))
             w.push_byte('}')
         }
         .Thinking | .Raw => {}
@@ -424,7 +618,13 @@ priv fn is_sealed(item: str) -> bool {
 
 /// What a piece of a stream adds, for the user to see.
 @derive(Eq)
-pub enum Delta { Text(str), Thinking(str) }
+pub enum Delta {
+    Text(str),
+    /// Empty where it begins: there may never be any to see.
+    Thinking(str),
+    /// It begins to write a call to this tool.
+    Calling(str),
+}
 
 /// A reply as it comes in.
 pub struct Draft {
@@ -444,13 +644,14 @@ pub fn Draft.bytes(mut d: Draft, src: [u8], mut show: Vec<Delta>) fails { Error 
     let at: u64 = 0
     while !d.is_done && d.sse.step(src, mut at) {
         let data = std.mem.take(mut d.sse.data)
+        if std.bytes.starts_with(data, "[DONE]") { continue }
         try {
             match d.reply.api {
                 .Anthropic => d.anthropic(data, mut show)?,
                 .OpenAi => d.openai(data, mut show)?,
             }
         } catch {
-            std.json.Bad { .. } => fail Error { message: "the server sent something that is not its API", transient: true },
+            std.json.Bad { .. } => fail Error { message: UNREADABLE },
             _ => ?,
         }
         d.sse.data = move data
@@ -465,26 +666,44 @@ priv fn Draft.slot(d: Draft, number: u64) -> u64 fails { Error } {
         i -= 1
         if d.numbers[i] == number { return i }
     }
-    fail Error { message: "the server went on with a block it never began", transient: true }
+    fail Error { message: "the server sent events out of order" }
 }
 
 priv fn Draft.begin(mut d: Draft, number: u64, move b: Block, mut show: Vec<Delta>) {
-    shown(b.kind, b.text, mut show)
+    match b.kind {
+        .Text => if b.text.len() > 0 { show.push(.Text(b.text.clone())) },
+        .Thinking => show.push(.Thinking(b.text.clone())),
+        .Call => show.push(.Calling(b.name.clone())),
+        .Raw => {}
+    }
     d.numbers.push(number)
     d.reply.blocks.push(move b)
 }
 
 priv fn Draft.grow(mut d: Draft, number: u64, more: str, mut show: Vec<Delta>) fails { Error } {
     let i = d.slot(number)?
+    if d.reply.blocks[i].kind is .Raw { return }
     d.reply.blocks[i].text.push(more)
-    shown(d.reply.blocks[i].kind, more, mut show)
+    match d.reply.blocks[i].kind {
+        // (Pieces of the same thing are shown as one.)
+        .Text => if show.len() > 0 && show[show.len() - 1] is .Text(_) { join(mut show, more) } else { show.push(.Text(more.clone())) },
+        .Thinking => if show.len() > 0 && show[show.len() - 1] is .Thinking(_) { join(mut show, more) } else { show.push(.Thinking(more.clone())) },
+        _ => {}
+    }
 }
 
-priv fn shown(kind: Kind, text: str, mut show: Vec<Delta>) {
-    if text.len() == 0 { return }
-    match kind {
-        .Text => show.push(.Text(text.clone())),
-        .Thinking => show.push(.Thinking(text.clone())),
+priv fn join(mut show: Vec<Delta>, more: str) {
+    match show.try_pop() {
+        .Some(.Text(t)) => {
+            let all = move t
+            all.push(more)
+            show.push(.Text(move all))
+        }
+        .Some(.Thinking(t)) => {
+            let all = move t
+            all.push(more)
+            show.push(.Thinking(move all))
+        }
         _ => {}
     }
 }
@@ -497,7 +716,11 @@ priv fn raw_of(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from
 priv fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
     let e = std.json.Cursor.new(data)
     match text_of(e, "type")? {
-        "message_start" => d.anthropic_usage(e.field("message")?)?,
+        "message_start" => {
+            let m = e.field("message")?
+            d.reply.model = text_of(m, "model")?
+            d.anthropic_usage(m)?
+        }
         "content_block_start" => {
             let c = e.field("content_block")?
             let b = match text_of(c, "type")? {
@@ -505,7 +728,7 @@ priv fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { 
                 "thinking" => Block { kind: .Thinking, text: text_of(c, "thinking")?, native: text_of(c, "signature")? },
                 // Its input is a placeholder; the real one follows in pieces.
                 "tool_use" => Block { kind: .Call, id: text_of(c, "id")?, name: text_of(c, "name")? },
-                _ => Block { kind: .Raw, native: raw_of(c)? },
+                _ => Block { kind: .Raw, name: text_of(c, "type")?, native: raw_of(c)? },
             }
             d.begin(e.field("index")?.as_u64()?, move b, mut show)
         }
@@ -562,6 +785,10 @@ priv fn Draft.anthropic_usage(mut d: Draft, e: std.json.Cursor) fails { std.json
         if u.opt_u64("input_tokens")? is .Some(fresh) {
             d.reply.usage.cached = u.u64_or("cache_read_input_tokens", 0)?
             d.reply.usage.written = u.u64_or("cache_creation_input_tokens", 0)?
+            // (All that is read is as old as the shortest of it.)
+            if u.opt_field("cache_creation")? is .Some(w) {
+                d.reply.keeps = if w.u64_or("ephemeral_5m_input_tokens", 0)? > 0 { 5 * MINUTE } else if w.u64_or("ephemeral_1h_input_tokens", 0)? > 0 { 60 * MINUTE } else { 0 }
+            }
             d.reply.usage.input = fresh.saturating_add(d.reply.usage.cached).saturating_add(d.reply.usage.written)
         }
         if u.opt_u64("output_tokens")? is .Some(n) { d.reply.usage.output = n }
@@ -572,13 +799,14 @@ priv fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Err
     let e = std.json.Cursor.new(data)
     let kind = text_of(e, "type")?
     match kind {
+        "response.created" => d.reply.model = text_of(e.field("response")?, "model")?,
         "response.output_item.added" => {
             let c = e.field("item")?
             let b = match text_of(c, "type")? {
                 "message" => Block { kind: .Text },
                 "reasoning" => Block { kind: .Thinking },
                 "function_call" => Block { kind: .Call, id: text_of(c, "call_id")?, name: text_of(c, "name")?, text: text_of(c, "arguments")? },
-                _ => Block { kind: .Raw, native: raw_of(c)? },
+                _ => Block { kind: .Raw, name: text_of(c, "type")?, native: raw_of(c)? },
             }
             d.begin(e.field("output_index")?.as_u64()?, move b, mut show)
         }
@@ -639,15 +867,32 @@ priv fn Draft.openai_usage(mut d: Draft, r: std.json.Cursor) fails { std.json.Ba
         if u.opt_field("input_tokens_details")? is .Some(c) {
             d.reply.usage.cached = c.u64_or("cached_tokens", 0)?
             d.reply.usage.written = c.u64_or("cache_write_tokens", 0)?
+            if c.opt_field("cache_write_tokens_details")? is .Some(w) {
+                d.reply.keeps = if w.u64_or("ttl_30m_tokens", 0)? > 0 { 30 * MINUTE } else if w.u64_or("ttl_12h_tokens", 0)? > 0 { 720 * MINUTE } else { 0 }
+            }
         }
     }
 }
 
-priv fn message_of(body: [u8]) -> str fails { std.json.Bad } { text_of(std.json.Cursor.new(body).field("error")?, "message")? }
+/// What an error document says: `error.message`, a plain `error`, or `message`.
+priv fn said(body: [u8]) -> str fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    if doc.opt_field("error")? is .Some(e) { return if e.kind()? is .Object { text_of(e, "message")? } else { e.as_str()? } }
+    text_of(doc, "message")?
+}
 
-/// What a response other than a stream says went wrong: `{"error":{"message":…}}` from both APIs.
+/// What a response other than a stream says went wrong.
 pub fn refusal(status: u64, body: [u8], wait_ms: u64) -> Error {
-    let said = message_of(body) ?? ""
-    let transient = status == 408 || status == 409 || status == 429 || status >= 500
-    Error { message: if said.len() > 0 { "$said ($status)" } else { "the server answered $status" }, transient, wait_ms }
+    let all = std.text.from_utf8_lossy(body)
+    let why = said(body) ?? ""
+    if why.is_empty() {
+        // A page of HTML helps nobody; a line does.
+        let line = all.trim()
+        let end = std.text.find_byte_in(line, 0, line.len(), '\n')
+        if end <= 300 && !line.starts_with("<") { why = line[..end].clone() }
+    }
+    // Waiting does not fill an account.
+    let is_empty = all.contains("insufficient_quota") || all.contains("credit_balance") || all.contains("spend_limit") || all.contains("usage_limit")
+    let transient = (status == 408 || status == 409 || status == 429 || status >= 500) && !is_empty
+    Error { message: if why.is_empty() { "HTTP $status" } else { "HTTP $status: $why" }, transient, wait_ms }
 }

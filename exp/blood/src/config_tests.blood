@@ -1,0 +1,19 @@
+namespace harness.config
+
+test "arguments are the words of a prompt" {
+    assert args([]) == .Run("") && args(["fix", "it"]) == .Run("fix it") && args(["--", "--help"]) == .Run("--help") && args(["-"]) == .Run("-")
+    assert args(["--hub"]) == .Hub && args(["a", "-V"]) == .Print(VERSION)
+    assert args(["--what"]) == .Wrong("unknown option --what (see --help)") && args(["a", "--hub"]) is .Wrong(_)
+}
+
+test "keys say who answers" {
+    let c = read(["OPENAI_API_KEY=o", "ANTHROPIC_AUTH_TOKEN= t ", "ZAI_API_KEY=z", "XAI_API_KEY="])?
+    assert [p.name.clone() for p in c.providers] == ["anthropic", "openai", "zai"]
+    assert c.providers[0].bearer && c.providers[0].key == "t" && !c.providers[1].bearer && c.providers[2].bearer
+    assert c.model == "anthropic/claude-opus-5-6" && c.compact == 100_000
+    // Only the first has a say in that.
+    assert read(["OPENAI_API_KEY=o", "DEEPSEEK_API_KEY=d"])?.model == ""
+    let own = read(["ANTHROPIC_BASE_URL=http://localhost:1/", "ANTHROPIC_API_KEYS=no", "HARNESS_MODEL=m", "HARNESS_COMPACT=0"])?
+    assert own.providers[0].base == "http://localhost:1" && own.providers[0].key == "" && own.model == "m" && own.compact == 0
+    assert (try read([])) is .Err(_) && (try read(["XAI_API_KEY=x", "HARNESS_COMPACT=lots"])) is .Err(_)
+}

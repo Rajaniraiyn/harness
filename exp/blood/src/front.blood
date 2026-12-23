@@ -164,6 +164,8 @@ pub struct Front {
     pub mentions: harness.files.Mentions
     priv keys: terminal.InputStream
     priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The start of a line from the hub.
+    priv heard: std.bytes.Bytes = std.bytes.Bytes.new()
     priv transcript: harness.transcript.Transcript = harness.transcript.Transcript.new()
     /// Lines that wait for the end of the turn: commands, and what comes after them.
     pub queue: Vec<str> = []
@@ -502,6 +504,32 @@ priv fn Front.end_turn(mut f: Front, status: u8, usage: harness.llm.Usage) {
     // (Short, so that a narrower window does not fold it.)
     f.say(if usage.input + usage.output == 0 { RULE.clone() } else { "$RULE ${harness.transcript.tokens(usage)}" }, DIM)
     f.next_line()
+}
+
+/// What to send to the hub, a line each.
+pub fn Front.send(mut f: Front, mut to: std.bytes.Bytes) {
+    for ask in std.mem.take(mut f.core.asks) {
+        to.push_str(std.json.encode(ask))
+        to.push_byte('\n')
+    }
+}
+
+/// What it sent, cut anywhere. `false`: that made no sense.
+pub fn Front.receive(mut f: Front, bytes: [u8]) -> bool {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        f.heard.push_bytes(bytes[from..end])
+        if end == bytes.len() { break }
+        let line = std.mem.take(mut f.heard)
+        let read: Result<harness.proto.Tell, std.json.Bad> = try std.json.decode_bytes<harness.proto.Tell>(line)
+        match move read {
+            .Ok(tell) => f.told(move tell),
+            .Err(_) => return false,
+        }
+        from = end + 1
+    }
+    true
 }
 
 /// The hub is gone, or was left: what there is of the reply gets printed.
