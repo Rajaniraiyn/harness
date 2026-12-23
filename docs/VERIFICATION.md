@@ -114,7 +114,8 @@ Three, the strongest that fits:
    `x86_64-unknown-none`, dependencies included. (Tests and proofs have `std`.)
 2. **Types.** A value that has a limit gets a type that has it, made once where
    the value comes in: `ansi::Size` has no 0, so nobody divides by it and
-   nobody checks. The compiler then leaves out the check and its panic. Limits
+   nobody checks. The compiler then leaves out the check and its panic. Numbers
+   that must not be mixed up get names (`proto::SessionId`). Limits
    between constants are `const _: () = assert!(…)`.
 3. **Clippy**, for `app`, `hub`, `proto` and `os`, which need `std::io::Error`,
    paths or locks (`core::io` is not stable):

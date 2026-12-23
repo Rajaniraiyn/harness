@@ -17,10 +17,45 @@ mod verify;
 pub use link::Link;
 pub use pipe::{Pipe, pipe};
 
+use std::fmt;
+use std::num::ParseIntError;
+use std::str::FromStr;
+
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
 pub const VERSION: u64 = 6;
+
+/// A session's number: no viewer's, and no count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::exhaustive_structs, reason = "a number with a name")]
+pub struct SessionId(pub u64);
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for SessionId {
+    type Err = ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, ParseIntError> {
+        s.parse().map(Self)
+    }
+}
+
+impl Encode for SessionId {
+    fn encode(&self, w: &mut json::Writer) {
+        self.0.encode(w);
+    }
+}
+
+impl<'a> Decode<'a> for SessionId {
+    fn decode(r: &mut json::Reader<'a>) -> Result<Self, json::Error> {
+        u64::decode(r).map(Self)
+    }
+}
 
 /// An environment variable.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -69,7 +104,7 @@ pub enum Ask {
     /// [`Tell::Answer`].
     Attach {
         /// Its number.
-        session: u64,
+        session: SessionId,
     },
     /// Say this to the model: [`Event::Said`] once it hears it. During a
     /// reply that is before its next request.
@@ -156,7 +191,7 @@ pub struct Offer {
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Info {
     /// Its number.
-    pub session: u64,
+    pub session: SessionId,
     /// Its working directory.
     pub cwd: String,
     /// How it began.
@@ -191,7 +226,7 @@ pub enum Tell {
     /// You watch this session. Its model and its log follow.
     Opened {
         /// Its number.
-        session: u64,
+        session: SessionId,
         /// Your number in it (see [`Event::Said`]).
         viewer: u64,
         /// It can go on without anybody watching.

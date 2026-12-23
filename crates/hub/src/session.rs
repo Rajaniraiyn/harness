@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use proto::{Ask, Change, Event, Link, Tell, Usage};
+use proto::{Ask, Change, Event, Link, SessionId, Tell, Usage};
 
 use crate::Shared;
 use crate::chat::{Chat, Idle, Kept};
@@ -30,7 +30,7 @@ struct Viewer {
 }
 
 pub(crate) struct Session {
-    id: u64,
+    id: SessionId,
     shared: Arc<Shared>,
     chat: Chat,
     /// Who said what that the model did not hear yet. The turn under way, if
@@ -46,7 +46,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(id: u64, shared: Arc<Shared>, chat: Chat, link: Link) -> Self {
+    pub(crate) fn new(id: SessionId, shared: Arc<Shared>, chat: Chat, link: Link) -> Self {
         let mut session = Self {
             id,
             shared,

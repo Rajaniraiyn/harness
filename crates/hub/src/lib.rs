@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use proto::{Ask, Info, Link, Open, Tell};
+use proto::{Ask, Info, Link, Open, SessionId, Tell};
 use rt::sync::AtomicWaker;
 
 pub use chat::Config;
@@ -56,7 +56,7 @@ pub type Prepare = Box<dyn Fn(Open) -> Result<Setup, String> + Send + Sync>;
 
 /// A session, as the others see it.
 struct Entry {
-    id: u64,
+    id: SessionId,
     cwd: String,
     title: String,
     busy: bool,
@@ -76,12 +76,12 @@ struct State {
 }
 
 impl State {
-    fn session(&mut self, id: u64) -> Option<&mut Entry> {
+    fn session(&mut self, id: SessionId) -> Option<&mut Entry> {
         self.sessions.iter_mut().find(|e| e.id == id)
     }
 
     /// Where session `id` runs.
-    fn cwd(&self, id: u64) -> Option<&str> {
+    fn cwd(&self, id: SessionId) -> Option<&str> {
         let session = self.sessions.iter().find(|e| e.id == id);
         session.map(|e| &*e.cwd)
     }
@@ -115,7 +115,7 @@ impl Shared {
     }
 
     /// The new viewers of session `id`, whose task `waker` wakes.
-    fn mail(&self, id: u64, waker: &Waker) -> Vec<Link> {
+    fn mail(&self, id: SessionId, waker: &Waker) -> Vec<Link> {
         self.lock().session(id).map_or_else(Vec::new, |e| {
             if !e.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
                 e.waker = Some(waker.clone());
@@ -126,7 +126,7 @@ impl Shared {
 
     /// Say what session `id` is up to; `change` returns whether it ends. It
     /// does if it is not on the list any more: the hub is closing.
-    fn publish(&self, id: u64, change: impl FnOnce(&mut Entry) -> bool) -> bool {
+    fn publish(&self, id: SessionId, change: impl FnOnce(&mut Entry) -> bool) -> bool {
         let mut state = self.lock();
         let Some(entry) = state.session(id) else {
             return true;
@@ -147,13 +147,13 @@ impl Shared {
         ends
     }
 
-    fn has(&self, id: u64) -> bool {
+    fn has(&self, id: SessionId) -> bool {
         self.lock().session(id).is_some()
     }
 
     /// `link` watches session `id` from now on. (If that just ended, the
     /// link closes.)
-    fn hand(&self, id: u64, link: Link) {
+    fn hand(&self, id: SessionId, link: Link) {
         let waker = self.update(|state| {
             let entry = state.session(id)?;
             entry.mail.push(link);
@@ -165,7 +165,7 @@ impl Shared {
     }
 
     /// Every session but `id`: those of its place first, the newest first.
-    fn sessions(&self, id: u64) -> Vec<Info> {
+    fn sessions(&self, id: SessionId) -> Vec<Info> {
         let state = self.lock();
         let cwd = state.cwd(id);
         let mut list = Vec::new();
@@ -186,7 +186,7 @@ impl Shared {
     }
 
     /// How many sessions in the place of `id` nobody watches.
-    fn left(&self, id: u64) -> u64 {
+    fn left(&self, id: SessionId) -> u64 {
         let state = self.lock();
         let cwd = state.cwd(id);
         let left = |e: &&Entry| e.id != id && e.viewers == 0 && Some(&*e.cwd) == cwd;
@@ -295,8 +295,9 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
     let id = shared.update(|s| {
         s.greeting -= 1;
         s.next += 1;
+        let id = SessionId(s.next);
         let entry = Entry {
-            id: s.next,
+            id,
             cwd,
             title: String::new(),
             busy: false,
@@ -305,7 +306,7 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
             waker: None,
         };
         s.sessions.push(entry);
-        s.next
+        id
     });
     let session = session::Session::new(id, Arc::clone(&shared), chat, link);
     session.run().await;

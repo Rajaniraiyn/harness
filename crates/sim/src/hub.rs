@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use proto::{Ask, Change, Event, Link, Open, Tell};
+use proto::{Ask, Change, Event, Link, Open, SessionId, Tell};
 use rt::sim::{Policy, Sim};
 
 use crate::conn::SimConn;
@@ -138,9 +138,9 @@ enum Summing {
 /// A front end, and what it saw.
 struct Front {
     link: Link,
-    session: u64,
+    session: SessionId,
     log: Vec<Event>,
-    others: Vec<u64>,
+    others: Vec<SessionId>,
     /// One of the others was at work, when last asked.
     work: bool,
     busy: bool,
@@ -159,7 +159,7 @@ impl Front {
     async fn open(world: &World, rng: &mut Rng) -> Self {
         let mut front = Self {
             link: world.connect(rng),
-            session: 0,
+            session: SessionId::default(),
             log: Vec::new(),
             others: Vec::new(),
             work: false,
@@ -170,7 +170,7 @@ impl Front {
             unheard: VecDeque::new(),
             unsaid: Vec::new(),
         };
-        while front.session == 0 {
+        while front.session == SessionId::default() {
             front.hear().await;
         }
         front
