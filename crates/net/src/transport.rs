@@ -18,8 +18,6 @@
 //! | [`ChunkSender`] methods | transport | any (its callback thread, a reactor, a sim task) |
 //! | [`BodyControl::set_paused`] | core | the thread that pushed (pause) or polled (resume) |
 //! | [`BodyControl::cancel`] | core | the consumer's thread (drop), or the `rt` timer (total deadline) |
-//! | [`Transport::connect_ws`] | core, inside `Client::connect_ws` | the caller's executor; the future is polled there |
-//! | [`WsTransport`] methods | the [`crate::WsConnection`] owner | the caller's executor |
 //!
 //! # Ordering and terminal states (HTTP)
 //!
@@ -47,42 +45,22 @@
 //! The core does not follow redirects: a transport either follows them
 //! natively (reporting [`HeadInfo::url`]) or delivers the 3xx. Transports
 //! that decide per hop use the same policy as the platform backends.
-//!
-//! # `WebSockets`
-//!
-//! [`Transport::connect_ws`] resolves once the upgrade completed (bounded
-//! by the core with `timeouts.total`; the transport bounds the handshake
-//! with `timeouts.connect`). The [`WsTransport`] it returns closes the
-//! socket when dropped. The core validates outgoing close codes, UTF-8 of
-//! outgoing text, and routes `Close` messages to [`WsTransport::close`];
-//! the transport validates what it receives ([`validate_received`],
-//! [`parse_close`]) and fails with [`NetError::BodyLimit`] (closing with
-//! 1009) for a message over [`Prepared::max_ws_message`].
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 
 use crate::http::{HeaderMap, Method};
 use crate::url::Url;
 use bytes::Bytes;
 
-#[cfg(feature = "ws")]
-use crate::WsMessage;
 pub use crate::exchange::{
     BodyControl, COALESCE_MAX, Chunk, ChunkSender, Connection, HIGH_WATER, Head, HeadInfo,
     LOW_WATER, Pushed,
 };
 pub use crate::policy::{DEFAULT_CONNECT, EffectiveTimeouts, expected_len};
 pub use crate::util::MAX_HEAD_FIELDS;
-#[cfg(feature = "ws")]
-pub use crate::ws::{parse_close, validate_received};
 #[cfg(doc)]
 use crate::{BodyStream, NetError};
 use crate::{NetError as Error, Redirects};
-
-/// A boxed, sendable future (the same shape as `os::BoxFuture`).
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A request after core preparation: every policy is an effective value.
 #[derive(Debug, Clone)]
@@ -90,8 +68,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct Prepared {
     /// Request method.
     pub method: Method,
-    /// Absolute URL without fragment: `http(s)` for [`Transport::start`],
-    /// `ws(s)` for [`Transport::connect_ws`].
+    /// Absolute `http(s)` URL without fragment.
     pub url: Url,
     /// Caller headers merged with the client defaults (`User-Agent`
     /// included; transports add no agent string).
@@ -109,11 +86,9 @@ pub struct Prepared {
     pub decompress: bool,
     /// Attempt HTTP/3 for this origin.
     pub h3: bool,
-    /// Largest `WebSocket` message to assemble.
-    pub max_ws_message: u64,
 }
 
-/// An HTTP / `WebSocket` stack the [`crate::Client`] drives.
+/// An HTTP stack the [`crate::Client`] drives.
 ///
 /// The platform backends implement it; [`crate::ClientOptions::transport`]
 /// installs another one (the simulator's scripted servers). See the module
@@ -127,16 +102,6 @@ pub trait Transport: Send + Sync + 'static {
     /// failed to start); no `tx` call follows.
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), Error>;
 
-    /// Open a `WebSocket`; resolves after the upgrade. Default:
-    /// [`NetError::Unsupported`].
-    #[cfg(feature = "ws")]
-    fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, Error>> {
-        drop(req);
-        Box::pin(std::future::ready(Err(Error::Unsupported(
-            "WebSockets on this transport",
-        ))))
-    }
-
     /// `true` when the stack keeps no shared Alt-Svc store of its own: the
     /// core then learns HTTP/3 support from responses and sets
     /// [`Prepared::h3`] from it (`WinHTTP`, curl). Default `false`.
@@ -147,22 +112,6 @@ pub trait Transport: Send + Sync + 'static {
     /// Load what the first request would load ([`crate::Client::warm_up`];
     /// runs on `rt`'s blocking lane). Default: nothing.
     fn warm_up(&self) {}
-}
-
-/// One open `WebSocket`. Dropping it closes the socket.
-#[cfg(feature = "ws")]
-pub trait WsTransport: Send + Sync + fmt::Debug {
-    /// Send a data or ping / pong frame (never `Close`: the core routes it
-    /// to [`Self::close`]); resolves once the stack took it.
-    fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), Error>>;
-
-    /// The next message; after a `Close`, [`NetError::Protocol`]
-    /// (`websocket is closed`).
-    fn recv(&self) -> BoxFuture<'_, Result<WsMessage, Error>>;
-
-    /// Send a close frame (`code` / `reason` validated by the core) and
-    /// wait for the peer's where the stack allows.
-    fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), Error>>;
 }
 
 /// An `Arc<dyn Transport>` with a `Debug` (what [`crate::ClientOptions`] stores).

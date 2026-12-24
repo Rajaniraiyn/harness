@@ -2,10 +2,9 @@
 //! share handles. Other threads leave a [`Cmd`] in the [`Handle`]'s mailbox
 //! (one lock; only the first command of a batch pays for a
 //! `curl_multi_wakeup`); the reactor sleeps in `curl_multi_poll` until
-//! curl's timer, a socket event or a wakeup. Upgraded `WebSockets`
-//! ([`super::ws`]) are polled as extra descriptors.
+//! curl's timer, a socket event or a wakeup.
 
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
@@ -15,8 +14,6 @@ use super::ffi::{
     RawShare,
 };
 use super::transfer::{Intake, NextHop, TransferBox, transfer};
-#[cfg(feature = "ws")]
-use super::ws::{Sockets, WsCmd};
 use crate::error::NetError;
 use crate::exchange::BodyControl;
 use crate::options::ClientOptions;
@@ -81,8 +78,6 @@ pub(super) enum Cmd {
     /// The consumer drained below low water: maybe unpause.
     Flow(usize),
     Cancel(usize),
-    #[cfg(feature = "ws")]
-    Ws(WsCmd),
     /// The client is gone.
     Shutdown,
 }
@@ -185,11 +180,9 @@ pub(super) struct Reactor {
     options: Arc<ClientOptions>,
     handle: Arc<Handle>,
     http: Table<TransferBox>,
-    #[cfg(feature = "ws")]
-    ws: Sockets,
     /// The batch being applied (kept for its capacity).
     cmds: Vec<Cmd>,
-    /// The client is gone: exit once no transfer or socket is left.
+    /// The client is gone: exit once no transfer is left.
     closing: bool,
     /// Last field: freed after every easy above.
     multi: Multi,
@@ -217,8 +210,6 @@ impl Reactor {
             options,
             handle: Arc::clone(&handle),
             http: Table::default(),
-            #[cfg(feature = "ws")]
-            ws: Sockets::default(),
             cmds: Vec::new(),
             closing: false,
             multi,
@@ -246,21 +237,10 @@ impl Reactor {
 
     /// Sleep until curl or a command needs a turn.
     fn poll(&mut self) -> Result<(), (&'static str, c_int)> {
-        #[cfg(feature = "ws")]
-        let fds = self.ws.fds();
-        #[cfg(not(feature = "ws"))]
-        let fds = &mut [];
         let mut n = 0;
-        // SAFETY: `fds` is valid for its length; curl shortens the wait
-        // to its own next timeout, senders interrupt it with a wakeup.
+        // SAFETY: no descriptors of ours; curl shortens the wait to its own next timeout, senders interrupt it with a wakeup.
         let rc = unsafe {
-            (self.multi.api.multi_poll)(
-                self.multi.raw,
-                fds.as_mut_ptr(),
-                fds.len() as c_uint,
-                c_int::MAX,
-                &raw mut n,
-            )
+            (self.multi.api.multi_poll)(self.multi.raw, ptr::null_mut(), 0, c_int::MAX, &raw mut n)
         };
         if rc > 0 {
             return Err(("curl_multi_poll", rc));
@@ -286,12 +266,10 @@ impl Reactor {
             return Err(("curl_multi_perform", rc));
         }
         self.drain_done();
-        #[cfg(feature = "ws")]
-        self.ws.service(self.multi.api);
         Ok(())
     }
 
-    /// The multi failed: every transfer and socket fails, once, and the
+    /// The multi failed: every transfer fails, once, and the
     /// reactor ends; the client's next request starts a fresh one.
     #[cold]
     fn fail_all(&mut self, api: &'static str, rc: c_int) {
@@ -301,15 +279,9 @@ impl Reactor {
             // SAFETY: reactor thread, outside curl callbacks.
             unsafe { tb.get() }.tx.fail(err.clone());
         }
-        #[cfg(feature = "ws")]
-        self.ws.fail_all(&err);
     }
 
     fn finished(&self) -> bool {
-        #[cfg(feature = "ws")]
-        if !self.ws.is_empty() {
-            return false;
-        }
         self.closing && self.http.is_empty()
     }
 
@@ -325,8 +297,6 @@ impl Reactor {
                     let _ = tb.into_inner().finish(CURLE_ABORTED_BY_CALLBACK);
                 }
             }
-            #[cfg(feature = "ws")]
-            Cmd::Ws(cmd) => self.ws.command(&self.multi, cmd),
         }
     }
 
@@ -401,8 +371,6 @@ impl Reactor {
             // SAFETY: CURLINFO_PRIVATE writes one pointer (the stored id).
             let _ = unsafe { (self.multi.api.easy_getinfo)(easy, CURLINFO_PRIVATE, &raw mut id) };
             let id = id as usize;
-            #[cfg(feature = "ws")]
-            self.ws.connected(&self.multi, id, result);
             if let Some(tb) = self.http.remove(id) {
                 self.multi.remove(easy);
                 if let Some(next) = tb.into_inner().finish(result) {
@@ -425,7 +393,5 @@ impl Drop for Reactor {
                 next.tx.fail(NetError::Cancelled);
             }
         }
-        #[cfg(feature = "ws")]
-        self.ws.close_all(&self.multi);
     }
 }

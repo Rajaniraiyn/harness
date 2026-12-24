@@ -36,8 +36,7 @@ pub enum NetError {
     Tls(String),
     /// More redirects than [`crate::Redirects::max`].
     TooManyRedirects,
-    /// A body exceeded [`crate::Response::bytes_limited`]'s cap, or a
-    /// WebSocket message [`crate::ClientOptions::max_ws_message`].
+    /// A body exceeded [`crate::Response::bytes_limited`]'s cap.
     BodyLimit(u64),
     /// The operation was cancelled (dropped consumer, closed channel).
     Cancelled,
@@ -45,7 +44,7 @@ pub enum NetError {
     Invalid(String),
     /// Not available on this target, OS version or library build.
     Unsupported(&'static str),
-    /// Malformed response, framing, SSE, line or WebSocket data.
+    /// Malformed response, framing, SSE or line data.
     Protocol(String),
     /// An OS error (`errno` / Win32 code), or a backend failure without one.
     Io(IoError),

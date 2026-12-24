@@ -6,11 +6,11 @@ CRATES.md §net wins where they differ.
 ## Layout
 
 - Pure (no OS calls): `altsvc::Table`, `policy`, `url`,
-  `http` (methods, status, headers), `ws` close rules, `util` head
+  `http` (methods, status, headers), `util` head
   parsing and the id `Table`, `platform/curl/gate.rs`.
 - Exchange bridge: `exchange.rs` (head slot, body queue, flow control,
   cancel, total deadline on `rt` timers). `transport.rs` is the public
-  backend contract (`Transport`, `WsTransport`, `ChunkSender`,
+  backend contract (`Transport`, `ChunkSender`,
   `BodyControl`, `Prepared`), with a who-calls-what table in its docs.
 - Shell: `platform/curl` (Linux, dlopen), `platform/windows` (WinHTTP),
   `platform/apple` (NSURLSession), `platform/unsupported` (others).
@@ -23,9 +23,7 @@ CRATES.md §net wins where they differ.
   dev-only oracle: the properties compare the two on arbitrary input. Ours
   also refuses an empty scheme, an empty host, a repeated `@` and ports past
   65535.
-- WebSockets are the `ws` feature (on by default, off in the `harness`
-  binary, which opens none). `Transport::connect_ws` defaults to
-  `Unsupported`. The crate's own tests and proofs need the feature.
+- No WebSockets: every provider streams over HTTP.
 - The OS stack loads with the first request; `Client::warm_up` loads it ahead
   of time on the blocking lane (the app does when typing starts).
 
@@ -42,20 +40,17 @@ One reactor thread per client (512 KiB stack, `rt::linux::spawn_thread`), starte
 on first use. Commands wait in a mailbox under one lock together with the
 multi's wakeup pointer: only the first command of a batch calls
 `curl_multi_wakeup`, a turn takes the whole batch, and a mailbox closed by an
-ending reactor refuses the rest. Transfers live in a `Table` sorted by id;
-`ws::Sockets` owns everything about WebSockets.
+ending reactor refuses the rest. Transfers live in a `Table` sorted by id.
 The core follows redirects (`policy::next_hop`, a new easy per hop).
 Backpressure: `write_cb` returns `CURL_WRITEFUNC_PAUSE` once the window is
 full; `BodyControl::set_paused(false)` posts `Flow`, which unpauses.
 Head over 256 KiB or 1024 fields fails the exchange. Timeout phase:
 `PREREQFUNCTION` (curl ≥ 7.80) says whether the hop was connected.
-WebSockets: `CONNECT_ONLY = 2` + `curl_ws_*`, the handshake bounded by the
-connect timeout, received messages kept in an inbox (cancel-safe `recv`).
 
 Loopback tests (`platform/curl/tests.rs`) cover chunked SSE streaming,
 redirects with credential stripping, backpressure on an 8 MiB body,
 cancel on drop, total / idle timeouts, refused connections, oversized
-heads, a stalled WebSocket upgrade and a WebSocket echo + close.
+heads.
 
 ## Verification
 

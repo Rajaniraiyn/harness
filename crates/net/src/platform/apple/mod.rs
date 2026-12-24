@@ -6,7 +6,7 @@
 //! [`Transport::start`] (no Objective-C value crosses an `.await`); the
 //! [`delegate`] answers through the exchange's [`ChunkSender`] from the
 //! queue. Dropping the last client calls `finishTasksAndInvalidate`: bodies
-//! and `WebSockets` still open keep their tasks, whose own drops cancel them.
+//! still open keep their tasks, whose own drops cancel them.
 //!
 //! HTTP/3 comes from `CFNetwork`'s own Alt-Svc discovery, so the core learns
 //! nothing here.
@@ -14,8 +14,6 @@
 mod bridge;
 mod delegate;
 mod map;
-#[cfg(feature = "ws")]
-mod ws;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -32,17 +30,11 @@ use objc2_foundation::{
 
 use self::bridge::{nsdata_from_bytes, nsstring, nsurl};
 use self::delegate::{Hop, PendingHttp, SessionDelegate, TaskControl, sensitive_names};
-#[cfg(feature = "ws")]
-use self::ws::WebSocket;
 use crate::error::NetError;
 use crate::exchange::{BodyControl, ChunkSender};
 use crate::options::ClientOptions;
 use crate::policy::ProxyOptions;
-#[cfg(feature = "ws")]
-use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
-#[cfg(feature = "ws")]
-use crate::util::oneshot;
 
 /// "No limit" for an unset timeout: replaces `NSURLSession`'s 60 s idle and
 /// 7-day resource defaults, so a quiet SSE stream behaves as on `WinHTTP` and
@@ -142,27 +134,6 @@ impl Session {
         })
     }
 
-    /// Sync half of [`Transport::connect_ws`]: the resumed task and its
-    /// handshake result.
-    #[cfg(feature = "ws")]
-    fn start_ws(&self, req: &Prepared) -> Result<(WebSocket, oneshot::Receiver<()>), NetError> {
-        let inner = self.inner()?;
-        autoreleasepool(|_| {
-            let ns_req = Self::url_request(req, None)?;
-            let task = inner.session.webSocketTaskWithRequest(&ns_req);
-            // The core's cap (NSURLSession's default is 1 MiB).
-            task.setMaximumMessageSize(isize::try_from(req.max_ws_message).unwrap_or(isize::MAX));
-            let (tx, rx) = oneshot::channel();
-            inner
-                .delegate
-                .ivars()
-                .opening()
-                .insert(task.taskIdentifier(), tx);
-            task.resume();
-            Ok((WebSocket::new(task), rx))
-        })
-    }
-
     /// `req` as an `NSMutableURLRequest`.
     fn url_request(
         req: &Prepared,
@@ -195,21 +166,6 @@ impl Session {
 impl Transport for Session {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         self.start_http(req, tx)
-    }
-
-    /// Resolves on `didOpenWithProtocol:`; dropping the future drops the
-    /// socket, whose `Drop` cancels the handshake.
-    #[cfg(feature = "ws")]
-    fn connect_ws(
-        &self,
-        req: Prepared,
-    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        let started = self.start_ws(&req);
-        Box::pin(async move {
-            let (socket, opened) = started?;
-            opened.await?;
-            Ok(Box::new(socket) as Box<dyn WsTransport>)
-        })
     }
 }
 

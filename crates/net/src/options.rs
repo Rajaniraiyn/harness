@@ -49,7 +49,6 @@ pub struct ClientOptions {
     pub(crate) redirects: Redirects,
     pub(crate) timeouts: Timeouts,
     pub(crate) alt_svc_dir: Option<PathBuf>,
-    pub(crate) max_ws_message: u64,
     pub(crate) transport: Option<Custom>,
 }
 
@@ -77,7 +76,6 @@ impl Default for ClientOptions {
             redirects: Redirects::default(),
             timeouts: Timeouts::default(),
             alt_svc_dir: None,
-            max_ws_message: 16 << 20,
             transport: None,
         }
     }
@@ -97,8 +95,8 @@ impl ClientOptions {
         self
     }
 
-    /// Prefix for request URLs without a scheme: an absolute `http(s)` /
-    /// `ws(s)` URL with a host and no query or fragment. A request path is
+    /// Prefix for request URLs without a scheme: an absolute `http(s)`
+    /// URL with a host and no query or fragment. A request path is
     /// appended after exactly one `/` (`https://h/v1` + `/items` =
     /// `https://h/v1/items`).
     #[must_use]
@@ -172,10 +170,6 @@ setters!(ClientOptions {
     redirects: Redirects,
     /// All deadlines at once (a request may override each field).
     timeouts: Timeouts,
-    /// Largest `WebSocket` message `recv` assembles (default 16 MiB); a
-    /// bigger one fails the socket with [`crate::NetError::BodyLimit`]
-    /// (close 1009) before the buffer grows past it.
-    max_ws_message: u64,
 });
 
 /// Per-request overrides of [`ClientOptions`].

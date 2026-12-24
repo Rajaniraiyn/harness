@@ -1,6 +1,6 @@
 [package]
 name = "net"
-description = "HTTP and WebSocket client on the OS network stack, plus a simulated transport."
+description = "HTTP client on the OS network stack, plus a simulated transport."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
-
-[features]
-default = ["ws"]
-# WebSockets (about 25 KB on Linux). The crate's tests need it.
-ws = []
 
 [dependencies]
 bytes = { workspace = true }

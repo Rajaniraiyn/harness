@@ -1,8 +1,7 @@
 //! libcurl backend (`dlopen`, no link-time dependency).
 //!
 //! One reactor thread per client starts on first use and owns the curl
-//! multi and its easy handles; HTTP and `WebSockets` share it
-//! ([`reactor`]). Redirects are followed here, not by curl: each hop is a
+//! multi and its easy handles ([`reactor`]). Redirects are followed here, not by curl: each hop is a
 //! new easy built from [`crate::policy::next_hop`], so credentials stay on
 //! their origin on every curl version (CVE-2022-27776) and the proxy
 //! route is decided per hop.
@@ -10,15 +9,12 @@
 //! Floor: libcurl 7.68 with asynchronous DNS; a library that is not is
 //! skipped for the next candidate name, and [`NetError::Unsupported`] only
 //! when none qualifies. Newer features are gated by version
-//! ([`gate::since`]); `WebSockets` (feature `ws`) also need a libcurl built
-//! with them.
+//! ([`gate::since`]).
 
 mod ffi;
 pub(crate) mod gate;
 mod reactor;
 mod transfer;
-#[cfg(feature = "ws")]
-mod ws;
 
 #[cfg(test)]
 mod tests;
@@ -32,14 +28,12 @@ use reactor::{Cmd, Control, Handle, Reactor};
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
 use crate::options::ClientOptions;
-#[cfg(feature = "ws")]
-use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
 
 /// Reactor thread stack: curl + TLS callbacks are shallow.
 const REACTOR_STACK: usize = 512 * 1024;
 
-/// A process-unique transfer / socket id.
+/// A process-unique transfer id.
 fn next_id() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -114,14 +108,6 @@ impl Transport for Curl {
         handle.post(Cmd::Start(tb))
     }
 
-    #[cfg(feature = "ws")]
-    fn connect_ws(
-        &self,
-        req: Prepared,
-    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        ws::connect(self, &req)
-    }
-
     fn learns_alt_svc(&self) -> bool {
         true
     }
@@ -144,7 +130,7 @@ impl Drop for Curl {
         };
         let _ = r.handle.post(Cmd::Shutdown);
         // Only this client and the reactor hold the handle: nothing is in
-        // flight and the reactor exits now. Otherwise live bodies / sockets
+        // flight and the reactor exits now. Otherwise live bodies
         // keep it running until the last one ends; don't block on that.
         if Arc::strong_count(&r.handle) <= 2 {
             let _ = r.thread.join();

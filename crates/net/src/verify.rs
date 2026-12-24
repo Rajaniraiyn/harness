@@ -421,34 +421,6 @@ pub(crate) fn prop_status_line(line: &[u8]) {
     }
 }
 
-/// 22: a close code / reason is accepted for sending iff it is for
-/// receiving; one-byte payloads are rejected.
-pub(crate) fn prop_close_codes(code: u16, reason_len: u8) {
-    let reason = "r".repeat(usize::from(reason_len));
-    let send = crate::ws::check_close(code, &reason);
-    let recv = crate::ws::close_status(code, reason.as_bytes());
-    assert_eq!(
-        send.is_ok(),
-        recv.is_ok(),
-        "send / receive sets agree for {code}"
-    );
-    assert!(
-        matches!(send, Ok(()) | Err(NetError::Invalid(_))),
-        "send fails Invalid"
-    );
-    assert!(
-        matches!(recv, Ok(_) | Err(NetError::Protocol(_))),
-        "receive fails Protocol"
-    );
-    if send.is_ok() {
-        assert!(reason.len() <= crate::ws::MAX_CLOSE_REASON, "reason bound");
-    }
-    assert!(
-        crate::ws::parse_close(&[code.to_be_bytes()[0]]).is_err(),
-        "one byte rejected"
-    );
-}
-
 /// 23: `Debug` of a request never shows credential values, URL userinfo
 /// or body bytes.
 pub(crate) fn prop_debug_redacts(tag: u64) {
@@ -722,17 +694,6 @@ mod tests {
         bolero::check!()
             .with_type::<Vec<u8>>()
             .for_each(|l| prop_status_line(l));
-    }
-
-    #[test]
-    fn close_codes_exhaustive() {
-        let step = if cfg!(miri) { 97 } else { 1 };
-        for code in (0..=u16::MAX).step_by(step) {
-            prop_close_codes(code, 0);
-        }
-        for len in [123, 124, 255] {
-            prop_close_codes(1000, len);
-        }
     }
 
     #[test]

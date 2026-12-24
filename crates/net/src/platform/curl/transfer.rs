@@ -385,8 +385,8 @@ pub(super) fn transfer(
     Ok(tb)
 }
 
-/// Options shared by HTTP transfers and WebSocket upgrades.
-pub(super) fn common(options: &ClientOptions, e: &Easy, req: &Prepared) -> Result<(), NetError> {
+/// Options of the client.
+fn common(options: &ClientOptions, e: &Easy, req: &Prepared) -> Result<(), NetError> {
     e.set_proxy(&options.proxy, &req.url)?;
     if req.use_cookies {
         // Empty COOKIEFILE enables the in-memory cookie engine.

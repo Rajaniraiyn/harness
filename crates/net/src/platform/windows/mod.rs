@@ -4,13 +4,11 @@
 //! and would forward every caller header across origins: the `REDIRECT`
 //! callback strips credentials ([`Strip`]). Pure decisions live in
 //! [`logic`] (compiled and tested on every target); OS calls in [`ffi`];
-//! the request state machine in [`transfer`]; the WebSocket in [`ws`].
+//! the request state machine in [`transfer`].
 
 mod ffi;
 mod logic;
 mod transfer;
-#[cfg(feature = "ws")]
-mod ws;
 
 use std::ptr;
 use std::sync::{Arc, OnceLock};
@@ -23,8 +21,6 @@ use crate::error::NetError;
 use crate::exchange::ChunkSender;
 use crate::options::ClientOptions;
 use crate::policy::{self, ProxyOptions};
-#[cfg(feature = "ws")]
-use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
 
 /// Advance [`crate::network`] when the default network may have changed:
@@ -74,7 +70,7 @@ struct Session {
 /// The `WinHTTP` transport: options plus the lazily opened session.
 #[derive(Debug)]
 pub(crate) struct WinHttp {
-    /// `WinHttpOpen` deferred until the first `start` / `connect_ws`. A
+    /// `WinHttpOpen` deferred until the first `start`. A
     /// failure is not kept: the next request tries again.
     session: OnceLock<Arc<Session>>,
     /// Its proxy configuration, validated when the client is created.
@@ -117,19 +113,6 @@ impl WinHttp {
 impl Transport for WinHttp {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         transfer::start(self.session()?, req, tx)
-    }
-
-    #[cfg(feature = "ws")]
-    fn connect_ws(
-        &self,
-        req: Prepared,
-    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        let ready = self.session().map(Arc::clone);
-        Box::pin(async move {
-            let session = ready?;
-            let socket = ws::connect(&session, req).await?;
-            Ok(Box::new(socket) as Box<dyn WsTransport>)
-        })
     }
 
     fn learns_alt_svc(&self) -> bool {
@@ -227,19 +210,6 @@ struct Opened {
     connect: Handle,
     /// The credentials a redirect off the origin removes (`None`: none).
     strip: Option<Strip>,
-}
-
-impl Opened {
-    /// Status callback flags: `base`, plus `REDIRECT` when credentials may
-    /// need stripping.
-    #[cfg(feature = "ws")]
-    fn callback_flags(&self, base: u32) -> u32 {
-        if self.strip.is_some() {
-            base | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
-        } else {
-            base
-        }
-    }
 }
 
 /// Open + configure a request on a fresh connect handle (`WinHttpConnect`
@@ -404,6 +374,4 @@ impl Strip {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<WinHttp>();
-    #[cfg(feature = "ws")]
-    assert_send_sync::<ws::WinHttpWebSocket>();
 };

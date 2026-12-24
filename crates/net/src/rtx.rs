@@ -3,6 +3,4 @@
 
 #[cfg(test)]
 pub(crate) use rt::run;
-#[cfg(feature = "ws")]
-pub(crate) use rt::timeout;
 pub(crate) use rt::{Instant, JoinHandle, Sleep, now, os_callback, sleep_until, spawn_blocking};

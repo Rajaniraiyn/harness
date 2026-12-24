@@ -6,7 +6,7 @@ use bytes::Bytes;
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
-/// An HTTP request (also the WebSocket upgrade request).
+/// An HTTP request.
 ///
 /// `Debug` hides URL userinfo, credential header values and the body.
 #[derive(Clone)]

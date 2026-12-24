@@ -220,12 +220,12 @@ pub(crate) const BODY_HEADERS: [HeaderName; 5] = [
     crate::http::header::CONTENT_LOCATION,
 ];
 
-/// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
-/// onto `http(s)`, the default port explicit, the host without IPv6
+/// A URL's origin as every backend compares it (RFC 6454): the default port
+/// explicit, the host without IPv6
 /// brackets and compared case-insensitively.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Origin<'a> {
-    /// `https` / `wss`.
+    /// `https`.
     pub secure: bool,
     /// As written in the URL, minus IPv6 brackets.
     pub host: &'a str,
@@ -426,9 +426,9 @@ pub enum ProxyOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CustomProxy {
-    /// Proxy for `http://` / `ws://` targets.
+    /// Proxy for `http://` targets.
     pub http: Option<ProxyUrl>,
-    /// Proxy for `https://` / `wss://` targets.
+    /// Proxy for `https://` targets.
     pub https: Option<ProxyUrl>,
     /// Bypass patterns: `host`, `*.domain` (proper subdomains), `<local>`
     /// (single-label names), `*`; lowercase, trimmed.
@@ -448,7 +448,7 @@ impl CustomProxy {
         })
     }
 
-    /// The proxy for `target`: `https` / `wss` use the `https` proxy (else
+    /// The proxy for `target`: `https` uses the `https` proxy (else
     /// the `http` one), everything else the `http` one.
     pub fn for_target(&self, target: &Url) -> Option<&ProxyUrl> {
         if target.is_secure() {
@@ -787,8 +787,7 @@ mod tests {
         };
         let same = |a: &str, b: &str| Origin::of(&uri(a)) == Origin::of(&uri(b));
         assert!(same("https://A.com/x", "https://a.com:443/y"));
-        assert!(same("wss://a.com", "https://a.com"));
-        assert!(same("ws://a.com", "http://a.com:80"));
+        assert!(same("http://a.com", "http://a.com:80"));
         assert!(same("http://[::1]:8080/", "http://[::1]:8080/x"));
         assert!(!same("https://a.com", "http://a.com"));
         assert!(!same("https://a.com", "https://b.com"));
