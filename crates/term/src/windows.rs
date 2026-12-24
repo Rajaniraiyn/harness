@@ -1,5 +1,5 @@
 //! Windows console: console input/output modes, VT output, input as
-//! `ReadConsoleInputW` records.
+//! `ReadConsoleInputExW` records.
 //!
 //! Records mode: key records are decoded with [`vt::win32::Records`] and a
 //! burst of text keys read together becomes a paste
@@ -15,8 +15,10 @@
 //! a time-out and delivered as inputs).
 //!
 //! Waiting is a Thread Pool wait on the console input handle
-//! ([`rt::windows::HandleWait`]); no thread of ours blocks. Output is
-//! UTF-16 through `WriteConsoleW` (the code page is never touched).
+//! ([`rt::windows::HandleWait`]); no thread of ours blocks. Each call to the
+//! console asks another process, which is most of what a key costs: so one
+//! read tells too that nothing is left, and that the size is what it was.
+//! Output is UTF-16 through `WriteConsoleW` (the code page is never touched).
 //! `SetConsoleCtrlHandler` restores on Ctrl+Break, close, logoff and
 //! shutdown; an exception nobody handles restores too. Release builds have no
 //! panic messages: there a panic is an illegal instruction, and the filter
@@ -43,10 +45,9 @@ use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
-    ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo,
-    GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW,
-    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
-    WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+    ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
+    INPUT_RECORD, KEY_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
@@ -54,7 +55,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::core::BOOL;
 
 use crate::lease::{Lease, Op, Slot};
-use crate::probe::{self, Verdict};
+use crate::probe;
 
 /// How long the probe waits for the host's replies.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -62,6 +63,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const WIN32_INPUT_OFF: &[u8] = ansi::seq![ansi::Seq::Reset(ansi::Mode::Win32Input)];
 /// Units per `WriteConsoleW` (old conhost rejects very large writes).
 const CHUNK: usize = 8192;
+
+/// How long the size counts as known after a read that would have told of
+/// another.
+const FRESH: Duration = Duration::from_millis(1);
+/// Records per read.
+const RECORDS: usize = 64;
+
+/// `ReadConsoleInputExW`: return at once if nothing is there.
+const CONSOLE_READ_NOWAIT: u16 = 2;
+
+// (In every Windows there is, but not in the metadata of `windows-sys`.)
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn ReadConsoleInputExW(
+        input: HANDLE,
+        records: *mut INPUT_RECORD,
+        len: u32,
+        read: *mut u32,
+        flags: u16,
+    ) -> BOOL;
+}
 
 /// What the control handler, the exception filter and the panic hook need to give the console back.
 struct Shared {
@@ -257,6 +279,7 @@ enum Probe {
     Off,
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "they are independent")]
 pub(crate) struct Console {
     hin: Handle,
     hout: Handle,
@@ -269,10 +292,17 @@ pub(crate) struct Console {
     queue: VecDeque<TermEvent>,
     /// Thread Pool wait on the input handle, created on the first wait.
     wait: Option<rt::windows::HandleWait>,
+    /// The last read left something: no need to wait.
+    more: bool,
     /// UTF-16 output scratch, reused across frames.
     wide: Vec<u16>,
     /// The size last reported (resize events are deduplicated).
     size: Size,
+    /// The window shows the whole buffer: no change of its size without an
+    /// event. (Not with a buffer to scroll in: that keeps its height.)
+    whole: bool,
+    /// When all events were read that could tell of another size.
+    sized: Option<rt::Instant>,
 }
 
 impl std::fmt::Debug for Console {
@@ -329,23 +359,35 @@ pub(crate) fn open_std() -> io::Result<crate::Inner> {
         records: Records::new(),
         queue: VecDeque::new(),
         wait: None,
+        more: false,
         wide: Vec::new(),
         size: Size::FALLBACK,
+        whole: false,
+        sized: None,
     }))
 }
 
 impl Console {
-    /// Columns = buffer width (where the console wraps), rows = window height.
     pub(crate) fn size(&self) -> Size {
+        match self.sized {
+            Some(at) if rt::now() < at + FRESH => self.size,
+            _ => self.ask_size().0,
+        }
+    }
+
+    /// Columns = buffer width (where the console wraps), rows = window
+    /// height; and whether that is all of the buffer.
+    fn ask_size(&self) -> (Size, bool) {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: console output handle; `info` is a valid out-param.
         if unsafe { GetConsoleScreenBufferInfo(self.hout.0, &raw mut info) } == 0
             || info.dwSize.X <= 0
         {
-            return Size::FALLBACK;
+            return (Size::FALLBACK, false);
         }
         let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
-        Size::new(info.dwSize.X as u16, u16::try_from(rows).unwrap_or(0))
+        let size = Size::new(info.dwSize.X as u16, u16::try_from(rows).unwrap_or(0));
+        (size, rows == i32::from(info.dwSize.Y))
     }
 
     pub(crate) fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
@@ -373,7 +415,7 @@ impl Console {
         install_handlers();
         let _ = SHARED.lease.apply(Op::Publish);
         self.raw = true;
-        self.size = self.size();
+        (self.size, self.whole) = self.ask_size();
         let r = self.apply(in_mode, out_mode, modes.enable);
         if r.is_err() {
             let _ = self.leave_raw();
@@ -445,15 +487,6 @@ impl Console {
         }
     }
 
-    fn pending(&self) -> io::Result<u32> {
-        let mut n = 0;
-        // SAFETY: console input handle; `n` is a valid out-param.
-        if unsafe { GetNumberOfConsoleInputEvents(self.hin.0, &raw mut n) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(n)
-    }
-
     pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
         loop {
             if let Some(ev) = self.queue.pop_front() {
@@ -466,17 +499,6 @@ impl Console {
                 self.records_only(&bytes);
                 continue;
             }
-            match self.pending() {
-                Ok(0) => {}
-                Ok(_) => {
-                    // Key-ups and focus records count as pending; `fill` consumes them.
-                    if let Err(e) = self.fill() {
-                        return Poll::Ready(Err(e));
-                    }
-                    continue;
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
             if self.wait.is_none() {
                 // SAFETY: the standard input handle stays open for the process;
                 // the wait never closes it.
@@ -487,29 +509,41 @@ impl Console {
                 }
             }
             if let Some(w) = &self.wait
+                && !self.more
                 && w.poll_signaled(cx).is_pending()
             {
                 return Poll::Pending;
             }
+            // (Of key-ups and focus records nothing comes.)
+            if let Err(e) = self.fill() {
+                return Poll::Ready(Err(e));
+            }
         }
     }
 
-    /// Read what is pending (never blocks: called with records waiting).
+    /// Read what there is, if anything (never blocks).
     fn fill(&mut self) -> io::Result<()> {
-        let mut recs = [INPUT_RECORD::default(); 64];
+        let mut recs = [INPUT_RECORD::default(); RECORDS];
         let mut inputs = Vec::new();
         let mut bytes = Vec::new();
         loop {
             let mut n = 0u32;
-            // SAFETY: `recs` is valid for `recs.len()` records; returns at once
-            // since records are pending.
+            // SAFETY: `recs` is valid for `RECORDS` records, `n` a valid
+            // out-param; returns at once.
             let ok = unsafe {
-                ReadConsoleInputW(self.hin.0, recs.as_mut_ptr(), recs.len() as u32, &raw mut n)
+                ReadConsoleInputExW(
+                    self.hin.0,
+                    recs.as_mut_ptr(),
+                    RECORDS as u32,
+                    &raw mut n,
+                    CONSOLE_READ_NOWAIT,
+                )
             };
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
-            for rec in &recs[..(n as usize).min(recs.len())] {
+            self.more = n as usize >= RECORDS;
+            for rec in &recs[..(n as usize).min(RECORDS)] {
                 match u32::from(rec.EventType) {
                     KEY_EVENT => {
                         // SAFETY: `EventType == KEY_EVENT` selects the `KeyEvent` member.
@@ -537,7 +571,8 @@ impl Console {
                     }
                     WINDOW_BUFFER_SIZE_EVENT => {
                         self.flush(&mut inputs, &mut bytes);
-                        let size = self.size();
+                        let size;
+                        (size, self.whole) = self.ask_size();
                         if size != self.size {
                             self.size = size;
                             self.queue.push_back(TermEvent::Resize(size));
@@ -548,10 +583,11 @@ impl Console {
             }
             // A burst may span reads: an Enter with input behind it must not
             // be judged (Accept vs pasted newline) until the burst is in.
-            if self.vt || !wants_more(&inputs, self.pending()? > 0) {
+            if self.vt || !wants_more(&inputs, n > 0) {
                 break;
             }
         }
+        self.sized = (self.whole && !self.more).then(rt::now);
         self.flush(&mut inputs, &mut bytes);
         Ok(())
     }
@@ -572,18 +608,16 @@ impl Console {
             return;
         };
         seen.extend_from_slice(&bytes);
-        match probe::scan(seen) {
-            Verdict::Pending => {}
-            Verdict::Confirmed => {
-                // The replies go to the app's decoder too (as reports).
-                let seen = std::mem::take(seen);
-                self.probe = Probe::Confirmed;
-                self.queue.push_back(TermEvent::Bytes(seen));
-            }
-            Verdict::Refused => {
-                let seen = std::mem::take(seen);
-                self.records_only(&seen);
-            }
+        let Some(confirmed) = probe::answer(seen) else {
+            return;
+        };
+        let seen = std::mem::take(seen);
+        if confirmed {
+            // The replies go to the app's decoder too (as reports).
+            self.probe = Probe::Confirmed;
+            self.queue.push_back(TermEvent::Bytes(seen));
+        } else {
+            self.records_only(&seen);
         }
     }
 

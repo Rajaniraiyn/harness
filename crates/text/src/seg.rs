@@ -1,13 +1,13 @@
 //! Where one character, as people see it, ends and the next begins: extended
 //! grapheme clusters (UAX #29), and how many columns it takes. What each code
-//! point is to that was looked up before this was compiled: a byte each, equal
-//! runs kept once.
+//! point is to that was looked up before this was compiled: runs of equal ones,
+//! two bytes each.
 
 #[cfg(test)]
 mod reference;
 mod table;
 
-use table::{BLOCKS, LEAVES, TOP};
+use table::{BLOCKS, KINDS, STARTS};
 
 /// What a code point is where clusters break: `Grapheme_Cluster_Break`,
 /// `Indic_Conjunct_Break` and `Extended_Pictographic` in one.
@@ -70,9 +70,12 @@ const ZWJ: char = '\u{200d}';
 const AS_PICTURE: char = '\u{fe0f}';
 const AS_TEXT: char = '\u{fe0e}';
 
-/// Code points a leaf of the table is for, and leaves a block is of.
-const LEAF: usize = 8;
-const BLOCK: usize = 16;
+/// Code points there is a place for in the table: that of the first run which
+/// starts among them.
+const BLOCK: usize = 256;
+/// Hangul syllables: one with no trailing part begins every row of so many.
+const HANGUL: core::ops::RangeInclusive<usize> = 0xac00..=0xd7a3;
+const TRAILING: usize = 28;
 /// The planes that have more than one kind: the first two, and the beginning
 /// of the one with tags and variation selectors, which follows in the table.
 const PLANES: usize = 0x2_0000;
@@ -90,18 +93,28 @@ impl Kind {
     const NARROW: Self = Self(1 << 4);
     const WIDE: Self = Self(2 << 4);
 
+    /// Hangul syllables, two columns wide (the last two of [`CLASSES`]).
+    const LV: Self = Self(0x2e);
+    const LVT: Self = Self(0x2f);
+
     fn of(c: char) -> Self {
         let at = match c as usize {
+            c if HANGUL.contains(&c) => {
+                let open = (c - HANGUL.start()).is_multiple_of(TRAILING);
+                return if open { Self::LV } else { Self::LVT };
+            }
             c @ ..PLANES => c,
             0x2_0000..=0x2_fffd | 0x3_0000..=0x3_fffd => return Self::WIDE,
             c @ TAGS.. => c - TAGS + PLANES,
             _ => return Self::NARROW,
         };
-        let Some(&block) = TOP.get(at / (LEAF * BLOCK)) else {
+        let Some(&[from, to]) = BLOCKS.get(at / BLOCK..).and_then(<[u16]>::first_chunk) else {
             return Self::NARROW;
         };
-        let leaf = BLOCKS[usize::from(block)][at / LEAF % BLOCK];
-        Self(LEAVES[usize::from(leaf)][at % LEAF])
+        let (from, to) = (usize::from(from), usize::from(to));
+        // The last run that starts here or before, maybe in another block.
+        let run = from + STARTS[from..to].partition_point(|&s| usize::from(s) <= at % BLOCK);
+        Self(KINDS[run - 1])
     }
 
     fn class(self) -> Class {

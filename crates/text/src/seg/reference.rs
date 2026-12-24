@@ -1,14 +1,11 @@
 //! The table, made from what `unicode-segmentation` and `unicode-width` do
 //! (they tell nobody what they know of a code point), and compared with them.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    AS_PICTURE, AS_TEXT, BLOCK, CLASSES, Class, Kind, LEAF, PLANES, TAGS, class, cluster_cols,
+    AS_PICTURE, AS_TEXT, BLOCK, CLASSES, Class, HANGUL, Kind, PLANES, TAGS, class, cluster_cols,
     table,
 };
 use crate::graphemes;
@@ -78,55 +75,36 @@ fn kind(c: char) -> u8 {
     class | (cols as u8) << 4 | changes
 }
 
-/// `item`'s place in `all`, made if need be.
-fn place<T: Ord + Clone>(all: &mut Vec<T>, known: &mut BTreeMap<T, u16>, item: T) -> u16 {
-    *known.entry(item).or_insert_with_key(|item| {
-        all.push(item.clone());
-        u16::try_from(all.len() - 1).expect("few")
-    })
-}
-
-fn rows<T: std::fmt::Debug>(rows: &[Vec<T>]) -> String {
-    rows.iter().fold(String::new(), |mut out, row| {
-        let _ = writeln!(out, "    {row:?},");
-        out
-    })
-}
-
 fn source() -> String {
-    let end = PLANES + 0x1000;
-    let kinds: Vec<u8> = (0..end)
-        .map(|at| {
-            let c = if at < PLANES { at } else { at - PLANES + TAGS };
-            char::from_u32(c as u32).map_or(Kind::NARROW.0, kind)
+    let all: Vec<u8> = (0..PLANES + 0x1000)
+        .map(|at| match at {
+            // (Reckoned; one run here.)
+            at if HANGUL.contains(&at) => *HANGUL.start() as u32,
+            at if at < PLANES => at as u32,
+            at => (at - PLANES + TAGS) as u32,
         })
+        .map(|c| char::from_u32(c).map_or(Kind::NARROW.0, kind))
         .collect();
-    let (mut leaves, mut blocks) = (Vec::new(), Vec::new());
-    let (mut known, mut known_blocks) = (BTreeMap::new(), BTreeMap::new());
-    let ids: Vec<u16> = kinds
-        .chunks(LEAF)
-        .map(|leaf| place(&mut leaves, &mut known, leaf.to_vec()))
-        .collect();
-    let top: Vec<u16> = ids
-        .chunks(BLOCK)
-        .map(|block| place(&mut blocks, &mut known_blocks, block.to_vec()))
-        .collect();
-    let mut out = String::from(
-        "//! Written by `mise run graphemes` from what `unicode-segmentation` and `unicode-width` do.\n\n",
-    );
-    let _ = write!(
-        out,
-        "/// Which of [`BLOCKS`] each {} code points are.\n#[rustfmt::skip]\npub(super) static TOP: [u8; {}] = {top:?};\n\n\
-         /// Which of [`LEAVES`] each {LEAF} are.\n#[rustfmt::skip]\npub(super) static BLOCKS: [[u16; {BLOCK}]; {}] = [\n{}];\n\n\
-         /// A `Kind` each.\n#[rustfmt::skip]\npub(super) static LEAVES: [[u8; {LEAF}]; {}] = [\n{}];\n",
-        LEAF * BLOCK,
-        top.len(),
+    let (mut blocks, mut starts, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
+    for (at, kind) in all.iter().enumerate() {
+        if at % BLOCK == 0 {
+            blocks.push(starts.len());
+        }
+        if kinds.last() != Some(kind) {
+            starts.push(at % BLOCK);
+            kinds.push(*kind);
+        }
+    }
+    blocks.push(starts.len());
+    format!(
+        "//! Written by `mise run graphemes` from what `unicode-segmentation` and `unicode-width` do.\n\n\
+         /// Where in [`STARTS`] those are that lie in each {BLOCK} code points.\n#[rustfmt::skip]\npub(super) static BLOCKS: [u16; {}] = {blocks:?};\n\n\
+         /// Where in its block each run of equal ones starts.\n#[rustfmt::skip]\npub(super) static STARTS: [u8; {}] = {starts:?};\n\n\
+         /// The `Kind` of each run.\n#[rustfmt::skip]\npub(super) static KINDS: [u8; {}] = {kinds:?};\n",
         blocks.len(),
-        rows(&blocks),
-        leaves.len(),
-        rows(&leaves),
-    );
-    out
+        starts.len(),
+        kinds.len(),
+    )
 }
 
 #[test]
@@ -310,11 +288,8 @@ fn pictures_take_two_columns() {
 
 #[test]
 fn the_table_is_all_there() {
-    assert!(
-        table::TOP
-            .iter()
-            .all(|&b| usize::from(b) < table::BLOCKS.len())
-    );
-    let mut leaves = table::BLOCKS.as_flattened().iter();
-    assert!(leaves.all(|&l| usize::from(l) < table::LEAVES.len()));
+    assert!(table::BLOCKS.is_sorted());
+    let runs = table::BLOCKS.last().map(|&end| usize::from(end));
+    assert_eq!(runs, Some(table::STARTS.len()));
+    assert_eq!(runs, Some(table::KINDS.len()));
 }

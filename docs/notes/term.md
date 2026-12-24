@@ -35,14 +35,19 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
   first: kitty's flags are a stack. `tests/job_control.rs` runs all of this with
   the real binary under a real shell.
 * **Sizes.** `0×0` when unknown (trait contract), not the reference's 80×24.
-* **Windows probe.** Pure scanner (`probe.rs`, tested on every host) over the
-  bytes read since `CSI ? 9001 $ p CSI c`. Confirmed → bytes (incl. replies) go
+* **Windows probe.** `probe.rs` (tested on every host) looks with a `vt::Decoder`
+  for the reports among the bytes read since `CSI ? 9001 $ p CSI c`. Confirmed → bytes (incl. replies) go
   to the app as `Bytes`; refused/timeout (500 ms, `rt::sleep`) → `?9001l`, records
   mode for good, buffered bytes decoded here with `time_out()` → `Inputs`.
+* **Windows console calls** are answered by another process, 70k to 200k cycles
+  each, so a key makes as few as it can: `ReadConsoleInputExW` that does not wait
+  says that nothing is left, and the size is not asked again right after a read
+  that brought no size record (only where the window shows the whole buffer: a
+  window that is a part of it changes without a record).
 * **Non-interactive.** stdin read on `rt::spawn_blocking` (64 KiB), cancel-safe
   (the in-flight read stays in the `Tty`); `Closed` at EOF; no escapes written.
 * **`RealFs::write_atomic`** creates missing parent dirs (fresh state dir), then
   temp file `.<name>.<pid>.<n>.tmp` + `sync_all` + rename.
 
-Windows has been used in a pseudo-console (typing, pastes, `@`, history, tools);
-open: a resize there, and consoles without VT input. `mise run e2e` is for Unix.
+Windows has been used in a pseudo-console (typing, pastes, `@`, history, tools,
+resizes); open: consoles without VT input. `mise run e2e` is for Unix.

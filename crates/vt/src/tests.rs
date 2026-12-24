@@ -397,6 +397,46 @@ fn overlong_csi_is_dropped() {
 
 // ── win32-input-mode in the byte stream ────────────────────────────────────
 
+/// What conhost makes of `CSI 200~ é😀A CR CSI 201~ z` in win32-input-mode: the
+/// marks and what no key types are text, a character off the first plane is
+/// typed with Alt and the number pad, and the rest are keys of a keyboard.
+#[test]
+fn a_paste_as_records_is_one_paste() {
+    // (Key, character, down, modifiers.)
+    let mut keys = Vec::new();
+    let mark = |n: &str| -> Vec<_> {
+        let chars = format!("\x1b[{n}~").into_bytes().into_iter();
+        chars.map(|b| (0, u32::from(b), 1, 0)).collect()
+    };
+    keys.extend(mark("200"));
+    keys.extend([(0, 0xe9, 1, 0), (0, 0xe9, 0, 0)]);
+    for half in [0xd83d, 0xde00] {
+        keys.extend([(18, 0, 1, 2), (102, 0, 1, 2), (102, 0, 0, 2)]);
+        keys.push((18, half, 0, 0));
+    }
+    keys.extend([(16, 0, 1, 16), (65, 65, 1, 16), (65, 65, 0, 16)]);
+    keys.extend([(13, 13, 1, 0), (13, 13, 0, 0)]);
+    keys.extend(mark("201"));
+    keys.push((90, 122, 1, 0));
+    let mut text = String::new();
+    for (vk, unit, down, state) in keys {
+        let _ = write!(text, "\x1b[{vk};1;{unit};{down};{state};1_");
+    }
+    let whole = [Input::Paste("\u{e9}\u{1f600}A\n".to_owned()), c('z')];
+    // However it is cut into reads.
+    for cut in 0..text.len() {
+        let mut d = Decoder::new();
+        let mut got = Vec::new();
+        for part in [&text[..cut], &text[cut..]] {
+            d.extend(part.as_bytes());
+            while let Step::Input(i) = d.next(Duration::ZERO) {
+                got.push(i);
+            }
+        }
+        assert_eq!(got, whole, "cut at {cut}");
+    }
+}
+
 #[test]
 fn records_and_synthesized_text() {
     assert_eq!(

@@ -139,7 +139,7 @@ Reference: [input-and-repl.md §6](reference/input-and-repl.md). Implements
 `os::Terminal` for Unix (termios via rustix, SIGWINCH/SIGCONT self-pipe, fd
 readiness through `rt::Registration`, restore on panic and fatal signals,
 `Modes::restore` written from the handler) and Windows (console modes,
-`ReadConsoleInputW` records decoded with `vt::win32` → `TermEvent::Inputs`, or
+`ReadConsoleInputExW` records decoded with `vt::win32` → `TermEvent::Inputs`, or
 VT input → `TermEvent::Bytes`; `rt::windows::HandleWait`; console-close
 restore). Non-interactive stdin yields `TermEvent::Bytes` of whatever arrives.
 Also `term::RealFs` implementing `os::Fs` over `rt::spawn_blocking`.
