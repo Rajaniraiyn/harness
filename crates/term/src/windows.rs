@@ -18,12 +18,17 @@
 //! ([`rt::windows::HandleWait`]); no thread of ours blocks. Output is
 //! UTF-16 through `WriteConsoleW` (the code page is never touched).
 //! `SetConsoleCtrlHandler` restores on Ctrl+Break, close, logoff and
-//! shutdown.
+//! shutdown; an exception nobody handles restores too. Release builds have no
+//! panic messages: there a panic is an illegal instruction, and the filter
+//! says what can be said.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::fs::File;
 use std::future::Future as _;
-use std::io;
+use std::io::{self, Write as _};
+use std::mem::ManuallyDrop;
+use std::os::windows::io::FromRawHandle as _;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -31,15 +36,20 @@ use std::time::Duration;
 use os::{Modes, Size, TermEvent};
 use vt::Input;
 use vt::win32::{KeyRecord, Records, coalesce_paste, wants_more};
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
     ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo,
     GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
     WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
 };
 use windows_sys::core::BOOL;
 
@@ -53,7 +63,7 @@ const WIN32_INPUT_OFF: &[u8] = ansi::seq![ansi::Seq::Reset(ansi::Mode::Win32Inpu
 /// Units per `WriteConsoleW` (old conhost rejects very large writes).
 const CHUNK: usize = 8192;
 
-/// What the control handler and the panic hook need to give the console back.
+/// What the control handler, the exception filter and the panic hook need to give the console back.
 struct Shared {
     lease: Lease,
     in_h: AtomicPtr<c_void>,
@@ -97,6 +107,33 @@ fn restore() -> io::Result<()> {
     r
 }
 
+/// The process ends: take the lease for good and put the console back.
+fn fatal_restore() {
+    if SHARED.lease.fatal() {
+        // SAFETY: we moved the lease to `FATAL`.
+        let _ = unsafe { put_back(&SHARED) };
+    }
+}
+
+/// A crash: give the console back, then let the system have it.
+unsafe extern "system" fn on_fault(info: *const EXCEPTION_POINTERS) -> i32 {
+    fatal_restore();
+    // SAFETY: the system passes a valid pointer.
+    let record = unsafe { (*info).ExceptionRecord };
+    // SAFETY: and there is one in it.
+    let code = unsafe { (*record).ExceptionCode };
+    // What a panic raises under `panic=immediate-abort`, on x86 and Arm.
+    if matches!(code, EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_BREAKPOINT)
+        && let Some(stderr) = Handle::std(STD_ERROR_HANDLE)
+    {
+        // SAFETY: open, and not closed here. (Not `std::io::stderr`, whose
+        // lock this thread may hold.)
+        let mut stderr = ManuallyDrop::new(unsafe { File::from_raw_handle(stderr.0) });
+        let _ = stderr.write_all(crate::PANICKED);
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
 /// Close, logoff, shutdown end the process after the handlers: take the
 /// lease for good. Ctrl+C / Ctrl+Break may be handled by someone else and the
 /// process may go on: a plain restore.
@@ -105,10 +142,7 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> BOOL {
         kind,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
-        if SHARED.lease.fatal() {
-            // SAFETY: we moved the lease to `FATAL`.
-            let _ = unsafe { put_back(&SHARED) };
-        }
+        fatal_restore();
     } else {
         let _ = restore();
     }
@@ -254,6 +288,8 @@ impl std::fmt::Debug for Console {
 
 /// The console behind the standard handles, or the piped fallback.
 pub(crate) fn open_std() -> io::Result<crate::Inner> {
+    // SAFETY: a filter that is safe from any thread.
+    unsafe { SetUnhandledExceptionFilter(Some(on_fault)) };
     let piped = || {
         crate::Inner::Piped(crate::piped::Piped::new(
             std::io::stdin(),
@@ -566,5 +602,27 @@ impl Console {
 impl Drop for Console {
     fn drop(&mut self) {
         let _ = self.leave_raw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Run by the test below in a process of its own.
+    #[test]
+    #[ignore = "crashes"]
+    fn crash_child() {
+        let _ = super::open_std();
+        crate::trap();
+    }
+
+    /// A panic of a release build (`panic=immediate-abort`).
+    #[test]
+    fn a_trap_is_told() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "windows::tests::crash_child", "--ignored"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stderr.ends_with(crate::PANICKED), "{out:?}");
     }
 }

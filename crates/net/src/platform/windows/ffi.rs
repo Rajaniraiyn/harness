@@ -904,7 +904,7 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     let text = String::from_utf16_lossy(&buf);
     let mut map = HeaderMap::new();
     // The first line is the status line.
-    for line in text.split("\r\n").skip(1) {
+    for line in text.lines().skip(1) {
         append_header_line(&mut map, line.as_bytes())?;
     }
     Ok(map)

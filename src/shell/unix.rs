@@ -1,27 +1,56 @@
 //! `bash`, else `sh`; and process groups.
 
-use std::io;
+use std::io::{self, PipeWriter, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+pub(super) use std::process::Command;
+use std::process::{Child, Stdio};
 
+use super::log::{self, Log};
+use super::{Run, Shell};
 use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
 
 /// Bytes of a command that go in one argument: Linux takes 128 KB.
-pub(super) const LONG: usize = 120 << 10;
+const LONG: usize = 120 << 10;
 
-pub(super) fn program() -> &'static str {
+pub(super) fn program() -> PathBuf {
     let bash = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"];
     let there = |p: &&str| Path::new(p).exists();
-    if bash.iter().any(there) { "bash" } else { "sh" }
+    if bash.iter().any(there) { "bash" } else { "sh" }.into()
 }
 
-/// Have `command` run `script`, which is in `file` if it is a long one.
-pub(super) fn run(command: &mut Command, script: &str, file: Option<PathBuf>) {
-    match file {
-        Some(file) => command.arg(file),
-        None => command.arg("-c").arg(script),
-    };
+/// `bash` is there at once: nothing is started early.
+#[derive(Debug, Default)]
+pub(super) struct Early {}
+
+#[expect(clippy::unused_self, reason = "elsewhere there is something in it")]
+impl Early {
+    pub(super) fn begin(&self, _: &Shell) {}
+
+    pub(super) fn end(&self) {}
+
+    /// Run `script`; a long one is in a file, which goes as the others do.
+    #[expect(clippy::unnecessary_wraps, reason = "it can fail elsewhere")]
+    #[expect(clippy::disallowed_methods, reason = "what this file is for")]
+    pub(super) fn run(&self, shell: &Shell, script: &str) -> io::Result<Run> {
+        let mut command = Command::new(shell.program);
+        if let Some(place) = &shell.place {
+            let env = place.env.iter().map(|v| (&v.name, &v.value));
+            command.current_dir(&place.cwd).env_clear().envs(env);
+        }
+        let outputs = shell.outputs.as_deref().filter(|_| script.len() > LONG);
+        let file = outputs.and_then(|dir| {
+            let (path, mut file) = log::create(dir).ok()?;
+            file.write_all(script.as_bytes()).ok()?;
+            Some(path)
+        });
+        match file {
+            Some(file) => command.arg(file),
+            None => command.arg("-c").arg(script),
+        };
+        command.envs(super::VARS).stdin(Stdio::null());
+        Ok(Run::start(command, Log::new(shell.outputs.clone())))
+    }
 }
 
 /// A command's session: what it started and did not leave its group.
@@ -34,8 +63,9 @@ pub(super) struct Group {
 
 impl Group {
     /// Start `command` in a session of its own: no terminal to ask or to get
-    /// signals from.
-    pub(super) fn start(command: &mut Command) -> io::Result<(Child, Self)> {
+    /// signals from. All it says goes `to` there.
+    pub(super) fn start(mut command: Command, to: PipeWriter) -> io::Result<(Child, Self)> {
+        command.stdout(to.try_clone()?).stderr(to);
         // SAFETY: only async-signal-safe system calls, and no allocation.
         unsafe {
             command.pre_exec(|| {

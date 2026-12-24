@@ -70,6 +70,6 @@ The first line is about the session, every further one is an entry:
   A message with a part, block or role this version lacks fails to decode; the
   reader decides.
 
-Open: Windows and macOS code is type-checked only from Linux. A session open on
+Open: macOS code is type-checked only from Linux. A session open on
 Windows may show an old time in lists (NTFS updates the folder's when the file
 is closed).

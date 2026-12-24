@@ -26,7 +26,7 @@ OS shell (may use unsafe + OS APIs; own clippy.toml)
   rt ──── runtime on the OS scheduler + `sim` feature backend
   net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt)
   term ── os::Terminal on termios / Windows console                (dep: rt, vt, os, ansi)
-  ipc ─── the hub's socket and lock; starting this program as one  (dep: rt, os)
+  ipc ─── the hub's socket and lock; starting this program as one (Windows: any)  (dep: rt, os)
   store ─ sessions on disk, append-only JSON lines               (dep: json)
   sim ─── deterministic world + `dst` seed runner                  (dep: everything)
 bin
@@ -90,7 +90,8 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
   records (time, task id, event) for determinism checks.
 * Waking a sim task from another thread is a bug → panic.
 * No scheduling classes: everything runs at the priority the program was
-  started with, and there is one timer driver.
+  started with (on battery too: `ipc::process::hurry`), and there is one timer
+  driver.
 * `rt::linux::spawn_thread` starts every worker thread on Linux, with signals
   sent to the process blocked, so they reach only the main thread, which owns
   the terminal.
@@ -255,7 +256,9 @@ last 4 MB.
 version)` is the hub's side; what differs between Unix and Windows is in `sys`.
 The directory must be the user's alone (0700), or it is refused: keys go
 through the socket. `keep_files` has no new process inherit a file (one system
-call on Linux).
+call on Linux). On Windows `process` starts one, the hub or a shell, with the
+handles and the job it is given, and has the system not hold it back
+(`hurry`).
 
 ## store
 

@@ -170,7 +170,8 @@ and uploads are slow. From 16 KB on it is gzip for Anthropic (which refuses
 anything else) and zstd for OpenAI (which documents it), a third of the size;
 435 KB take 4 ms and 1.6 ms. The libraries are the system's: libcurl has both
 in the process already, macOS has zlib; Windows has nothing for it, so there
-`miniz_oxide` is in the program. A server that
+`net` has a small gzip of its own (18 ms for the same, built for size, on a
+laptop's battery). A server that
 is not known to take it gets plain JSON, and so does one that answers 400 or
 415. Only what is new could be compressed each time; that would save those
 milliseconds, and cost the memory of every conversation's compressed form.
@@ -233,6 +234,12 @@ on as many threads as there is work for, and what blocks has threads of its own.
   (`setsid`) is out of reach on Unix.
 * A command inherits no file of the hub, whoever opened it, and on Linux the
   kernel ends commands first when memory runs out (`oom_score_adj`).
+* On Windows a command takes 0.12 s, where it took 1.3. `PowerShell` starts
+  while the model still writes the command (`Tool::expect`) and reads it from its
+  input; one whose command did not come goes with the reply (`Tool::settle`). And on battery Windows
+  holds back processes without a window, to a third of the speed: the hub, the
+  shell and, as its job tells of them, all it starts ask not to be
+  (`ipc::process::hurry`).
 
 **Lossless.** `llm::Message` keeps everything a provider sent, signatures and
 unknown blocks included, and which server it came from. Sent back there it is
@@ -321,6 +328,15 @@ What sits at which layer:
   `cargo build --release` works on stable, without std and the profile.
 * The binary links only what it uses (features such as `net/ws`), and starts
   without the OS HTTP stack: that loads when the user begins to type.
+* Windows: `harness.manifest` asks for the segment heap (after six long replies
+  the hub has 2.9 MB committed instead of 4.3) and long paths; Winsock
+  and the random numbers, like WinHTTP, load when first called (a start costs a
+  fifth fewer cycles). `CreateProcessW` is called directly (`ipc::process`):
+  `std::process` is 18 KB there and searches `PATH` each time. A recorded profile
+  was tried and left out: 15 KB less, and no faster.
+* The same code is 684 KB there with `build-min` and 613 on Linux: 42 KB are
+  tables for unwinding, which the system's ABI asks for (and which rule out
+  LLVM's outliner), the rest mostly its calling convention.
 * Ten open terminals take 4.3 MB together, the hub included (15.6 MB when each
   had a core of its own), and nothing wakes up while they are idle.
 * Files are read, not mapped. For `.git/index`, the largest one, reading is 5%

@@ -1,6 +1,7 @@
 # Scripted replies for `mise run play` (try it by hand, offline) and for
 # tests/providers.rs. The first rule that matches answers; one with `times`
-# steps aside once used up, which is how a turn takes several rounds.
+# steps aside once used up, which is how a turn takes several rounds. The
+# commands are the same in bash and in PowerShell.
 ai:
   rules:
     # "summarize this repo": look around, two commands at once, read on, answer.
@@ -14,10 +15,10 @@ ai:
           text: I'll start with the layout and the README.
         - type: tool_call
           name: bash
-          arguments: { command: "ls -p" }
+          arguments: { command: ls }
         - type: tool_call
           name: bash
-          arguments: { command: "head -n 12 README.md" }
+          arguments: { command: cat README.md }
     - id: summary-2
       match: { textContains: summarize, tool: bash, hasToolResult: true }
       times: 1
@@ -27,8 +28,7 @@ ai:
           text: Now how big each part is.
         - type: tool_call
           name: bash
-          arguments:
-            command: "for d in */; do printf '%6d %s\\n' \"$(find \"$d\" -maxdepth 3 -type f | wc -l)\" \"$d\"; done"
+          arguments: { command: git ls-tree --long HEAD }
     - id: summary-3
       match: { textContains: summarize, tool: bash, hasToolResult: true }
       times: 1
@@ -38,7 +38,7 @@ ai:
           text: One of them may fail, which is fine.
         - type: tool_call
           name: bash
-          arguments: { command: "for i in 1 2 3; do echo \"step $i\"; sleep 0.2; done" }
+          arguments: { command: "echo 'step 1'; sleep 0.2; echo 'step 2'; sleep 0.2; echo 'step 3'" }
         - type: tool_call
           name: bash
           arguments: { command: "cat no-such-file" }
@@ -51,7 +51,7 @@ ai:
             Here is what I found.
 
             - The README says what the project is for and how to build it.
-            - The code sits in a few directories, listed above with their sizes.
+            - The code sits in a few directories, listed above.
             - One file I looked for is not there, and nothing depends on it.
 
             (A scripted answer: no model was asked.)

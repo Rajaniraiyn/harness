@@ -585,6 +585,15 @@ impl Chat {
             return Poll::Pending;
         };
         let event = std::task::ready!(turn.poll_next(agent, &mut self.world, cx));
+        match &event {
+            agent::Event::Calling(name) => {
+                if let Some(tool) = self.world.tool(name) {
+                    tool.expect();
+                }
+            }
+            agent::Event::Retrying { .. } | agent::Event::Done(_) => self.world.settle(),
+            _ => {}
+        }
         if let agent::Event::Done(outcome) = &event {
             let compacting = *compacting;
             self.turn = None;
@@ -643,6 +652,7 @@ impl Chat {
     pub(crate) fn cancel(&mut self) {
         if let (Some(running), Some(agent)) = (self.turn.take(), &mut self.agent) {
             running.turn.cancel(agent);
+            self.world.settle();
             if running.compacting.is_some() {
                 self.world.sent = None;
             }

@@ -10,6 +10,9 @@
 //! A command that outlasts its timeout loses nothing: it goes on in the
 //! background, its output in the file, until it ends (which is
 //! [news](Tool::poll_news)) or the [`Shell`], and so the session, does.
+//!
+//! `PowerShell` takes a while to start. It does so while the model writes the
+//! command, and reads that from its input once it is there.
 
 mod log;
 #[cfg_attr(unix, path = "shell/unix.rs")]
@@ -17,8 +20,8 @@ mod log;
 mod sys;
 
 use std::io::{PipeReader, Read as _};
-use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -50,6 +53,15 @@ const STACK: usize = 128 << 10;
 /// Bytes of a command that name it once it ended in the background.
 const NAME: usize = 200;
 
+/// Output is read by a model: no colors, no pagers, no editors.
+const VARS: [(&str, &str); 5] = [
+    ("TERM", "dumb"),
+    ("NO_COLOR", "1"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("GIT_EDITOR", "true"),
+];
+
 /// What the model passes.
 #[derive(Decode, Schema)]
 struct Input {
@@ -64,31 +76,33 @@ struct Input {
 /// The system's shell, as a tool.
 #[derive(Debug)]
 pub(crate) struct Shell {
-    program: &'static str,
+    program: &'static Path,
     spec: llm::Tool,
     /// Where commands run, if not where this process does.
     place: Option<Arc<proto::Open>>,
     /// Where long output goes.
     outputs: Option<PathBuf>,
     background: Arc<Background>,
+    early: sys::Early,
 }
 
 impl Shell {
     /// Output that is too long for the model goes to files in `outputs`.
     pub(crate) fn new(place: Option<Arc<proto::Open>>, outputs: Option<PathBuf>) -> Self {
         // (The hub makes one of these for each session.)
-        static PROGRAM: OnceLock<&str> = OnceLock::new();
-        let program = *PROGRAM.get_or_init(sys::program);
+        static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+        let program = PROGRAM.get_or_init(sys::program);
+        let name = program.file_stem().unwrap_or_default().to_string_lossy();
         let spec = llm::Tool {
-            name: program.into(),
             description: format!(
-                "Run a {program} command and get its output (stdout and stderr) and exit status. \
+                "Run a {name} command and get its output (stdout and stderr) and exit status. \
                  Each call is a new shell in the working directory: `cd` and variables do not \
                  carry over. There is no terminal and no input. Long output is cut in the middle \
                  and kept whole in a file. What outlasts its timeout goes on in the background; \
                  you are told when it ends."
             )
             .into(),
+            name,
             schema: Input::SCHEMA.into(),
         };
         Self {
@@ -97,37 +111,22 @@ impl Shell {
             place,
             outputs,
             background: Arc::default(),
+            early: sys::Early::default(),
         }
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "starting processes is what this file is for"
-    )]
-    fn command(&self, script: &str) -> Command {
-        let mut command = Command::new(self.program);
-        if let Some(place) = &self.place {
-            let env = place.env.iter().map(|v| (&v.name, &v.value));
-            command.current_dir(&place.cwd).env_clear().envs(env);
-        }
-        let outputs = self.outputs.as_deref().filter(|_| script.len() > sys::LONG);
-        let file = outputs.and_then(|dir| log::script(dir, script));
-        sys::run(&mut command, script, file);
-        // Output is read by a model: no colors, no pagers, no editors.
-        command
-            .stdin(Stdio::null())
-            .env("TERM", "dumb")
-            .env("NO_COLOR", "1")
-            .env("PAGER", "cat")
-            .env("GIT_PAGER", "cat")
-            .env("GIT_EDITOR", "true");
-        command
     }
 }
 
 impl Tool for Shell {
     fn spec(&self) -> &llm::Tool {
         &self.spec
+    }
+
+    fn expect(&self) {
+        self.early.begin(self);
+    }
+
+    fn settle(&self) {
+        self.early.end();
     }
 
     fn start(&self, input: &str) -> Box<dyn Running + Send> {
@@ -137,12 +136,13 @@ impl Tool for Shell {
                     Some(true) => START,
                     _ => input.timeout.unwrap_or(TIMEOUT).max(1),
                 };
+                let run = match self.early.run(self, &input.command) {
+                    Ok(run) => run,
+                    Err(e) => return failed(&format!("could not run it: {e}")),
+                };
                 let name = title(&input.command);
                 Box::new(Job {
-                    run: Some(Run::start(
-                        self.command(&input.command),
-                        Log::new(self.outputs.clone()),
-                    )),
+                    run: Some(run),
                     name: name[..name.floor_char_boundary(NAME)].to_owned(),
                     background: Arc::clone(&self.background),
                     limit,
@@ -154,7 +154,7 @@ impl Tool for Shell {
                     result: None,
                 })
             }
-            Err(e) => Box::new(Ready::new(ToolResult::error(format!("bad input: {e}")))),
+            Err(e) => failed(&format!("bad input: {e}")),
         }
     }
 
@@ -171,6 +171,10 @@ impl Drop for Shell {
     fn drop(&mut self) {
         self.background.close();
     }
+}
+
+fn failed(why: &str) -> Box<dyn Running + Send> {
+    Box::new(Ready::new(ToolResult::error(why)))
 }
 
 fn title(command: &str) -> String {
@@ -336,19 +340,17 @@ impl Shared {
     }
 
     /// Run `command` to its end (on a thread that lives as long as it does).
-    fn run(self: &Arc<Self>, mut command: Command) -> io::Result<ExitStatus> {
+    fn run(self: &Arc<Self>, command: sys::Command) -> io::Result<ExitStatus> {
         let (output, to) = io::pipe()?;
-        command.stdout(to.try_clone()?).stderr(to);
+        // (Our ends of its pipes are gone after this.)
         let mut child = self.update(|state| {
             if state.stopped {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let (child, group) = Group::start(&mut command)?;
+            let (child, group) = Group::start(command, to)?;
             state.group = Some(group);
             Ok::<_, io::Error>(child)
         })?;
-        // The command holds our copies of the pipe's writing end.
-        drop(command);
         let shared = Arc::clone(self);
         let reading = spawn("output", move || shared.read(output));
         if reading.is_err() {
@@ -423,7 +425,7 @@ impl fmt::Debug for Run {
 }
 
 impl Run {
-    fn start(command: Command, log: Log) -> Self {
+    fn start(command: sys::Command, log: Log) -> Self {
         let shared = Arc::new(Shared {
             log: Mutex::new(log),
             ..Shared::default()
@@ -629,6 +631,8 @@ impl Running for Job {
     }
 }
 
+#[cfg(test)]
+mod testing;
 #[cfg(all(test, unix))]
 #[expect(clippy::disallowed_methods, reason = "real processes, files and times")]
 mod tests;

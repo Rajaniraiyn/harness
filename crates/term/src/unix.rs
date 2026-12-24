@@ -166,8 +166,6 @@ const FAULT_SIGNALS: [libc::c_int; 5] = [
 /// What a panic raises under `panic=immediate-abort`: `ud2` on x86, `brk` on
 /// Arm.
 const PANIC_SIGNALS: [libc::c_int; 2] = [libc::SIGILL, libc::SIGTRAP];
-const PANICKED: &[u8] = b"harness stopped: it ran into a bug of its own. \
-Please report it, with what you were doing.\n";
 /// What handled [`FAULT_SIGNALS`] before us (std's stack-overflow report).
 static FAULT_NEXT: OnceLock<[libc::sigaction; FAULT_SIGNALS.len()]> = OnceLock::new();
 
@@ -201,7 +199,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _context: *
     fatal_restore(&SHARED);
     let stderr = rustix::stdio::stderr();
     if PANIC_SIGNALS.contains(&sig) && !in_background(stderr) {
-        let _ = write_patiently(stderr, PANICKED);
+        let _ = write_patiently(stderr, crate::PANICKED);
     }
     // SAFETY: the kernel passes a valid `siginfo_t` (`SA_SIGINFO`).
     let sent = unsafe { (*info).si_code } <= 0;

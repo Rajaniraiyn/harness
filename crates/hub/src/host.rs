@@ -30,6 +30,11 @@ impl World {
         let tool = self.tools.iter().find(|t| t.spec().name == name);
         tool.map(|t| &**t)
     }
+
+    /// No call is on its way any more.
+    pub(crate) fn settle(&self) {
+        self.tools.iter().for_each(|t| t.settle());
+    }
 }
 
 pub(crate) struct Bytes(net::BodyStream);

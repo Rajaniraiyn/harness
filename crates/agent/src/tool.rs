@@ -14,6 +14,12 @@ pub trait Tool: Send + Sync {
     /// conversation.
     fn spec(&self) -> &llm::Tool;
 
+    /// The model is writing a call to it: what takes long to begin may do so.
+    fn expect(&self) {}
+
+    /// The reply is over: what waits for a call that did not come may go.
+    fn settle(&self) {}
+
     /// Start it on `input`, a JSON object. An input it cannot use is
     /// answered with an error the model can act on ([`Ready`]).
     fn start(&self, input: &str) -> Box<dyn Running + Send>;

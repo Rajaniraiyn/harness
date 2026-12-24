@@ -43,6 +43,11 @@ use unix::Console;
 #[cfg(windows)]
 use windows::Console;
 
+/// Said when a release build panics.
+#[cfg(any(unix, windows))]
+const PANICKED: &[u8] = b"harness stopped: it ran into a bug of its own. \
+Please report it, with what you were doing.\n";
+
 /// What a [`Tty`] is backed by.
 #[derive(Debug)]
 pub(crate) enum Inner {
@@ -137,5 +142,20 @@ impl Terminal for Tty {
             Inner::Console(c) => c.write(bytes),
             Inner::Piped(p) => p.write(bytes),
         }
+    }
+}
+
+/// A panic of a release build (`panic=immediate-abort`).
+#[cfg(test)]
+fn trap() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: ends the process.
+    unsafe {
+        std::arch::asm!("ud2", options(noreturn))
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: ends the process.
+    unsafe {
+        std::arch::asm!("brk #1", options(noreturn))
     }
 }

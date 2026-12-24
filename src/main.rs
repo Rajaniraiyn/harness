@@ -34,6 +34,8 @@ const USER_AGENT: &str = concat!("harness/", env!("CARGO_PKG_VERSION"));
     reason = "main is where arguments are read"
 )]
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    ipc::process::hurry_up();
     let status = match config::args(std::env::args_os().skip(1)) {
         Ok(Args::Print(page)) => {
             print!("{page}");
@@ -249,11 +251,11 @@ mod tests {
         std::fs::write(top.join("AGENTS.md"), "").expect("a file");
         std::fs::create_dir(top.join("repo/.git")).expect("a repository");
         assert_eq!(guide(&deep), None, "outside of the repository");
-        let file = top.join("repo/CLAUDE.md");
+        let file = top.join("repo").join("CLAUDE.md");
         std::fs::write(&file, "").expect("a file");
         assert_eq!(guide(&deep), Some(file.clone()));
         assert!(system(&deep).contains(&*file.to_string_lossy()));
-        let file = top.join("repo/AGENTS.md");
+        let file = top.join("repo").join("AGENTS.md");
         std::fs::write(&file, "").expect("a file");
         assert_eq!(guide(&deep), Some(file));
         std::fs::remove_dir_all(&top).expect("cleaned up");

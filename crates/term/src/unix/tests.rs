@@ -335,10 +335,10 @@ fn crash_child() {
         "overflow" => {
             overflow(&[0; 1024]);
         }
-        "trap" => trap(),
+        "trap" => crate::trap(),
         #[cfg(target_os = "linux")]
         "worker trap" => {
-            let _ = rt::linux::spawn_thread("w", 64 << 10, || trap());
+            let _ = rt::linux::spawn_thread("w", 64 << 10, || crate::trap());
             std::thread::sleep(Duration::from_secs(10));
         }
         _ => {
@@ -348,21 +348,7 @@ fn crash_child() {
     }
 }
 
-/// A panic of a release build (`panic=immediate-abort`).
-fn trap() -> ! {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: ends the process.
-    unsafe {
-        std::arch::asm!("ud2", options(noreturn))
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: ends the process.
-    unsafe {
-        std::arch::asm!("brk #1", options(noreturn))
-    }
-}
-
-/// The signal [`trap`] raises.
+/// The signal [`trap`](crate::trap) raises.
 const TRAP: i32 = if cfg!(target_arch = "x86_64") {
     libc::SIGILL
 } else {

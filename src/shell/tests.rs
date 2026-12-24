@@ -1,44 +1,18 @@
 use super::log::{Ends, KEEP};
+use super::testing::{end, input, run_in, text, var};
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Instant;
-
-/// Run `input`: what was shown, and the answer.
-fn run_in(shell: &Shell, input: &str) -> (String, ToolResult) {
-    end(&mut *shell.start(input))
-}
 
 fn run(input: &str) -> (String, ToolResult) {
     run_in(&Shell::new(None, None), input)
 }
 
-fn end(job: &mut (dyn Running + Send)) -> (String, ToolResult) {
-    let mut shown = String::new();
-    rt::run(std::future::poll_fn(|cx| {
-        loop {
-            match std::task::ready!(job.poll_progress(cx)) {
-                Progress::Output(text) => shown.push_str(&text),
-                Progress::Done(result) => return Poll::Ready((shown.clone(), result)),
-            }
-        }
-    }))
-}
-
 fn news(shell: &Shell) -> String {
     let news = std::future::poll_fn(|cx| shell.poll_news(cx));
     rt::run(rt::timeout(Duration::from_secs(20), news)).expect("news")
-}
-
-fn text(result: &ToolResult) -> &str {
-    let [llm::Part::Text(text)] = &result.content[..] else {
-        panic!("{result:?}");
-    };
-    text
-}
-
-fn input(script: &str, more: &str) -> String {
-    format!("{{\"command\":{}{more}}}", json::encode(script))
 }
 
 /// A shell that keeps output in files, and where.
@@ -96,10 +70,6 @@ fn no_terminal_and_no_input() {
 /// A session's commands run in its place, not in the hub's.
 #[test]
 fn a_place_of_its_own() {
-    let var = |name: &str, value: &str| proto::Var {
-        name: name.into(),
-        value: value.into(),
-    };
     let place = proto::Open {
         cwd: "/".into(),
         env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
@@ -431,7 +401,7 @@ fn dropping_it_stops_the_tree() {
 fn a_flood_is_held_back() {
     let shell = Shell::new(None, None);
     let mut job = Job {
-        run: Some(Run::start(shell.command("yes"), Log::default())),
+        run: Some(shell.early.run(&shell, "yes").unwrap()),
         name: String::new(),
         background: Arc::default(),
         limit: 60,

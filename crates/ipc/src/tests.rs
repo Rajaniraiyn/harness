@@ -197,3 +197,31 @@ fn tools_inherit_no_connection() {
     assert!(!hub.unwrap().door.accept().unwrap().is_inherited());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Not a test when it is run with the others: what
+/// [`a_new_process_serves_the_socket_it_is_given`] starts.
+#[test]
+fn as_the_hub() {
+    if !std::env::args().skip(1).eq(["tests::as_the_hub"]) {
+        return;
+    }
+    let mut hub = Hub::new(sys::inherit().unwrap(), PathBuf::new()).unwrap();
+    rt::run(async {
+        let mut conn = poll_fn(|cx| hub.poll_accept(cx)).await.unwrap();
+        write(&mut conn, b"hello").await;
+    });
+}
+
+/// It has made no socket itself, which on Windows is not all the same.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no processes")]
+fn a_new_process_serves_the_socket_it_is_given() {
+    let dir = dir("process");
+    let mut conn = connect_or(&dir, 1, |listener| {
+        let program = std::env::current_exe()?;
+        sys::start(&program, listener, "tests::as_the_hub")
+    })
+    .unwrap();
+    assert_eq!(rt::run(read(&mut conn)), b"hello");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

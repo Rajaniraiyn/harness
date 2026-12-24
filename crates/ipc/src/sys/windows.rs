@@ -3,12 +3,10 @@
 
 use std::io::{self, ErrorKind};
 use std::os::windows::io::{
-    AsRawSocket as _, FromRawHandle as _, FromRawSocket as _, IntoRawSocket as _, OwnedHandle,
-    OwnedSocket, RawSocket,
+    AsHandle as _, AsRawSocket as _, FromRawHandle as _, FromRawSocket as _, IntoRawSocket as _,
+    OwnedHandle, OwnedSocket, RawSocket,
 };
-use std::os::windows::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::task::{Context, Poll};
 
@@ -21,14 +19,13 @@ use windows_sys::Win32::Networking::WinSock::{
     WSA_FLAG_OVERLAPPED, WSADATA, WSASocketW, WSAStartup, accept, bind as bind_to,
     connect as connect_to, ioctlsocket, listen, recv, send,
 };
-use windows_sys::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
-};
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, SetStdHandle};
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
 };
 
 use super::PIECE;
+use super::process::Start;
 
 /// Somebody listens here.
 pub(crate) type Bound = OwnedSocket;
@@ -43,14 +40,20 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
-/// A new socket, which no process inherits, and `path` as its address.
-fn socket(path: &Path) -> io::Result<(OwnedSocket, SOCKADDR_UN)> {
+/// Every process says so before its first call on a socket, whether it made
+/// that socket or was given it.
+fn start_winsock() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let mut data = WSADATA::default();
         // SAFETY: `data` is written to. (Should it fail, so does the next call.)
         let _ = unsafe { WSAStartup(0x0202, &raw mut data) };
     });
+}
+
+/// A new socket, which no process inherits, and `path` as its address.
+fn socket(path: &Path) -> io::Result<(OwnedSocket, SOCKADDR_UN)> {
+    start_winsock();
     let mut address = SOCKADDR_UN {
         sun_family: AF_UNIX,
         ..SOCKADDR_UN::default()
@@ -97,8 +100,8 @@ fn never_wait(socket: &OwnedSocket) -> io::Result<()> {
     check(unsafe { ioctlsocket(raw(socket), FIONBIO, &raw mut yes) })
 }
 
-/// Whether new processes get `handle`.
-fn inherit_handle(handle: HANDLE, yes: bool) {
+/// Whether new processes may get `handle`.
+pub(crate) fn inherit_handle(handle: HANDLE, yes: bool) {
     let flag = if yes { HANDLE_FLAG_INHERIT } else { 0 };
     // SAFETY: fails for what is not an open handle, and changes nothing then.
     let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flag) };
@@ -124,36 +127,33 @@ pub(crate) fn private(dir: &Path) -> io::Result<()> {
 
 /// Start `program` on its own, with `listener` as its input.
 pub(crate) fn start(program: &Path, listener: Bound, argument: &str) -> io::Result<()> {
-    // std gives a new process all that may be inherited, also what whoever
-    // started us had us inherit (`2> file`): the hub would hold it.
-    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: only asks.
-        inherit_handle(unsafe { GetStdHandle(id) }, false);
-    }
     // SAFETY: a socket is a handle, and this one nobody else's from here on.
     let listener = unsafe { OwnedHandle::from_raw_handle(listener.into_raw_socket() as HANDLE) };
-    let mut command = Command::new(program);
-    command
-        .arg(argument)
-        .stdin(listener)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     // Without a console it outlives the window. Whoever ends all that the
     // terminal started (a job) does not mean it either, if they let it go.
     let alone = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    let started = command
-        .creation_flags(alone | CREATE_BREAKAWAY_FROM_JOB)
-        .spawn();
-    match started {
-        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
-            command.creation_flags(alone).spawn().map(drop)
-        }
-        r => r.map(drop),
+    let start = |flags| {
+        let start = Start {
+            program,
+            arguments: argument,
+            cwd: None,
+            env: None,
+            input: listener.as_handle(),
+            output: None,
+            job: None,
+            flags,
+        };
+        start.start().map(drop)
+    };
+    match start(alone | CREATE_BREAKAWAY_FROM_JOB) {
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => start(alone),
+        r => r,
     }
 }
 
 /// Take the socket this was started with.
 pub(crate) fn inherit() -> io::Result<Bound> {
+    start_winsock();
     // SAFETY: only asks.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {

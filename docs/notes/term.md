@@ -13,9 +13,10 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
   if at default), SIGTSTP (if at default) and the Windows control handler
   (close/logoff/shutdown take the lease to `FATAL`; Ctrl+C/Break restore only).
 * **A panic of a release build** is one trap instruction (SIGILL on x86, SIGTRAP
-  on Arm; `panic=immediate-abort`): no panic hook, no message. The fault handler,
-  there from `Tty::open` on, gives the terminal back and says that it was a bug.
-  Debug builds say which. Windows has no such handler and keeps std's message.
+  on Arm, an exception on Windows; `panic=immediate-abort`): no panic hook, no
+  message. The fault handler (Windows: the unhandled-exception filter), there from
+  `Tty::open` on, gives the terminal back and says that it was a bug. Debug
+  builds say which.
 * **Unix input fd stays blocking.** `O_NONBLOCK` is a property of the open file
   description shared with the shell; reads happen only after a zero-timeout
   `poll(2)` confirmed the (possibly stale) reactor readiness.
@@ -43,4 +44,5 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
 * **`RealFs::write_atomic`** creates missing parent dirs (fresh state dir), then
   temp file `.<name>.<pid>.<n>.tmp` + `sync_all` + rename.
 
-Open: Windows code is type-checked only from Linux.
+Windows has been used in a pseudo-console (typing, pastes, `@`, history, tools);
+open: a resize there, and consoles without VT input. `mise run e2e` is for Unix.

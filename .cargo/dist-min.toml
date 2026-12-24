@@ -1,5 +1,4 @@
-# The smallest: `build --profile min`. Panic messages stay; where they come
-# from goes.
+# The smallest: `build --profile min`.
 include = ["dist-common.toml"]
 
 [unstable]

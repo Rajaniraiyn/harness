@@ -7,6 +7,9 @@
 idiomatic_version_file_enable_tools = ["rust"]
 cargo.binstall_native = true
 lockfile = true
+# What mise.lock was written with. Another one, from the user's own settings,
+# drops its entries and cannot check where a package comes from.
+npm.package_manager = "aube"
 # What is unchanged is not proved or recorded again; a `touch` is no change.
 task.source_freshness_hash_contents = true
 

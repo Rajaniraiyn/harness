@@ -61,8 +61,6 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
-# gzip where the OS has none (Windows).
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 # Small, tuned utilities.
 # Without `std` (which would add AVX2 paths picked at run time): SSE2 / NEON.
 memchr = { version = "2", default-features = false }
@@ -73,6 +71,7 @@ lexopt = "0.3"
 bolero = "0.13"
 http = "1"
 loom = "0.7"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 unicode-segmentation = "1"
 # Without `cjk`: its tables are for a width we do not ask for.
 unicode-width = { version = "0.2", default-features = false }
@@ -134,7 +133,9 @@ libc = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
 
@@ -183,7 +184,6 @@ find.opt-level = 3
 json.opt-level = 3
 llm.opt-level = 3
 memchr.opt-level = 3
-miniz_oxide.opt-level = 3
 paint.opt-level = 3
 rt.opt-level = 3
 sse.opt-level = 3
@@ -211,7 +211,6 @@ find.opt-level = "s"
 json.opt-level = "z"
 llm.opt-level = "z"
 memchr.opt-level = "s"
-miniz_oxide.opt-level = "s"
 net.opt-level = "s"
 paint.opt-level = "s"
 rt.opt-level = "s"

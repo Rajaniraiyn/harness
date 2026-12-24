@@ -11,6 +11,8 @@
 //! such sockets since 2018, but `rt` waits for them only from Windows 11 on:
 //! before that [`connect`] fails, and a front end runs a hub of its own.)
 
+#[cfg(windows)]
+pub mod process;
 #[cfg_attr(unix, path = "sys/unix.rs")]
 #[cfg_attr(windows, path = "sys/windows.rs")]
 mod sys;
