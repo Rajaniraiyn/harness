@@ -86,6 +86,7 @@ text = { path = "crates/text" }
 os = { path = "crates/os" }
 vt = { path = "crates/vt" }
 edit = { path = "crates/edit" }
+md = { path = "crates/md" }
 paint = { path = "crates/paint" }
 screen = { path = "crates/screen" }
 find = { path = "crates/find" }
@@ -183,6 +184,7 @@ edit.opt-level = 3
 find.opt-level = 3
 json.opt-level = 3
 llm.opt-level = 3
+md.opt-level = 3
 memchr.opt-level = 3
 paint.opt-level = 3
 rt.opt-level = 3
@@ -210,6 +212,7 @@ edit.opt-level = "s"
 find.opt-level = "s"
 json.opt-level = "z"
 llm.opt-level = "z"
+md.opt-level = "s"
 memchr.opt-level = "s"
 net.opt-level = "s"
 paint.opt-level = "s"
