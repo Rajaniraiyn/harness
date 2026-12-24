@@ -40,7 +40,8 @@ pub enum Step {
 /// [`win32::Records`](crate::win32::Records); records without a virtual key
 /// (text the console host synthesized, e.g. a remote terminal's bytes) are
 /// themselves VT and are decoded by a nested decoder whose output keeps its
-/// place before later physical keys.
+/// place before later physical keys. Once that is in a paste, all records are
+/// text of it.
 ///
 /// `now` passed to [`next`](Self::next) only dates new deadlines: a deadline
 /// takes effect when the caller calls [`expire`](Self::expire), so bytes that
@@ -493,8 +494,11 @@ impl Decoder {
         if self.nested {
             return;
         }
-        if rec.virtual_key == 0 {
-            // No key behind it: text the host synthesized, itself VT.
+        let pasting = self.synth.as_ref().is_some_and(|s| s.paste.is_some());
+        if rec.virtual_key == 0 || pasting {
+            // No key behind it: text the host synthesized, itself VT. Or it is
+            // between paste marks, where a host makes keys of what a keyboard
+            // could have typed: an Enter there submits nothing.
             if let Some((c, n)) = self.records.text(rec) {
                 let max = self.main.max_paste;
                 let synth = self.synth.get_or_insert_with(|| Core::new(max));

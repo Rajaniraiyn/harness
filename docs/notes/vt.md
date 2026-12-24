@@ -35,6 +35,8 @@ decisions beyond CRATES.md:
   (repeat via a held key, surrogates via `win32::Records`); records with
   `vk == 0` feed a nested decoder whose output is drained before any later
   physical key. Records inside that nested decoder are dropped.
+  Between paste marks every record is text: conhost sends the marks as text, but
+  makes keys of what a keyboard could have typed, Enter too.
 * **win32**: `key_from_record` adds F1–F24 and Insert (reference: `None`).
   Unit 0 does not clear a pending high surrogate (as the reference).
 
