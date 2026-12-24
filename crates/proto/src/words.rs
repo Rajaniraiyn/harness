@@ -20,6 +20,15 @@ pub fn usage(context: u64, all: Usage) -> String {
     format!("{} \u{b7} context {}", tokens(all), count(context))
 }
 
+/// How full the conversation is; nothing while it is short.
+pub fn context(used: u64, window: u64) -> String {
+    match (used, used.saturating_mul(100).checked_div(window)) {
+        (0..1_000, _) => String::new(),
+        (_, None) => format!("{} context", count(used)),
+        (_, Some(share)) => format!("{} context ({share}%)", count(used)),
+    }
+}
+
 /// Where the conversation went back to.
 pub fn rewound(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
@@ -71,7 +80,14 @@ fn count(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Usage, tokens};
+    use super::{Usage, context, tokens};
+
+    #[test]
+    fn context_is_a_share_where_that_is_known() {
+        assert_eq!(context(420, 200_000), "");
+        assert_eq!(context(42_000, 200_000), "42.0k context (21%)");
+        assert_eq!(context(42_000, 0), "42.0k context");
+    }
 
     #[test]
     fn dollars_follow_the_tokens() {

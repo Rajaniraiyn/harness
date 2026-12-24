@@ -46,7 +46,7 @@ pub(crate) struct Viewer {
     seen: u64,
     /// and what the last one said: that, whether the session works, and how
     /// many lines wait. (Others cannot, without its asking for something.)
-    told: Option<(u64, bool, usize)>,
+    told: Option<(u64, bool, usize, u64, u64)>,
     /// How many questions it was asked, and what the last one is about while
     /// it is open.
     asked: u64,
@@ -654,6 +654,7 @@ impl Session {
     /// Tell everybody where things are, if that is news.
     fn state(&mut self) {
         let busy = self.is_busy();
+        let (context, window) = (self.chat.context(), self.chat.window());
         for v in &mut self.viewers {
             // (That is not taken care of yet.)
             if v.leaving.is_some() {
@@ -661,7 +662,7 @@ impl Session {
             }
             let said = self.queue.iter().filter(|(by, _)| *by == v.id);
             let waits = said.map(|(_, text)| text).chain(&v.queue);
-            let now = Some((v.seen, busy, waits.clone().count()));
+            let now = Some((v.seen, busy, waits.clone().count(), context, window));
             if v.told != now {
                 let waits = waits.cloned().collect();
                 v.told = now;
@@ -669,6 +670,8 @@ impl Session {
                     seen: v.seen,
                     busy,
                     waits,
+                    context,
+                    window,
                 });
             }
         }

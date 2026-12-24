@@ -1,0 +1,133 @@
+══ a reply in Markdown, 80 columns
+harness · anthropic/claude-opus-5-6
+
+› what does it do?
+
+What it does
+
+The painter writes only what is new: see extend_live (src/lib.rs:932).
+
+1. It keeps body, the bytes it wrote.
+2. It compares.
+   • A line that grew is appended to.
+   • Else it paints a frame.
+
+│ Nothing wakes while idle.
+
+── rust
+/// Rows of `n`.
+let n: usize = 42; // answer
+println!("{n}");
+──
+
+Case     │ Bytes    │ Notes
+─────────┼──────────┼─────────
+key      │ 40       │ one row
+resize   │ 900      │ a | b
+
+────────
+That is all.
+
+──── 40.0k in (40.0k cached) · 7 out
+› message · / commands · @ files
+  claude-opus-5-6 · 40.0k context (4%) · w
+
+══ a turn with tools: a diff, a build, a failure
+harness · anthropic/claude-opus-5-6
+
+› rename it
+
+I will change paint and build it.
+
+✓ edit src/lib.rs  +2 -1
+  @@ -12,4 +12,5 @@ fn paint
+       let rows = 3;
+  -    let old = rows;
+  +    let new = rows + 1;
+  +    check(new);
+   }
+✓ $ cargo build  12s
+     Compiling part0
+     Compiling part1
+  … 5 more lines
+     Compiling part7
+     Compiling part8
+      Finished in 12s
+
+Now the tests.
+
+✗ $ cargo test -p paint  3.0s  exit code: 101
+  error[E0425]: no `nwe` here
+   --> src/lib.rs:12
+
+It does not build: nwe is a typo.
+
+──── 120.0k in (120.0k cached) · 21 out · 15s
+› message · / commands · @ files
+  claude-opus-5-6 · 40.0k context (4%) · w
+
+══ the same while the build runs and a message waits, 40 columns
+harness · anthropic/claude-opus-5-6
+
+› rename it
+
+I will change paint and build it.
+
+✓ edit src/lib.rs  +2 -1
+  @@ -12,4 +12,5 @@ fn paint
+       let rows = 3;
+  -    let old = rows;
+  +    let new = rows + 1;
+  +    check(new);
+   }
+● $ cargo build
+      Finished in 12s
+› and tell me what is slow in it
+› ↑ to edit what waits
+  Esc to stop here and send this
+
+══ requests that fail, and a turn that is stopped
+harness · anthropic/claude-opus-5-6
+
+› hi
+
+! HTTP 529: overloaded; trying again in 0.5s
+✗ error: HTTP 401: bad key
+
+────
+› again
+
+I look.
+
+✗ $ sleep 99  3.9s  stopped
+
+──── cancelled · 40.0k in (40.0k cached) · 7 out · 4.0s
+› /nope
+✗ unknown command /nope (try /help)
+› message · / commands · @ files
+  claude-opus-5-6 · 40.0k context (4%) · w
+
+══ a question
+harness · anthropic/claude-opus-5-6
+
+› /model
+model
+› cl
+  › anthropic/claude-a  Claude A
+  Enter picks · Esc goes back · ↑↓ move
+
+══ commands
+harness · anthropic/claude-opus-5-6
+
+› /re
+  › /resume  [name]  go on with another session, or a saved one
+    /rewind  [number]  go back to before a message (files stay as they are)
+  claude-opus-5-6 · w
+
+══ a very small terminal
+than it.
+
+──── 40.0k in (40.0k cac
+hed) · 7 out
+› message · / commands
+

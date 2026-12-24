@@ -59,7 +59,7 @@ structure below is what changes.
 Each layer knows only the one below by its types, and can be used without the
 ones above. Every crate that is pure by its nature is `#![no_std]` with
 `alloc` (`json`, `sse`, `llm`, `agent`, `ansi`, `text`, `vt`, `edit`, `find`,
-`paint`, `screen`): files, clocks, threads, sockets and the environment are not
+`md`, `paint`, `screen`): files, clocks, threads, sockets and the environment are not
 forbidden there but do not exist. `mise run check-targets` compiles them for a
 target without an OS, where no dependency could bring them back.
 
@@ -251,7 +251,8 @@ models start to imitate; the log keeps it for the way back.
 **The terminal does the layout.** Transcript lines are printed whole, once;
 wrapping, reflow, scrollback, selection and links are the terminal's. Only
 the line being written and the prompt below it are ever repainted, and a line
-that only grew is not: what is new is written after what is there.
+that only grew is not: what is new is written after what is there. So a tool call
+is printed when it is over, and Markdown is read a line at a time (`md`).
 
 **Control sequences are values.** `ansi::Seq` names each one; `seq![…]` joins
 constant ones into a `&'static [u8]` while compiling, `Seq::write` formats the
@@ -284,6 +285,7 @@ What sits at which layer:
 | `vt` decoder | no panic, bounded state, chunking-invariance | ✓ | ✓ | input is attacker-controlled (paste, remote) |
 | `edit` buffer | cursor on grapheme boundary, mentions atomic, undo∘redo = id | ✓ | ✓ | |
 | `paint` | frame fits the screen, cursor lands where the model says | ✓ | ✓ (VT screen model) | |
+| `md` | | ✓ no letter lost; a line in the making shows what it will say | | |
 | `find` | index parser never reads out of bounds; score monotone in matches | ✓ | | `.git/index` is untrusted input |
 | `sse` | | ✓ any cuts, same events | ✓ | |
 | `json` | strings, escapes and skipping stay in bounds | ✓ both ways | ✓ | |

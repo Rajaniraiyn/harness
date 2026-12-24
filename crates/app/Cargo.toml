@@ -12,10 +12,12 @@ workspace = true
 
 [dependencies]
 edit = { workspace = true }
+md = { workspace = true }
 os = { workspace = true }
 paint = { workspace = true }
 proto = { workspace = true }
 rt = { workspace = true }
+text = { workspace = true }
 vt = { workspace = true }
 
 [dev-dependencies]

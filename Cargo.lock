@@ -47,6 +47,7 @@ dependencies = [
  "hub",
  "json",
  "llm",
+ "md",
  "net",
  "os",
  "paint",
@@ -54,6 +55,7 @@ dependencies = [
  "rt",
  "screen",
  "store",
+ "text",
  "vt",
 ]
 

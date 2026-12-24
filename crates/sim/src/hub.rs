@@ -285,7 +285,9 @@ impl Front {
                 self.turns = 0;
                 (self.busy, self.summing) = (false, Summing::No);
             }
-            Tell::State { seen, busy, waits } => {
+            Tell::State {
+                seen, busy, waits, ..
+            } => {
                 assert!(self.seen <= seen && seen <= self.sent, "it counts");
                 // (It is, too, when a turn is about to begin.)
                 assert!(busy || !self.busy, "as the log has it");

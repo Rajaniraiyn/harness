@@ -10,6 +10,7 @@ pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
   ansi ── control sequences as values → bytes, `Size`                      (no deps)
   vt ──── bytes / console records → vt::Input                      (dep: ansi, memchr)
   edit ── buffer, tokens, undo, kill ring, history, menu, keymap   (dep: text, vt)
+  md ──── lines of Markdown → pieces of text and how each looks    (dep: text)
   paint ─ prompt-region frames + transcript into scrollback        (dep: text, ansi)
   screen  VT screen model: test oracle + simulator's terminal     (dep: text)
   find ── .git/index → candidates, fuzzy ranking                   (no deps)
@@ -21,7 +22,7 @@ pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
   proto ─ front end ⇄ hub: `Ask`, `Tell`, `Event`, `Link`          (dep: os)
 async glue (no OS calls of its own; time and tasks via rt)
   hub ─── sessions, models, tools, commands, `@` search, history   (dep: agent, proto, find, edit, net, rt)
-  app ─── the terminal front end: prompt, keys, looks              (dep: proto, edit, paint, vt, rt)
+  app ─── the terminal front end: prompt, keys, looks              (dep: proto, edit, paint, md, vt, rt)
 OS shell (may use unsafe + OS APIs; own clippy.toml)
   rt ──── runtime on the OS scheduler + `sim` feature backend
   net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt)
@@ -176,15 +177,25 @@ input-and-repl.md §8 (9–18); `Editor::check()` asserts them.
 ## paint
 
 Reference §4, §5.2. Pure painter: `Painter::frame(&View, Size, &mut Vec<u8>)`,
-cursor-only frames, `print_above(&[Span])` (a line for the terminal's
+cursor-only frames, `print_above(&Line)` (a line for the terminal's
 scrollback above the prompt region, printed with the next frame), `finish(&View, Size, &mut Vec<u8>)` (final frame shows the whole
 submitted input, not the 8-row window), OSC 133 marks, synchronized output.
 `View` is plain data (prompt, text, cursor, token ranges + labels, placeholder,
-menu items + selection + anchor column, notes above the input, the live line)
-so paint
-does not depend on edit. `Span`/`Style` are the styled-text types. The live
+menu items + selection + anchor column, notes above the input, a footer below
+all, the live line) so paint
+does not depend on edit. All of these but the input are `Line`s: text in runs of
+one `Style`. A short screen does without the footer first, then without notes. The live
 line is the one still being written; it takes half the screen at most. While it
 only grows, `frame` writes just the new text; with nothing new, nothing.
+
+## md
+
+Markdown as it streams. `Markdown::line` takes a finished line and gives its
+pieces, `peek` those of the line being written; between lines it keeps 28 bytes
+(inside a code block, column widths of a table), so how a stream was cut cannot
+matter. Marks go once they are known to be marks; one that nothing closes stays.
+Lines are not joined, wrapped, framed or indented. A row of a table is as wide as
+the rows above it need. Code is coloured by what most languages share.
 
 ## screen
 
@@ -303,9 +314,15 @@ pub async fn run(caps: Caps, first: Option<String>) -> std::io::Result<i32>;   /
   so under `rt::sim` the whole session is deterministic.
 * After every handled event, in debug builds and under sim, it calls
   `Editor::check()` and `Painter::check()` (invariant oracles).
-* Tools may run at once; they are shown one after the other, cut to their
-  first three and last three lines (one line left out is shown instead).
-  While one runs, its newest line is the live line. The model gets what the tool returns.
+* Tools may run at once. While they do, each is a row above the input (the
+  first with its newest line); a call that is over is printed, in the order of
+  the calls: a row with how it went and how long it took, then the first two and
+  last three lines of its output (one line left out is shown instead). Of a diff
+  it is twelve each, and the row counts them. The model gets what the tool returns.
+* Below the input are the keys that matter now, the model, its effort, how full
+  the conversation is (`Tell::State`) and the directory, as far as they fit.
+* A colour repeats what a sign or word says. Under `NO_COLOR` Markdown is shown
+  as it was written. `screens.txt` has what all of it looks like, as a test.
 * Esc / Ctrl+C during a turn has the hub cancel it: the body is dropped (→ transport
   cancel), so are the tools, and the log keeps what was said.
 * One command table for the terminal and for pipes: `/help`, `/clear`,

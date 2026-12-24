@@ -2,9 +2,7 @@
 //! Under Kani an ASCII model stands in for what the proofs reach (the Unicode
 //! tables are out of scope for the model checker; see docs/VERIFICATION.md).
 
-pub(crate) use text::{
-    col_to_offset, cols, escape, is_boundary, plain_ascii, strip_escapes, visible,
-};
+pub(crate) use text::{col_to_offset, cols, is_boundary, plain_ascii, strip_escapes, visible};
 
 #[cfg(not(kani))]
 pub(crate) use text::{grapheme_cols, grapheme_indices};

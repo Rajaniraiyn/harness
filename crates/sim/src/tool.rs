@@ -16,7 +16,7 @@ use crate::transport::{ServerLog, nonce};
 /// Its name.
 pub const NAME: &str = "run";
 /// Output lines shown from the start, and from the end (`app`'s choice).
-const HEAD: u64 = 3;
+const HEAD: u64 = 2;
 const TAIL: u64 = 3;
 
 /// What a call asks for.
@@ -108,9 +108,13 @@ impl Input {
         out
     }
 
-    /// What the screen shows of it, title first.
+    /// What the screen shows of it: the title, on the same row how it failed
+    /// if it printed nothing, then its output.
     pub(crate) fn shown(&self) -> Vec<String> {
         let mut shown = vec![self.title()];
+        if self.lines == 0 && self.fail {
+            shown.push(self.answer());
+        }
         let mut lines: Vec<String> = self.output().lines().map(str::to_owned).collect();
         let cut = self.lines.saturating_sub(HEAD + TAIL);
         if cut > 1 {
@@ -118,9 +122,6 @@ impl Input {
             lines.splice(HEAD as usize..(HEAD + cut) as usize, [more]);
         }
         shown.extend(lines);
-        if self.lines == 0 && self.fail {
-            shown.push(self.answer());
-        }
         shown
     }
 }
