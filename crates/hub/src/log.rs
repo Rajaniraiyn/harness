@@ -294,12 +294,12 @@ mod tests {
             title: String::new(),
         };
         let done = |nth| Event::Finished { nth, error: None };
-        let long = "\u{e9}".repeat(PIECE);
+        let accents = "\u{e9}".repeat(PIECE);
         log.clear();
         for event in [
             started(0),
             started(1),
-            output(0, &long),
+            output(0, &accents),
             output(1, "a"),
             output(0, "\u{e8}\n"),
             done(1),
@@ -309,7 +309,7 @@ mod tests {
         }
         let told = events(&log);
         // (The last character told and the one in the result begin alike.)
-        let results = [format!("{long}\u{e9}"), "b".to_owned()].map(ToolResult::ok);
+        let results = [format!("{accents}\u{e9}"), "b".to_owned()].map(ToolResult::ok);
         let results = Arc::new(results.to_vec());
         log.share(&Message::Tools(Arc::clone(&results)));
         log.check();
