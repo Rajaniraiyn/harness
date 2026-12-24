@@ -521,7 +521,7 @@ impl Easy {
         self.api.check(rc)
     }
 
-    /// Native connect + idle deadlines (the total deadline is the core's).
+    /// Native connect + idle deadlines.
     pub(super) fn timeouts(
         &self,
         connect: std::time::Duration,

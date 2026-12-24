@@ -54,7 +54,7 @@ connect timeout, received messages kept in an inbox (cancel-safe `recv`).
 Loopback tests (`platform/curl/tests.rs`) cover chunked SSE streaming,
 redirects with credential stripping, backpressure on an 8 MiB body,
 cancel on drop, the idle timeout, refused connections, oversized
-heads, a stalled WebSocket upgrade and a WebSocket echo + close.
+heads. `tests/websocket.rs` runs the sockets on whatever stack the host has.
 
 ## Verification
 
