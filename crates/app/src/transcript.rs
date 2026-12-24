@@ -138,9 +138,8 @@ impl Call {
             self.diff = Diff::Header;
         } else if self.diff == Diff::Open {
             // (What a command prints may begin like that, and be none.)
-            let is_command = self.title.starts_with("$ ");
             self.diff = match first {
-                b'+' | b'-' | b' ' if !is_command => Diff::Lines,
+                b'+' | b'-' | b' ' if !self.is_command() => Diff::Lines,
                 _ if line.starts_with("--- ") => Diff::Header,
                 _ => Diff::No,
             };
@@ -149,6 +148,22 @@ impl Call {
             self.added += usize::from(first == b'+');
             self.removed += usize::from(first == b'-');
         }
+    }
+
+    /// How a line of the diff looks. (Only what commands print has headers:
+    /// in an edit `--- a` is a comment that went.)
+    fn change(&self, line: &str) -> Style {
+        let header = line.starts_with("+++ ") || line.starts_with("--- ");
+        match line.as_bytes().first() {
+            _ if header && self.is_command() => DIM,
+            Some(b'+') => GOOD,
+            Some(b'-') => BAD,
+            _ => DIM,
+        }
+    }
+
+    fn is_command(&self) -> bool {
+        self.title.starts_with("$ ")
     }
 
     fn is_diff(&self) -> bool {
@@ -231,20 +246,17 @@ impl Call {
             if whole || is_first || nth >= kept - last {
                 line.clear();
                 line.push("  ", PLAIN);
-                line.push(text, if self.is_diff() { change(text) } else { DIM });
+                line.push(
+                    text,
+                    if self.is_diff() {
+                        self.change(text)
+                    } else {
+                        DIM
+                    },
+                );
                 print(line);
             }
         }
-    }
-}
-
-/// How a line of a diff looks.
-fn change(line: &str) -> Style {
-    let header = line.starts_with("+++ ") || line.starts_with("--- ");
-    match line.as_bytes().first() {
-        Some(b'+') if !header => GOOD,
-        Some(b'-') if !header => BAD,
-        _ => DIM,
     }
 }
 

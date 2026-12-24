@@ -3,6 +3,8 @@
 //! <name>`) only choose inputs.
 
 use paint::Line;
+#[cfg(test)]
+use paint::Style;
 use proto::Event;
 
 use crate::look::Look;
@@ -220,6 +222,32 @@ mod tests {
         let long = "+a line\n".repeat(40);
         let long = call("edit a.rs", &long, None);
         assert_eq!((long.len(), &*long[13]), (26, "  \u{2026} 16 more lines"));
+    }
+
+    /// What the edit tool prints: all at once, no headers, several places.
+    #[test]
+    fn an_edit_shows_its_diff() {
+        let diff = "@@ -3,3 +3,3 @@\n a\n--- old\n+-- new\n \n@@ -15,1 +15,2 @@\n-b\n+c\n+d\n";
+        let events = [
+            Event::Started {
+                nth: 0,
+                title: "edit a.sql".into(),
+            },
+            Event::Output {
+                nth: 0,
+                text: diff.into(),
+            },
+            Event::Finished {
+                nth: 0,
+                error: None,
+            },
+        ];
+        let is = |text: &str, style| Line::new("  ", Style::PLAIN).with(text, style);
+        let (bad, good) = (crate::look::BAD, crate::look::GOOD);
+        let lines = lines(events, true);
+        assert_eq!(lines[1].text(), "\u{2713} edit a.sql  +3 -2");
+        assert_eq!(lines[4..6], [is("--- old", bad), is("+-- new", good)]);
+        assert_eq!(lines.len(), 11);
     }
 
     /// The Linux console has few signs; what they say is the same.
