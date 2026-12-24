@@ -199,7 +199,9 @@ fn branches() {
     say(&mut third, "g");
     assert_eq!(conversation(&store, third.id(), None), ["g"]);
 
-    // The first is gone: the rest is still told.
+    // The first is gone: the rest is still told. (Windows keeps a file that
+    // is open.)
+    drop(session);
     fs::remove_file(
         files(&dir.0)
             .iter()
@@ -288,6 +290,8 @@ fn unknown_and_damaged() {
     ] {
         file.write_all(line).unwrap();
     }
+    // (On Windows a session is not opened while somebody else can write it.)
+    drop(file);
     assert_eq!(conversation(&store, id, None), ["a", "b", "c"]);
     let mut session = store.open(id).unwrap();
     assert_eq!(say(&mut session, "d"), 6);
