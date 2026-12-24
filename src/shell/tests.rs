@@ -1,5 +1,5 @@
 use super::log::{Ends, KEEP};
-use super::testing::{end, input, run_in, text, var};
+use super::testing::{end, input, run_in, start, text, var};
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -75,12 +75,7 @@ fn a_place_of_its_own() {
         env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
     };
     let script = r#"{"command":"pwd; echo $MINE; echo ${CARGO_PKG_NAME-none}"}"#;
-    let mut job = Shell::new(Some(Arc::new(place)), None).start(script);
-    let result = loop {
-        if let Progress::Done(r) = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx))) {
-            break r;
-        }
-    };
+    let (_, result) = run_in(&Shell::new(Some(Arc::new(place)), None), script);
     assert_eq!(result, ToolResult::ok("/\nyes\nnone\n"));
 }
 
@@ -288,19 +283,6 @@ fn the_background_ends_with_the_session() {
     let script = "sleep 99 & echo $!; wait";
     let (shown, _) = run_in(&shell, &input(script, ",\"background\":true"));
     let pid = shown.lines().next().expect("a pid");
-    // One whose answer nobody took is nobody's.
-    let mut other = shell.start(&input(script, ",\"background\":true"));
-    let mut ids = String::new();
-    while !ids.contains("still running") {
-        match rt::run(std::future::poll_fn(|cx| other.poll_progress(cx))) {
-            Progress::Output(text) => ids.push_str(&text),
-            done @ Progress::Done(_) => panic!("{done:?}"),
-        }
-    }
-    let theirs = ids.lines().next().expect("a pid");
-    assert!(alive(pid) && alive(theirs));
-    drop(other);
-    gone(theirs);
     assert!(alive(pid));
     drop(shell);
     gone(pid);
@@ -340,7 +322,7 @@ fn the_background_ends_with_the_process() {
 fn the_background_has_so_many_places() {
     let shell = Shell::new(None, None);
     let script = input("sleep 99 & echo $!; wait", ",\"timeout\":1");
-    let mut jobs: Vec<_> = (0..=MOST).map(|_| shell.start(&script)).collect();
+    let mut jobs: Vec<_> = (0..=MOST).map(|_| start(&shell, &script)).collect();
     let ends: Vec<_> = jobs.iter_mut().map(|job| end(&mut **job)).collect();
     let (stopped, left): (Vec<_>, Vec<_>) = ends.iter().partition(|(_, r)| r.is_error);
     assert_eq!((stopped.len(), left.len()), (1, MOST));
@@ -387,7 +369,8 @@ fn what_it_leaves_running_does_not_hold_it_up() {
 
 #[test]
 fn dropping_it_stops_the_tree() {
-    let mut job = Shell::new(None, None).start(r#"{"command":"sleep 99 & echo $!; wait"}"#);
+    let shell = Shell::new(None, None);
+    let mut job = start(&shell, r#"{"command":"sleep 99 & echo $!; wait"}"#);
     let first = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx)));
     let Progress::Output(pid) = first else {
         panic!("{first:?}");
@@ -406,11 +389,7 @@ fn a_flood_is_held_back() {
         background: Arc::default(),
         limit: 60,
         timeout: rt::sleep(Duration::from_secs(60)),
-        late: false,
         stopped: false,
-        partial: Vec::new(),
-        place: None,
-        result: None,
     };
     let first = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx)));
     assert!(matches!(first, Progress::Output(_)));

@@ -68,8 +68,8 @@ pub trait Running {
 pub enum Progress {
     /// Something to show while it runs; the model does not get it.
     Output(String),
-    /// Its answer.
-    Done(ToolResult),
+    /// Its answer, and the last of what there is to show.
+    Done(ToolResult, String),
 }
 
 /// What happens in a turn, to show it.
@@ -315,8 +315,11 @@ impl<H: Host> Turn<H> {
                         self.events.push_back(Event::Output { nth, text });
                         None
                     }
-                    Some((i, nth, Progress::Done(result))) => {
+                    Some((i, nth, Progress::Done(result, text))) => {
                         tools.remove(i);
+                        if !text.is_empty() {
+                            self.events.push_back(Event::Output { nth, text });
+                        }
                         let error = result.is_error.then(|| first_line(&result));
                         self.events.push_back(Event::Finished { nth, error });
                         agent.result(nth, result)

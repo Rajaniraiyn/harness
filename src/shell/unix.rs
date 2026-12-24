@@ -3,10 +3,10 @@
 use std::io::{self, PipeWriter, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-pub(super) use std::process::Command;
-use std::process::{Child, Stdio};
+pub(super) use std::process::Child;
+use std::process::{Command, Stdio};
 
-use super::log::{self, Log};
+use super::log;
 use super::{Run, Shell};
 use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
 
@@ -49,7 +49,8 @@ impl Early {
             None => command.arg("-c").arg(script),
         };
         command.envs(super::VARS).stdin(Stdio::null());
-        Ok(Run::start(command, Log::new(shell.outputs.clone())))
+        let outputs = shell.outputs.clone();
+        Ok(Run::start(outputs, |to| Group::start(command, to)))
     }
 }
 
@@ -64,7 +65,7 @@ pub(super) struct Group {
 impl Group {
     /// Start `command` in a session of its own: no terminal to ask or to get
     /// signals from. All it says goes `to` there.
-    pub(super) fn start(mut command: Command, to: PipeWriter) -> io::Result<(Child, Self)> {
+    fn start(mut command: Command, to: PipeWriter) -> io::Result<(Child, Self)> {
         command.stdout(to.try_clone()?).stderr(to);
         // SAFETY: only async-signal-safe system calls, and no allocation.
         unsafe {

@@ -11,9 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+json = { workspace = true }
 llm = { workspace = true }
 
 [dev-dependencies]
 bolero = { workspace = true }
-json = { workspace = true }
 llm = { workspace = true, features = ["testing"] }

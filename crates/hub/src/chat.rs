@@ -118,20 +118,24 @@ impl Chat {
     pub(crate) fn new(
         config: Config,
         client: net::Client,
-        tools: Vec<Box<dyn Tool>>,
+        mut tools: Vec<Box<dyn Tool>>,
         subs: Option<sub::Tools>,
     ) -> Self {
-        let specs = tools.iter().map(|t| t.spec().clone());
+        let spent = Arc::default();
+        tools.push(Box::new(sub::Agents {
+            client: client.clone(),
+            tools: subs,
+            spent: Arc::clone(&spent),
+        }));
         let mut chat = Self {
             config: agent::Config {
                 system: config.system,
-                tools: specs.chain(subs.is_some().then(sub::spec)).collect(),
+                tools: tools.iter().map(|t| t.spec().clone()).collect(),
             },
             world: World {
                 client,
                 tools,
-                subs,
-                spent: Arc::default(),
+                spent,
                 sent: None,
                 asked: None,
             },
@@ -442,7 +446,7 @@ impl Chat {
         self.turn = None;
         self.warming = None;
         self.aside = Usage::default();
-        self.world.spent = Arc::default();
+        *self.spent() = Usage::default();
         self.begin = 0;
         self.turns.clear();
         if let Some(agent) = &mut self.agent {
@@ -470,9 +474,8 @@ impl Chat {
         Some(text)
     }
 
-    /// Another that has come as far. What it took so far stays with this one.
-    pub(crate) fn fork(&self, tools: Vec<Box<dyn Tool>>) -> Self {
-        let subs = self.world.subs.clone();
+    /// Have `fresh` come as far. What it took so far stays with this one.
+    pub(crate) fn fork(&self, fresh: Self) -> Self {
         let mut chat = Self {
             agent: self.agent.as_ref().map(|a| a.fork(agent::CANCELLED)),
             begin: self.begin,
@@ -480,7 +483,7 @@ impl Chat {
             compact: self.compact,
             keeper: self.keeper.as_ref().map(Keeper::fork),
             config: self.config.clone(),
-            ..Self::new(Config::default(), self.world.client.clone(), tools, subs)
+            ..fresh
         };
         chat.models = Models::new(self.models.providers().to_vec());
         (chat.world.sent, chat.world.asked) = (self.world.sent, self.world.asked);
@@ -524,14 +527,11 @@ impl Chat {
     /// `news`: no user did.
     pub(crate) fn start<'a>(&mut self, texts: impl Iterator<Item = &'a str>, news: bool) -> bool {
         self.cancel();
+        let spent = std::mem::take(&mut *self.spent());
         let Some(agent) = &mut self.agent else {
             return false;
         };
-        let spent = std::mem::take(&mut self.world.spent);
-        self.aside = sum(
-            self.aside,
-            *spent.lock().unwrap_or_else(PoisonError::into_inner),
-        );
+        self.aside = sum(self.aside, spent);
         self.begin = agent.log().len();
         let texts: Vec<&str> = texts.collect();
         if !news {
@@ -661,9 +661,6 @@ impl Chat {
 
     /// What a call to tool `name` is about, for the user.
     pub(crate) fn title(&self, name: &str, input: &str) -> String {
-        if name == sub::NAME {
-            return sub::title(input);
-        }
         let tool = self.world.tool(name);
         tool.map_or_else(String::new, |t| t.title(input))
     }

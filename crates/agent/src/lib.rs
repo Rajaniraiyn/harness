@@ -35,4 +35,4 @@ pub use crate::core::{
     is_note,
 };
 pub use drive::{Body, Event, Host, Progress, Response, Running, Turn};
-pub use tool::{Ready, Tool};
+pub use tool::{Ready, Tool, about, begin};

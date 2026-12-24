@@ -19,7 +19,7 @@ mod log;
 #[cfg_attr(windows, path = "shell/windows.rs")]
 mod sys;
 
-use std::io::{PipeReader, Read as _};
+use std::io::{PipeReader, PipeWriter, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -27,7 +27,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use std::{fmt, io, thread};
 
-use agent::{Progress, Ready, Running, Tool};
+use agent::{Agent, Progress, Running, Tool};
 use json::{Decode, Schema};
 use llm::ToolResult;
 
@@ -94,15 +94,13 @@ impl Shell {
         let program = PROGRAM.get_or_init(sys::program);
         let name = program.file_stem().unwrap_or_default().to_string_lossy();
         let spec = llm::Tool {
-            description: format!(
-                "Run a {name} command and get its output (stdout and stderr) and exit status. \
-                 Each call is a new shell in the working directory: `cd` and variables do not \
-                 carry over. There is no terminal and no input. Long output is cut in the middle \
-                 and kept whole in a file. What outlasts its timeout goes on in the background; \
-                 you are told when it ends."
-            )
-            .into(),
             name,
+            description: "Run a command and get its output (stdout and stderr) and exit status. \
+                          Each call is a new shell in the working directory: `cd` and variables \
+                          do not carry over. There is no terminal and no input. Long output is \
+                          cut in the middle and kept whole in a file. What outlasts its timeout \
+                          goes on in the background; you are told when it ends."
+                .into(),
             schema: Input::SCHEMA.into(),
         };
         Self {
@@ -129,37 +127,27 @@ impl Tool for Shell {
         self.early.end();
     }
 
-    fn start(&self, input: &str) -> Box<dyn Running + Send> {
-        match json::decode::<Input>(input) {
-            Ok(input) => {
-                let limit = match input.background {
-                    Some(true) => START,
-                    _ => input.timeout.unwrap_or(TIMEOUT).max(1),
-                };
-                let run = match self.early.run(self, &input.command) {
-                    Ok(run) => run,
-                    Err(e) => return failed(&format!("could not run it: {e}")),
-                };
-                let name = title(&input.command);
-                Box::new(Job {
-                    run: Some(run),
-                    name: name[..name.floor_char_boundary(NAME)].to_owned(),
-                    background: Arc::clone(&self.background),
-                    limit,
-                    timeout: rt::sleep(Duration::from_secs(limit)),
-                    late: false,
-                    stopped: false,
-                    partial: Vec::new(),
-                    place: None,
-                    result: None,
-                })
-            }
-            Err(e) => failed(&format!("bad input: {e}")),
-        }
+    fn start(&self, input: &str, _: &Agent) -> Box<dyn Running + Send> {
+        agent::begin(input, |input: Input| {
+            let limit = match input.background {
+                Some(true) => START,
+                _ => input.timeout.unwrap_or(TIMEOUT).max(1),
+            };
+            let run = self.early.run(self, &input.command);
+            let name = title(&input.command);
+            Ok(Job {
+                run: Some(run.map_err(|e| format!("could not run it: {e}"))?),
+                name: name[..name.floor_char_boundary(NAME)].to_owned(),
+                background: Arc::clone(&self.background),
+                limit,
+                timeout: rt::sleep(Duration::from_secs(limit)),
+                stopped: false,
+            })
+        })
     }
 
     fn title(&self, input: &str) -> String {
-        title(&json::decode::<Input>(input).map_or_else(|_| input.to_owned(), |i| i.command))
+        title(&agent::about(input, |i: Input| i.command))
     }
 
     fn poll_news(&self, cx: &mut Context<'_>) -> Poll<String> {
@@ -171,10 +159,6 @@ impl Drop for Shell {
     fn drop(&mut self) {
         self.background.close();
     }
-}
-
-fn failed(why: &str) -> Box<dyn Running + Send> {
-    Box::new(Ready::new(ToolResult::error(why)))
 }
 
 fn title(command: &str) -> String {
@@ -234,7 +218,7 @@ impl Background {
     fn poll(&self, cx: &mut Context<'_>) -> Poll<String> {
         let mut list = self.lock();
         for i in 0..list.left.len() {
-            if let Poll::Ready(exit) = list.left[i].run.poll_end(cx) {
+            if let Poll::Ready(Next::End(exit)) = list.left[i].run.poll_next(cx) {
                 let left = list.left.remove(i);
                 drop(list);
                 return Poll::Ready(left.news(&exit));
@@ -290,6 +274,16 @@ struct State {
     waker: Option<Waker>,
 }
 
+impl State {
+    /// Take what is fresh as text. A character it ends in the middle of
+    /// waits for the rest.
+    fn text(&mut self) -> String {
+        let rest = self.fresh.len() - log::unfinished(&self.fresh);
+        let rest = self.fresh.split_off(rest);
+        String::from_utf8_lossy_owned(std::mem::replace(&mut self.fresh, rest))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Shared {
     state: Mutex<State>,
@@ -339,15 +333,19 @@ impl Shared {
         self.room.notify_all();
     }
 
-    /// Run `command` to its end (on a thread that lives as long as it does).
-    fn run(self: &Arc<Self>, command: sys::Command) -> io::Result<ExitStatus> {
+    /// Run what `begin` starts to its end (on a thread that lives as long as
+    /// it does).
+    fn run(
+        self: &Arc<Self>,
+        begin: impl FnOnce(PipeWriter) -> io::Result<(sys::Child, Group)>,
+    ) -> io::Result<ExitStatus> {
         let (output, to) = io::pipe()?;
         // (Our ends of its pipes are gone after this.)
         let mut child = self.update(|state| {
             if state.stopped {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let (child, group) = Group::start(command, to)?;
+            let (child, group) = begin(to)?;
             state.group = Some(group);
             Ok::<_, io::Error>(child)
         })?;
@@ -424,15 +422,27 @@ impl fmt::Debug for Run {
     }
 }
 
+/// What a command does next.
+enum Next {
+    /// It says something (and somebody watches).
+    Output(String),
+    /// It ended, and its output is complete.
+    End(io::Result<ExitStatus>),
+}
+
 impl Run {
-    fn start(command: sys::Command, log: Log) -> Self {
+    /// What `begin` starts, its output going where that is told.
+    fn start(
+        outputs: Option<PathBuf>,
+        begin: impl FnOnce(PipeWriter) -> io::Result<(sys::Child, Group)> + Send + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
-            log: Mutex::new(log),
+            log: Mutex::new(Log::new(outputs)),
             ..Shared::default()
         });
         let run = Arc::clone(&shared);
         let started = spawn("command", move || {
-            let exit = run.run(command);
+            let exit = run.run(begin);
             run.update(|s| s.exit = Some(exit));
         });
         if let Err(e) = started {
@@ -444,13 +454,13 @@ impl Run {
         }
     }
 
-    /// Its end, once the output is complete too, and taken.
-    fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<ExitStatus>> {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Next> {
         let mut state = self.shared.lock();
-        if !state.fresh.is_empty() {
-            // It came just now, and nobody would say so.
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
+        let text = state.text();
+        if !text.is_empty() {
+            drop(state);
+            self.shared.room.notify_all();
+            return Poll::Ready(Next::Output(text));
         }
         if state.exit.is_some() {
             let grace = self.grace.get_or_insert_with(|| rt::sleep(GRACE));
@@ -459,7 +469,7 @@ impl Run {
                 && let Some(exit) = state.exit.take()
             {
                 state.stopped = true;
-                return Poll::Ready(exit);
+                return Poll::Ready(Next::End(exit));
             }
         }
         state.waker = Some(cx.waker().clone());
@@ -487,35 +497,14 @@ struct Job {
     /// Seconds until it does.
     limit: u64,
     timeout: rt::Sleep,
-    late: bool,
     /// It was late, and there was no place for it.
     stopped: bool,
-    /// The start of a character cut by a read.
-    partial: Vec<u8>,
-    /// Its id, and its place in the background: it goes there with the answer
-    /// (without one, nobody would know of it).
-    place: Option<(u32, Arc<()>)>,
-    /// What is left to report once all output is.
-    result: Option<ToolResult>,
 }
 
 impl Job {
-    /// `fresh` as text; a character it ends in the middle of waits for the
-    /// rest.
-    fn text(&mut self, fresh: Vec<u8>) -> String {
-        let mut text = std::mem::take(&mut self.partial);
-        if text.is_empty() {
-            text = fresh;
-        } else {
-            text.extend(fresh);
-        }
-        self.partial = text.split_off(text.len() - log::unfinished(&text));
-        String::from_utf8_lossy_owned(text)
-    }
-
-    /// The timeout is over: send it to the background, or stop it if that is
-    /// full. What to show of it, if it goes on.
-    fn outlast(&mut self) -> Option<String> {
+    /// The timeout is over: send it to the background and say so, or stop it
+    /// if that is full.
+    fn outlast(&mut self) -> Option<Progress> {
         let shared = Arc::clone(&self.run.as_ref()?.shared);
         let mut state = shared.lock();
         // It has yet to start, or it just ended: we are woken for either.
@@ -529,7 +518,7 @@ impl Job {
         group.outlast_nobody();
         let id = group.id();
         state.unseen = true;
-        let fresh = std::mem::take(&mut state.fresh);
+        let shown = state.text();
         drop(state);
         shared.room.notify_all();
         let (text, whereabouts) = {
@@ -544,32 +533,37 @@ impl Job {
             self.limit,
             Group::how_to_stop(id)
         );
-        self.place = Some((id, place));
-        self.result = Some(ToolResult::ok(noted(text, &note)));
-        Some(format!("{}\n{note}\n", self.text(fresh)))
+        self.background.add(Left {
+            run: self.run.take()?,
+            id,
+            name: std::mem::take(&mut self.name),
+            _place: place,
+        });
+        let shown = format!("{shown}\n{note}\n");
+        Some(Progress::Done(ToolResult::ok(noted(text, &note)), shown))
     }
 
     /// How it ended, as the model reads it; and a line for the user if it
     /// did not end well.
-    fn finish(&self, log: Log, exit: &io::Result<ExitStatus>) -> (ToolResult, Option<String>) {
+    fn finish(&self, log: Log, exit: &io::Result<ExitStatus>) -> Progress {
         let note = match exit {
-            _ if self.stopped => Some(format!(
+            _ if self.stopped => format!(
                 "stopped after {} s: {MOST} commands are in the background already",
                 self.limit
-            )),
-            Ok(status) if status.success() => None,
-            Ok(status) => Some(status.to_string()),
-            Err(e) => Some(format!("could not run it: {e}")),
-        };
-        let mut text = log.text();
-        let Some(note) = note else {
-            if text.trim().is_empty() {
-                "(no output)".clone_into(&mut text);
+            ),
+            Ok(status) if status.success() => {
+                let mut text = log.text();
+                if text.trim().is_empty() {
+                    "(no output)".clone_into(&mut text);
+                }
+                return Progress::Done(ToolResult::ok(text), String::new());
             }
-            return (ToolResult::ok(text), None);
+            Ok(status) => status.to_string(),
+            Err(e) => format!("could not run it: {e}"),
         };
         let note = format!("[{note}]");
-        (ToolResult::error(noted(text, &note)), Some(note))
+        let result = ToolResult::error(noted(log.text(), &note));
+        Progress::Done(result, format!("\n{note}\n"))
     }
 }
 
@@ -584,55 +578,27 @@ fn noted(mut text: String, note: &str) -> String {
 
 impl Running for Job {
     fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Progress> {
-        if let Some(result) = self.result.take() {
-            if let Some((id, place)) = self.place.take()
-                && let Some(run) = self.run.take()
-            {
-                self.background.add(Left {
-                    run,
-                    id,
-                    name: std::mem::take(&mut self.name),
-                    _place: place,
-                });
-            }
-            return Poll::Ready(Progress::Done(result));
-        }
-        self.late = self.late || poll(&mut self.timeout, cx);
-        if self.late
-            && !self.stopped
-            && let Some(shown) = self.outlast()
+        if !self.stopped
+            && poll(&mut self.timeout, cx)
+            && let Some(done) = self.outlast()
         {
-            return Poll::Ready(Progress::Output(shown));
+            return Poll::Ready(done);
         }
         let Some(run) = &mut self.run else {
             return Poll::Pending;
         };
-        let fresh = std::mem::take(&mut run.shared.lock().fresh);
-        if !fresh.is_empty() {
-            run.shared.room.notify_all();
-            let text = self.text(fresh);
-            if !text.is_empty() {
-                return Poll::Ready(Progress::Output(text));
+        Poll::Ready(match std::task::ready!(run.poll_next(cx)) {
+            Next::Output(text) => Progress::Output(text),
+            Next::End(exit) => {
+                let log = run.shared.take_log();
+                self.finish(log, &exit)
             }
-        }
-        let Some(run) = &mut self.run else {
-            return Poll::Pending;
-        };
-        let exit = std::task::ready!(run.poll_end(cx));
-        let log = run.shared.take_log();
-        let (result, note) = self.finish(log, &exit);
-        match note {
-            None => Poll::Ready(Progress::Done(result)),
-            Some(note) => {
-                self.result = Some(result);
-                Poll::Ready(Progress::Output(format!("\n{note}\n")))
-            }
-        }
+        })
     }
 }
 
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 #[cfg(all(test, unix))]
 #[expect(clippy::disallowed_methods, reason = "real processes, files and times")]
 mod tests;
