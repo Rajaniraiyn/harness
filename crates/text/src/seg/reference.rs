@@ -1,14 +1,12 @@
 //! The table, made from what `unicode-segmentation` and `unicode-width` do
 //! (they tell nobody what they know of a code point), and compared with them.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    AS_PICTURE, AS_TEXT, BLOCK, CLASSES, Class, HANGUL, KIND_BITS, Kind, LONG, PLANES, REST, TAGS,
-    class, cluster_cols, table,
+    AS_PICTURE, AS_TEXT, BLOCK, CLASSES, Class, HANGUL, Kind, PLANES, TAGS, class, cluster_cols,
+    table,
 };
 use crate::graphemes;
 
@@ -77,27 +75,6 @@ fn kind(c: char) -> u8 {
     class | (cols as u8) << 4 | changes
 }
 
-/// The runs of a block, as [`RUNS`](table::RUNS) has them.
-fn runs(block: &[u8], kinds: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut runs = block.chunk_by(|a, b| a == b).peekable();
-    while let Some(run) = runs.next() {
-        let kind = kinds.binary_search(&run[0]).expect("listed");
-        assert!(kind < 1 << KIND_BITS);
-        let (len, more) = match run.len() {
-            _ if runs.peek().is_none() => (REST, None),
-            n if n < LONG => (n, None),
-            n => (
-                LONG,
-                Some(u8::try_from(n - LONG).expect("shorter than a block")),
-            ),
-        };
-        out.push(u8::try_from(len << KIND_BITS | kind).expect("a byte"));
-        out.extend(more);
-    }
-    out
-}
-
 fn source() -> String {
     let all: Vec<u8> = (0..PLANES + 0x1000)
         .map(|at| match at {
@@ -108,25 +85,25 @@ fn source() -> String {
         })
         .map(|c| char::from_u32(c).map_or(Kind::NARROW.0, kind))
         .collect();
-    let kinds: Vec<u8> = BTreeSet::from_iter(all.iter().copied())
-        .into_iter()
-        .collect();
-    let (mut blocks, mut data, mut known) = (Vec::new(), Vec::new(), BTreeMap::new());
-    for block in all.chunks(BLOCK) {
-        blocks.push(*known.entry(block).or_insert_with(|| {
-            let at = data.len();
-            data.extend(runs(block, &kinds));
-            at
-        }));
+    let (mut blocks, mut starts, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
+    for (at, kind) in all.iter().enumerate() {
+        if at % BLOCK == 0 {
+            blocks.push(starts.len());
+        }
+        if kinds.last() != Some(kind) {
+            starts.push(at % BLOCK);
+            kinds.push(*kind);
+        }
     }
+    blocks.push(starts.len());
     format!(
         "//! Written by `mise run graphemes` from what `unicode-segmentation` and `unicode-width` do.\n\n\
-         /// Every `Kind` there is.\n#[rustfmt::skip]\npub(super) static KINDS: [u8; {}] = {kinds:?};\n\n\
-         /// Where in [`RUNS`] each {BLOCK} code points begin.\n#[rustfmt::skip]\npub(super) static BLOCKS: [u16; {}] = {blocks:?};\n\n\
-         /// How many of which of the [`KINDS`] follow each other.\n#[rustfmt::skip]\npub(super) static RUNS: [u8; {}] = {data:?};\n",
-        kinds.len(),
+         /// Where in [`STARTS`] those are that lie in each {BLOCK} code points.\n#[rustfmt::skip]\npub(super) static BLOCKS: [u16; {}] = {blocks:?};\n\n\
+         /// Where in its block each run of equal ones starts.\n#[rustfmt::skip]\npub(super) static STARTS: [u8; {}] = {starts:?};\n\n\
+         /// The `Kind` of each run.\n#[rustfmt::skip]\npub(super) static KINDS: [u8; {}] = {kinds:?};\n",
         blocks.len(),
-        data.len(),
+        starts.len(),
+        kinds.len(),
     )
 }
 
@@ -309,19 +286,10 @@ fn pictures_take_two_columns() {
     }
 }
 
-/// Every block has a last run, and every run a kind.
 #[test]
 fn the_table_is_all_there() {
-    for &from in &table::BLOCKS {
-        let mut runs = table::RUNS[usize::from(from)..].iter();
-        loop {
-            let run = usize::from(*runs.next().expect("a last one"));
-            assert!(run % (1 << KIND_BITS) < table::KINDS.len());
-            match run >> KIND_BITS {
-                REST => break,
-                LONG => assert!(runs.next().is_some()),
-                _ => {}
-            }
-        }
-    }
+    assert!(table::BLOCKS.is_sorted());
+    let runs = table::BLOCKS.last().map(|&end| usize::from(end));
+    assert_eq!(runs, Some(table::STARTS.len()));
+    assert_eq!(runs, Some(table::KINDS.len()));
 }
