@@ -227,8 +227,7 @@ fn system(cwd: &Path) -> String {
          made together run side by side. `@path` in a message names a file there; look at it when \
          it matters.{guide}\n\nCarry on until what was asked is done and checked. Ask first only \
          where a step is hard to undo or the choice is the user's. Leave changes that are not \
-         yours as they are. Then say plainly what you did and what did not work.\n\nReplies are \
-         shown as plain text: do without Markdown tables and headings.",
+         yours as they are. Then say plainly what you did and what did not work.",
         std::env::consts::OS,
         std::env::consts::ARCH,
         cwd.display(),

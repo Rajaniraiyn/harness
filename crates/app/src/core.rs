@@ -30,6 +30,8 @@ pub(crate) struct Core {
     /// of](Tell::State::seen), and of how much it did.
     sent: u64,
     seen: u64,
+    /// How long the conversation is, and may be.
+    pub(crate) context: (u64, u64),
     /// We stopped the turn: until the hub says that it is over, nothing of it
     /// counts any more.
     stopping: bool,
@@ -48,6 +50,7 @@ impl Core {
             shown: false,
             sent: 0,
             seen: 0,
+            context: (0, 0),
             stopping: false,
             warm: false,
         }
@@ -103,8 +106,15 @@ impl Core {
                 (self.busy, self.stopping) = (false, false);
             }
             Tell::Model { model } => self.model = std::mem::take(model),
-            Tell::State { seen, busy, waits } => {
+            Tell::State {
+                seen,
+                busy,
+                waits,
+                context,
+                window,
+            } => {
                 (self.seen, self.busy) = (*seen, *busy);
+                self.context = (*context, *window);
                 self.waits = std::mem::take(waits);
                 if !self.owes() {
                     self.stopping = false;
@@ -237,6 +247,8 @@ mod tests {
             seen: 2,
             busy: false,
             waits: Vec::new(),
+            context: 0,
+            window: 0,
         };
         assert!(core.heard(state).is_some());
         assert!(!core.is_running() && !core.owes() && !core.is_shown());

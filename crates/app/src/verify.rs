@@ -2,50 +2,71 @@
 //! of truth; the bolero harnesses (L1 random inputs, L2 `mise run fuzz app
 //! <name>`) only choose inputs.
 
+use paint::Line;
+#[cfg(test)]
+use paint::Style;
 use proto::Event;
 
+use crate::look::Look;
 use crate::transcript::Transcript;
 
-/// What a turn shows, in order: printed lines, then the live one.
-fn shown(events: impl IntoIterator<Item = Event>) -> Vec<String> {
+fn look(color: bool) -> Look {
+    Look::new(None, color)
+}
+
+/// What a turn shows, in order: the lines it prints.
+fn lines(events: impl IntoIterator<Item = Event>, color: bool) -> Vec<Line> {
     let mut lines = Vec::new();
-    let mut t = Transcript::default();
-    let mut print = |l: &[paint::Span<'_>]| lines.push(l.iter().map(|s| s.text).collect());
+    let mut t = Transcript::new(look(color));
+    let mut print = |l: &Line| lines.push(l.clone());
     for e in events {
-        t.event(e, &mut print);
+        t.event(e, None, &mut print);
     }
-    t.stop(&mut print);
-    assert_eq!(t.live().text, "", "nothing is left over");
+    t.stop(None, &mut print);
+    assert_eq!(t.live().text(), "", "nothing is left over");
     lines
 }
 
-/// Prose comes out as it went in, line by line, however it was cut: only
-/// the empty lines it starts with are gone, and carriage returns before
-/// line ends. A line leaves in one piece unless it is huge.
-pub(crate) fn prop_prose(pieces: &[String]) {
-    let text = pieces.concat();
-    let lines = shown(pieces.iter().cloned().map(|text| Event::Text { text }));
-    let text = text.trim_start_matches(['\n', '\r']);
-    let mut want: Vec<_> = text
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r').to_owned())
-        .collect();
-    if text.ends_with('\n') || text.is_empty() {
-        want.pop();
-    } else if let Some(last) = text.rsplit('\n').next() {
-        last.clone_into(want.last_mut().expect("a line"));
-    }
-    assert_eq!(lines, want);
+fn shown(events: impl IntoIterator<Item = Event>, color: bool) -> Vec<String> {
+    let lines = lines(events, color);
+    lines.iter().map(|l| l.text().to_owned()).collect()
 }
 
-/// A tool's output, however it was cut: its first three lines and its last
+/// However prose was cut on its way, it looks the same. Without colors every
+/// line comes out as it went in: only blank ones at the ends are gone, and
+/// those that follow another (outside of code); and carriage returns before
+/// line ends.
+pub(crate) fn prop_prose(pieces: &[String]) {
+    let said = |text: &String| Event::Text { text: text.clone() };
+    let text = pieces.concat();
+    for color in [false, true] {
+        let whole = lines([said(&text)], color);
+        assert_eq!(lines(pieces.iter().map(said), color), whole, "{text:?}");
+        let blank = |l: &Line| l.text().trim().is_empty();
+        if color {
+            continue;
+        }
+        // (The first sets the reply apart.)
+        assert!(whole.is_empty() || blank(&whole[0]));
+        let mut want = text.split('\n').map(|l| l.trim_end_matches('\r'));
+        for line in whole.iter().filter(|l| !blank(l)) {
+            assert_eq!(want.find(|l| !l.trim().is_empty()), Some(line.text()));
+        }
+        assert!(want.all(|l| l.trim().is_empty()), "{text:?}: {whole:?}");
+        if !text.contains("```") && !text.contains("~~~") {
+            assert!(!whole.windows(2).any(|w| blank(&w[0]) && blank(&w[1])));
+        }
+    }
+}
+
+/// A tool's output, however it was cut: its first two lines and its last
 /// three, and how many are missing (never just one: it is shown). Tools
 /// running side by side show as if they ran one after the other.
 pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
     let tools = &tools[..tools.len().min(4)];
     let start = |nth: usize| Event::Started {
         nth: nth as u64,
-        title: format!("tool {nth}"),
+        title: format!("$ tool {nth}"),
     };
     let finish = |nth: usize| Event::Finished {
         nth: nth as u64,
@@ -67,39 +88,35 @@ pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
             None => events.push(finish(open.remove(at))),
         }
     }
-    let together = shown(events);
+    let together = shown(events, true);
     // One after the other, each in one piece.
     let mut apart = Vec::new();
     for (nth, pieces) in tools.iter().enumerate() {
-        if nth > 0 {
-            apart.push(String::new());
-        }
         let all = pieces.concat();
-        let lines = shown([start(nth), output(nth, &all), finish(nth)]);
-        let count = all.lines().count();
-        let more = lines.iter().any(|l| l.starts_with("  \u{2026} "));
-        assert_eq!(count > 7, more, "{count} lines: {lines:?}");
-        if !more {
-            assert_eq!(lines.len(), count + 1, "{lines:?}");
+        let lines = shown([start(nth), output(nth, &all), finish(nth)], true);
+        assert_eq!(lines[0], "", "it is set apart");
+        assert_eq!(lines[1], format!("\u{2713} $ tool {nth}"));
+        apart.extend_from_slice(&lines[usize::from(nth > 0)..]);
+        let lines = &lines[2..];
+        // (Without the blank ones at its ends.)
+        let mut said: Vec<&str> = all.lines().skip_while(|l| l.trim().is_empty()).collect();
+        while said.last().is_some_and(|l| l.trim().is_empty()) {
+            said.pop();
         }
-        assert!(lines.len() <= 8, "{lines:?}");
-        let ends = |shown: &str, said: &str| {
-            let said = said.trim_end_matches('\r');
-            said.len() >= 1_000 || shown.trim_start().ends_with(said.trim_start())
-        };
-        for (shown, said) in lines[1..].iter().zip(all.lines()).take(3) {
-            assert!(ends(shown, said), "{said:?}: {lines:?}");
+        let mut want: Vec<String> = said.iter().map(|l| format!("  {l}")).collect();
+        if said.len() > 6 {
+            let more = format!("  \u{2026} {} more lines", said.len() - 5);
+            want.splice(2..said.len() - 3, [more]);
         }
-        for (shown, said) in lines[1..].iter().rev().zip(all.lines().rev()).take(3) {
-            assert!(ends(shown, said), "{said:?}: {lines:?}");
-        }
-        apart.extend(lines);
+        assert_eq!(lines, want, "{all:?}");
     }
     assert_eq!(together, apart);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// Every character: alone, and between others.
@@ -150,8 +167,153 @@ mod tests {
     #[test]
     fn a_huge_line_goes_out_in_pieces() {
         let word = "word ".repeat(10_000);
-        let lines = shown([Event::Text { text: word.clone() }]);
-        assert!(lines.len() > 1 && lines.iter().all(|l| l.len() <= 16 << 10));
+        let lines = shown([Event::Text { text: word.clone() }], false);
+        assert!(lines.len() > 2 && lines.iter().all(|l| l.len() <= 16 << 10));
         assert_eq!(lines.concat(), word);
+    }
+
+    /// Of a call that ran, and what it printed.
+    fn call(title: &str, output: &str, error: Option<&str>) -> Vec<String> {
+        let title = title.to_owned();
+        let text = output.to_owned();
+        let error = error.map(str::to_owned);
+        let mut lines = shown(
+            [
+                Event::Started { nth: 0, title },
+                Event::Output { nth: 0, text },
+                Event::Finished { nth: 0, error },
+            ],
+            true,
+        );
+        lines.remove(0);
+        lines
+    }
+
+    #[test]
+    fn a_failure_is_in_the_row() {
+        let failed = call("$ make", "a\n\n[exit code: 2]\n", Some("a"));
+        assert_eq!(failed, ["\u{2717} $ make  exit code: 2", "  a"]);
+        let failed = call("$ make", "", Some("no such tool"));
+        assert_eq!(failed, ["\u{2717} $ make  no such tool"]);
+        assert_eq!(call("$ make", "a", Some("a")), ["\u{2717} $ make", "  a"]);
+    }
+
+    #[test]
+    fn a_diff_is_counted() {
+        let edit = call("edit a.rs", "@@ -1,2 +1,2 @@\n a\n-b\n+c\n+d\n", None);
+        assert_eq!(edit[0], "\u{2713} edit a.rs  +2 -1");
+        assert_eq!(
+            edit[1..],
+            ["  @@ -1,2 +1,2 @@", "   a", "  -b", "  +c", "  +d"]
+        );
+        assert_eq!(
+            call("edit a.rs", "-b\n+c", None)[0],
+            "\u{2713} edit a.rs  +1 -1"
+        );
+        let git = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-b\n+c\n\
+                   diff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +0,0 @@\n-b\n";
+        assert_eq!(
+            call("$ git diff", git, None)[0],
+            "\u{2713} $ git diff  +1 -2"
+        );
+        for (title, text) in [("$ ls -l a", "-rw-r--r-- a"), ("$ x", "total\n+a\n")] {
+            assert_eq!(call(title, text, None)[0], format!("\u{2713} {title}"));
+        }
+        let long = "+a line\n".repeat(40);
+        let long = call("edit a.rs", &long, None);
+        assert_eq!((long.len(), &*long[13]), (26, "  \u{2026} 16 more lines"));
+    }
+
+    /// What the edit tool prints: all at once, no headers, several places.
+    #[test]
+    fn an_edit_shows_its_diff() {
+        let diff = "@@ -3,3 +3,3 @@\n a\n--- old\n+-- new\n \n@@ -15,1 +15,2 @@\n-b\n+c\n+d\n";
+        let events = [
+            Event::Started {
+                nth: 0,
+                title: "edit a.sql".into(),
+            },
+            Event::Output {
+                nth: 0,
+                text: diff.into(),
+            },
+            Event::Finished {
+                nth: 0,
+                error: None,
+            },
+        ];
+        let is = |text: &str, style| Line::new("  ", Style::PLAIN).with(text, style);
+        let (bad, good) = (crate::look::BAD, crate::look::GOOD);
+        let lines = lines(events, true);
+        assert_eq!(lines[1].text(), "\u{2713} edit a.sql  +3 -2");
+        assert_eq!(lines[4..6], [is("--- old", bad), is("+-- new", good)]);
+        assert_eq!(lines.len(), 11);
+    }
+
+    /// The Linux console has few signs; what they say is the same.
+    #[test]
+    fn the_console_shows_what_its_font_has() {
+        for (error, sign) in [(None, "\u{221a} "), (Some("no".to_owned()), "x ")] {
+            let mut t = Transcript::new(Look::new(Some("linux"), true));
+            let mut lines = Vec::new();
+            let mut print = |l: &Line| lines.push(l.text().to_owned());
+            let title = "$ make".to_owned();
+            t.event(Event::Started { nth: 0, title }, None, &mut print);
+            assert_eq!(t.notes()[0].text(), "* $ make");
+            t.event(Event::Finished { nth: 0, error }, None, &mut print);
+            assert!(lines[1].starts_with(&format!("{sign}$ make")), "{lines:?}");
+        }
+    }
+
+    /// What runs is above the input; once it is over it is printed, in the
+    /// order of the calls.
+    #[test]
+    fn running_calls_are_notes() {
+        let mut t = Transcript::new(look(true));
+        let mut lines = Vec::new();
+        let mut print = |l: &Line| lines.push(l.text().to_owned());
+        let sec = Duration::from_secs;
+        for nth in 0..6 {
+            let title = format!("$ {nth}");
+            t.event(Event::Started { nth, title }, Some(sec(1)), &mut print);
+        }
+        let text = "one\ntwo\nthr".to_owned();
+        t.event(Event::Output { nth: 0, text }, None, &mut print);
+        t.event(
+            Event::Finished {
+                nth: 1,
+                error: None,
+            },
+            Some(sec(3)),
+            &mut print,
+        );
+        let notes = |t: &Transcript| -> Vec<String> {
+            t.notes().iter().map(|l| l.text().to_owned()).collect()
+        };
+        assert_eq!(
+            notes(&t),
+            [
+                "\u{25cf} $ 0",
+                "  thr",
+                "\u{2713} $ 1  2.0s",
+                "\u{25cf} $ 2",
+                "\u{25cf} $ 3",
+                "  \u{2026} 2 more"
+            ]
+        );
+        t.event(
+            Event::Finished {
+                nth: 0,
+                error: None,
+            },
+            Some(sec(76)),
+            &mut print,
+        );
+        t.stop(Some(sec(78)), &mut print);
+        assert_eq!(notes(&t), ["\u{25cf} waiting"]);
+        let printed: Vec<_> = lines.iter().filter(|l| l.contains('$')).collect();
+        assert_eq!(printed[..2], ["\u{2713} $ 0  1m 15s", "\u{2713} $ 1  2.0s"]);
+        assert_eq!(printed[2], "\u{2717} $ 2  1m 17s  stopped");
+        assert_eq!(printed.len(), 6);
     }
 }

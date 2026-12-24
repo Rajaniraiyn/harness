@@ -47,6 +47,7 @@ dependencies = [
  "hub",
  "json",
  "llm",
+ "md",
  "net",
  "os",
  "paint",
@@ -54,6 +55,7 @@ dependencies = [
  "rt",
  "screen",
  "store",
+ "text",
  "vt",
 ]
 
@@ -424,6 +426,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
+]
+
+[[package]]
+name = "md"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "text",
 ]
 
 [[package]]

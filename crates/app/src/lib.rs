@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod core;
+mod look;
 mod picker;
 mod piped;
 mod session;
@@ -36,8 +37,6 @@ mod verify;
 
 use std::fmt;
 use std::io;
-
-pub use session::{PLACEHOLDER, PROMPT};
 
 /// The capabilities the session runs on.
 pub struct Caps {

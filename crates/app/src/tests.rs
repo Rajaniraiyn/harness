@@ -141,6 +141,55 @@ struct Count(Mutex<Option<rt::Sleep>>);
 
 struct Counting(u64, u64, Option<rt::Sleep>);
 
+/// A tool that does what it is told: it prints this, takes so long, and may
+/// fail.
+struct Say;
+
+#[derive(json::Decode)]
+struct Saying {
+    title: String,
+    output: String,
+    seconds: u64,
+    fails: bool,
+}
+
+struct Said(Option<Saying>, Option<rt::Sleep>);
+
+impl Tool for Say {
+    fn spec(&self) -> &llm::Tool {
+        const SPEC: &llm::Tool = &llm::Tool {
+            name: Cow::Borrowed("say"),
+            description: Cow::Borrowed("Says."),
+            schema: Cow::Borrowed(r#"{"type":"object"}"#),
+        };
+        SPEC
+    }
+
+    fn start(&self, input: &str) -> Box<dyn Running + Send> {
+        Box::new(Said(json::decode(input).ok(), None))
+    }
+
+    fn title(&self, input: &str) -> String {
+        json::decode::<Saying>(input).map_or_else(|_| String::new(), |i| i.title)
+    }
+}
+
+impl Running for Said {
+    fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Progress> {
+        let saying = self.0.as_mut().expect("good input");
+        if !saying.output.is_empty() {
+            return Poll::Ready(Progress::Output(std::mem::take(&mut saying.output)));
+        }
+        let over = rt::sleep(Duration::from_secs(saying.seconds));
+        std::task::ready!(std::pin::Pin::new(self.1.get_or_insert(over)).poll(cx));
+        Poll::Ready(Progress::Done(if saying.fails {
+            ToolResult::error("it failed")
+        } else {
+            ToolResult::ok("fine")
+        }))
+    }
+}
+
 impl Tool for Count {
     fn spec(&self) -> &llm::Tool {
         const SPEC: &llm::Tool = &llm::Tool {
@@ -218,7 +267,7 @@ fn hub_on(
     let prepare = move |_: Arc<proto::Open>| {
         Ok(Setup {
             config: config.clone(),
-            tools: vec![Box::new(Count::default())],
+            tools: vec![Box::new(Count::default()), Box::new(Say)],
         })
     };
     let fs = Arc::clone(fs) as Arc<dyn os::Fs>;
@@ -354,7 +403,7 @@ fn a_reply_streams_above_the_prompt() {
         let r = session(seed, term, Arc::clone(&fs), &Arc::default(), config());
         assert_eq!(r.status, 0);
         let banner = r.line_index("harness \u{b7} anthropic/claude-opus-5-6");
-        let input = r.line_index("> hello big world");
+        let input = r.line_index("\u{203a} hello big world");
         let reply = r
             .lines()
             .iter()
@@ -382,7 +431,7 @@ fn an_unknown_size_is_80_by_24() {
         .bytes(Duration::from_secs(1), b"\x04");
     let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert_eq!(r.status, 0);
-    assert!(r.has("> hi there"), "{:?}", r.lines());
+    assert!(r.has("\u{203a} hi there"), "{:?}", r.lines());
 }
 
 #[test]
@@ -411,13 +460,13 @@ fn first_message_and_typing_during_the_reply() {
         .bytes(Duration::from_secs(2), b"\x04");
     let fs = Arc::new(MemFs::new());
     let r = saying(3, term, fs, &Arc::default(), config(), Some(long));
-    let echo = r.line_index(&format!("> {long}"));
+    let echo = r.line_index(&format!("\u{203a} {long}"));
     let reply = r.lines().iter().rposition(|l| l == long).expect("reply");
     assert!(echo < reply);
     // What was typed while streaming is still in the input (Ctrl+D on a
     // non-empty line deletes forward, it does not exit) — the session ended
     // at the close of input instead.
-    assert!(r.has("> abc"), "{:?}", r.lines());
+    assert!(r.has("\u{203a} abc"), "{:?}", r.lines());
 }
 
 #[test]
@@ -482,7 +531,7 @@ fn mention_attaches_a_file_token() {
             .bytes(Duration::from_secs(1), b"\x04");
         let r = session(seed, term, repo(), &Arc::default(), config());
         // The finished input shows the token label, the reply the full path.
-        assert!(r.has("> see @main.rs"), "{:?}", r.lines());
+        assert!(r.has("\u{203a} see @main.rs"), "{:?}", r.lines());
         assert!(
             r.lines().iter().any(|l| l == "see @src/main.rs"),
             "{:?}",
@@ -598,7 +647,7 @@ fn errors_are_shown_and_passing_ones_retried() {
         .typed(Duration::from_secs(2), "again\r")
         .bytes(Duration::from_secs(1), b"\x04");
     let r = session(9, term, Arc::default(), &server, config());
-    let busy = r.line_index("HTTP 529: busy; trying again in 0.5 s");
+    let busy = r.line_index("HTTP 529: busy; trying again in 0.5s");
     assert!(busy < r.line_index("made it"));
     assert!(r.has("error: HTTP 401: bad key"), "{:?}", r.lines());
 }
@@ -619,18 +668,28 @@ fn tools_run_and_the_model_goes_on() {
         assert_eq!(asked.len(), 2);
         let want = ["counted to 14", "nothing to count", "counted to 2"];
         assert_eq!(asked[1].1.results, want);
-        // One tool after the other, each cut to its start and its end.
+        // One tool after the other, each cut to its start and its end. None
+        // took a second.
         let lines = r.lines();
         let from = r.line_index("Let me count.");
         let to = r.line_index("Done.");
         let shown: Vec<&str> = lines[from..to].iter().map(String::as_str).collect();
-        let mut want: Vec<String> = vec!["Let me count.".into(), String::new()];
-        want.push("count {\"to\":14}".into());
-        want.extend((1..=3).map(|n| format!("  line {n}")));
-        want.push("  \u{2026} 8 more lines".into());
-        want.extend(["  line 12", "  line 13", "  line 14", ""].map(Into::into));
-        want.extend(["count {}", "  nothing to count", ""].map(Into::into));
-        want.extend(["count {\"to\":2}", "  line 1", "  line 2", ""].map(Into::into));
+        let want = [
+            "Let me count.",
+            "",
+            "\u{2713} count {\"to\":14}",
+            "  line 1",
+            "  line 2",
+            "  \u{2026} 9 more lines",
+            "  line 12",
+            "  line 13",
+            "  line 14",
+            "\u{2717} count {}  nothing to count",
+            "\u{2713} count {\"to\":2}",
+            "  line 1",
+            "  line 2",
+            "",
+        ];
         assert_eq!(shown, want);
     }
 }
@@ -645,7 +704,7 @@ fn a_cancelled_tool_leaves_a_conversation_that_goes_on() {
         .bytes(Duration::from_secs(2), b"\x04");
     let r = session(5, term, Arc::default(), &server, config());
     let cancelled = r.line_index("cancelled");
-    assert!(r.line_index("line 3") < cancelled && cancelled < r.line_index("Fine."));
+    assert!(r.line_index("line 2") < cancelled && cancelled < r.line_index("Fine."));
     let asked = server.asked.lock().unwrap();
     assert_eq!(asked[1].1.users, ["count", "stop"]);
 }
@@ -817,10 +876,10 @@ fn a_session_goes_on_from_disk() {
     let r = kept(&disk, 2, term, &server, config());
     assert!(r.showed("ago") && !r.has(&id), "{:?}", r.lines());
     for want in [
-        "> count to two",
+        "\u{203a} count to two",
         "count {",
         "two it is",
-        "> and on",
+        "\u{203a} and on",
         "no session nope",
     ] {
         assert!(r.has(want), "{want}: {:?}", r.lines());
@@ -869,7 +928,13 @@ fn a_fork_of_a_summary_goes_on_from_disk() {
         "{users:?}"
     );
     assert_eq!(users[1..], ["second", "third", "fourth"]);
-    for want in ["> first", "one", "compacted", "> second", "> third"] {
+    for want in [
+        "\u{203a} first",
+        "one",
+        "compacted",
+        "\u{203a} second",
+        "\u{203a} third",
+    ] {
         assert!(r.has(want), "{want}: {:?}", r.lines());
     }
 }
@@ -942,7 +1007,7 @@ fn a_reply_goes_on_in_the_background() {
         assert!(has(&one, "still running in the background"), "{one:?}");
         assert!(!one.iter().any(|l| l == LONG), "it left before the end");
         assert!(has(&two, "another session is still here"), "{two:?}");
-        assert!(has(&two, &format!("> {LONG}")), "{two:?}");
+        assert!(has(&two, &format!("\u{203a} {LONG}")), "{two:?}");
         let whole = two.iter().filter(|l| *l == LONG).count();
         assert_eq!(whole, 1, "the whole reply, once: {two:?}");
         let asked = server.asked.lock().unwrap();
@@ -971,7 +1036,7 @@ fn terminals_on_one_session_see_the_same() {
             let said = ["one two three", "four five six"];
             let at: Vec<_> = said
                 .iter()
-                .flat_map(|t| [at(&format!("> {t}")), at(t)])
+                .flat_map(|t| [at(&format!("\u{203a} {t}")), at(t)])
                 .collect();
             assert!(
                 at.iter().all(Option::is_some) && at.is_sorted(),
@@ -1120,7 +1185,7 @@ fn a_message_queued_during_a_reply_never_splits_it() {
         .iter()
         .position(|l| l == long)
         .expect("whole reply line");
-    let echoed = r.line_index("> next");
+    let echoed = r.line_index("\u{203a} next");
     assert!(reply < echoed, "{lines:?}");
     assert!(lines.iter().any(|l| l == "next"), "{lines:?}");
     assert!(!r.has("to edit what waits"), "{lines:?}");
@@ -1145,7 +1210,12 @@ fn messages_steer_a_running_turn() {
         let asked = server.asked.lock().unwrap();
         assert_eq!(asked.len(), 2, "no turn of its own");
         assert_eq!(asked[1].1.users, ["count", "only odd onesand slowly"]);
-        let at = ["line 99", "> only odd ones", "> and slowly", "Fine."];
+        let at = [
+            "line 99",
+            "\u{203a} only odd ones",
+            "\u{203a} and slowly",
+            "Fine.",
+        ];
         assert!(at.map(|l| r.line_index(l)).is_sorted(), "{:?}", r.lines());
         assert_eq!(r.lines().iter().filter(|l| l.contains("slowly")).count(), 1);
         assert!(!r.has("Esc to"));
@@ -1169,7 +1239,7 @@ fn up_takes_back_what_waits() {
             .bytes(Duration::from_secs(5), b"\x04");
         let r = session(seed, term, Arc::default(), &server, config());
         let raw = String::from_utf8_lossy(&r.seen.lock().unwrap().bytes).into_owned();
-        let waits = "> \x1b[0m\x1b[2monly odd ones\x1b[0m\r\n\x1b[2m> \x1b[0m\x1b[2m/usage\x1b[0m";
+        let waits = "\u{203a} only odd ones\x1b[0m\r\n\x1b[2m\u{203a} /usage\x1b[0m";
         assert!(raw.contains(waits), "{raw:?}");
         let asked = server.asked.lock().unwrap();
         assert_eq!(asked[1].1.users, ["count"], "it was not heard");
@@ -1193,7 +1263,12 @@ fn esc_sends_what_waits() {
     let asked = server.asked.lock().unwrap();
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].1.users.last().unwrap(), "only odd onesand slowly");
-    let at = ["cancelled", "> only odd ones", "> and slowly", "Fine."];
+    let at = [
+        "cancelled",
+        "\u{203a} only odd ones",
+        "\u{203a} and slowly",
+        "Fine.",
+    ];
     assert!(at.map(|l| r.line_index(l)).is_sorted(), "{:?}", r.lines());
 }
 
@@ -1209,7 +1284,7 @@ fn a_message_can_be_stopped_right_away() {
         .bytes(Duration::from_secs(5), b"\x04");
     let r = session(3, term, Arc::default(), &server, config());
     assert!(
-        r.line_index("cancelled") < r.line_index("> again"),
+        r.line_index("cancelled") < r.line_index("\u{203a} again"),
         "{:?}",
         r.lines()
     );
@@ -1263,7 +1338,7 @@ fn switching_asks_before_it_breaks_the_cache() {
             .bytes(sec, b"\x04");
         let r = session(3, term, Arc::default(), &server, config());
         assert_eq!(models(&server), want, "{:?}", r.lines());
-        assert!(r.showed("this breaks the prompt cache: "));
+        assert!(r.showed("this breaks the prompt cache"));
         assert!(r.showed("reads 120.0k tokens again"));
         assert!(r.showed("keep anthropic/claude-opus-5-6"));
         assert_eq!(
@@ -1288,7 +1363,7 @@ fn effort_asks_too_unless_the_cache_is_gone() {
         }
         let term = term.typed(sec, "so\r").bytes(sec, b"\x04");
         let r = session(3, term, Arc::default(), &server, config);
-        assert_eq!(r.showed("this may break the prompt cache: "), asks);
+        assert_eq!(r.showed("this may break the prompt cache"), asks);
         let asked = server.asked.lock().unwrap();
         assert_eq!(asked[1].1.effort.as_deref(), Some("low"));
     }
@@ -1346,7 +1421,7 @@ fn news_from_the_background_are_heard() {
         let last = asked.last().unwrap().1.users.join("|");
         assert_eq!(last, "go|one is over\nand done", "{:?}", r.lines());
         assert_eq!(asked.len(), 3);
-        assert!(r.has("one is over") && !r.has("> one is over"));
+        assert!(r.has("one is over") && !r.has("\u{203a} one is over"));
         assert!(r.has("no message 2"));
     }
 }
@@ -1457,7 +1532,7 @@ fn compact_sums_the_conversation_up() {
         assert!(r.showed("compacting"));
         assert!(!r.has("THE GIST"), "it is the model's own");
         let done = r.line_index("compacted: 120.0k tokens \u{2192} about ");
-        assert!(done < r.line_index("> go on"), "{:?}", r.lines());
+        assert!(done < r.line_index("\u{203a} go on"), "{:?}", r.lines());
         assert!(r.has("360.0k in"), "all of it counts: {:?}", r.lines());
         let asked = server.asked.lock().unwrap();
         let users: Vec<_> = asked.iter().map(|a| &a.1.users[..]).collect();
@@ -1577,4 +1652,114 @@ fn piped_commands_compact_and_switch_without_asking() {
     let want = "one\nmodel: anthropic/claude-opus-5-6 \u{b7} low effort\n\
                 compacted: 120.0k tokens \u{2192} about 16\nmodel: openai/gpt-a\ntwo\n";
     assert_eq!((status, &*out), (0, want));
+}
+
+/// A reply with some of everything.
+const MARKDOWN: &str = "## What it does\n\nThe *painter* writes only **what is new**: see \
+        [`extend_live`](src/lib.rs:932).\n\n1. It keeps `body`, the bytes it wrote.\n\
+        2. It compares.\n   - A line that grew is *appended* to.\n   - Else it paints a frame.\n\n\
+        > Nothing wakes while idle.\n\n```rust\n/// Rows of `n`.\nlet n: usize = 42; // answer\n\
+        println!(\"{n}\");\n```\n\n| Case | Bytes | Notes |\n|---|---:|---|\n\
+        | key | **40** | one row |\n| resize | 900 | `a \\| b` |\n\n\n---\nThat is all.";
+
+/// Screens as people see them, to be read when they change:
+/// `screens.txt`.
+#[test]
+fn what_it_looks_like() {
+    let say = |title: &str, output: &str, seconds: u64, fails: bool| {
+        let [title, output] = [title, output].map(json::encode);
+        let input =
+            format!(r#"{{"title":{title},"output":{output},"seconds":{seconds},"fails":{fails}}}"#);
+        ("say".to_owned(), input)
+    };
+    let reply = |text: &str, calls: Vec<(String, String)>| {
+        Answer::Say(Script {
+            text: text.split_inclusive(' ').map(str::to_owned).collect(),
+            calls,
+            cached: 40_000,
+            ..Script::default()
+        })
+    };
+    let sec = Duration::from_secs(1);
+    let diff = "@@ -12,4 +12,5 @@ fn paint\n     let rows = 3;\n-    let old = rows;\n\
+        +    let new = rows + 1;\n+    check(new);\n }\n";
+    let parts: Vec<_> = (0..9).map(|n| format!("   Compiling part{n}\n")).collect();
+    let build = format!("\n{}    Finished in 12s\n", parts.concat());
+    let broken = "error[E0425]: no `nwe` here\n --> src/lib.rs:12\n\n[exit code: 101]\n";
+    let work = || {
+        [
+            reply(
+                "I will change `paint` and build it.",
+                vec![
+                    say("edit src/lib.rs", diff, 0, false),
+                    say("$ cargo build", &build, 12, false),
+                ],
+            ),
+            reply(
+                "Now the tests.",
+                vec![say("$ cargo test -p paint", broken, 3, true)],
+            ),
+            reply("It does not build: `nwe` is a typo.", Vec::new()),
+        ]
+    };
+    let screens = [
+        (
+            "a reply in Markdown, 80 columns",
+            Server::with([reply(MARKDOWN, Vec::new())]),
+            ScriptTerm::new(80, 44).typed(MS, "what does it do?\r"),
+        ),
+        (
+            "a turn with tools: a diff, a build, a failure",
+            Server::with(work()),
+            ScriptTerm::new(80, 44)
+                .typed(MS, "rename it\r")
+                .then(20 * sec, TermEvent::Resumed),
+        ),
+        (
+            "the same while the build runs and a message waits, 40 columns",
+            Server::with(work()),
+            ScriptTerm::new(40, 18)
+                .typed(MS, "rename it\r")
+                .bytes(3 * sec, b"and tell me what is slow in it\r"),
+        ),
+        (
+            "requests that fail, and a turn that is stopped",
+            Server::with([
+                Answer::Status(529, r#"{"error":{"message":"overloaded"}}"#),
+                Answer::Status(401, r#"{"error":{"message":"bad key"}}"#),
+                reply("I look.", vec![say("$ sleep 99", "", 99, false)]),
+            ]),
+            ScriptTerm::new(80, 24)
+                .typed(MS, "hi\r")
+                .bytes(4 * sec, b"again\r")
+                .bytes(4 * sec, b"\x1b")
+                .bytes(sec, b"/nope\r"),
+        ),
+        (
+            "a question",
+            Arc::default(),
+            ScriptTerm::new(80, 12)
+                .typed(MS, "/model\r")
+                .bytes(sec, b"cl"),
+        ),
+        (
+            "commands",
+            Arc::default(),
+            ScriptTerm::new(80, 14).typed(MS, "/re"),
+        ),
+        (
+            "a very small terminal",
+            Server::with([reply("One line that is longer than it.", Vec::new())]),
+            ScriptTerm::new(24, 5).typed(MS, "hi\r"),
+        ),
+    ];
+    let mut all = String::new();
+    for (name, server, term) in screens {
+        let term = term.bytes(sec, b"\x15\x04");
+        let r = session(1, term, Arc::default(), &server, config());
+        let shot = r.seen.lock().unwrap().shots.pop().unwrap();
+        all.extend(["\u{2550}\u{2550} ", name, "\n", shot.trim_end(), "\n\n"]);
+    }
+    let want = include_str!("screens.txt").replace('\r', "");
+    assert!(all == want, "\n{all}");
 }
