@@ -1249,7 +1249,7 @@ mod tests {
                         // Mostly none or the status; a queue now and then.
                         self.ed.notes =
                             usize::from((b % 12).saturating_sub(7)).max(usize::from(b % 2));
-                        self.ed.footer = b % 4 == 0;
+                        self.ed.footer = b.is_multiple_of(4);
                     } else {
                         self.ed.live = usize::from((b % 12).saturating_sub(6));
                     }

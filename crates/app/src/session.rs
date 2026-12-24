@@ -839,7 +839,11 @@ impl Session {
         // does not fold it.)
         let mut line = RULE.to_owned();
         let mut sep = " ";
-        let took = took(self.now().zip(self.began.take()).map(|(now, at)| now - at));
+        let took = took(
+            self.now()
+                .zip(self.began.take())
+                .map(|(now, at)| now.saturating_sub(at)),
+        );
         for part in [
             (status == CANCELLED).then(|| "cancelled".to_owned()),
             (usage != Usage::default()).then(|| words::tokens(usage)),

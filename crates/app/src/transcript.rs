@@ -173,7 +173,9 @@ impl Call {
         let mut end = End {
             well: error.is_none(),
             why: String::new(),
-            took: now.zip(self.since).map(|(now, since)| now - since),
+            took: now
+                .zip(self.since)
+                .map(|(now, since)| now.saturating_sub(since)),
         };
         match (error, self.how.take()) {
             // The last line of a command says how it ended.

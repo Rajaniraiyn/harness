@@ -1653,12 +1653,20 @@ fn piped_commands_compact_and_switch_without_asking() {
     assert_eq!((status, &*out), (0, want));
 }
 
+/// A reply with some of everything.
+const MARKDOWN: &str = "## What it does\n\nThe *painter* writes only **what is new**: see \
+        [`extend_live`](src/lib.rs:932).\n\n1. It keeps `body`, the bytes it wrote.\n\
+        2. It compares.\n   - A line that grew is *appended* to.\n   - Else it paints a frame.\n\n\
+        > Nothing wakes while idle.\n\n```rust\n/// Rows of `n`.\nlet n: usize = 42; // answer\n\
+        println!(\"{n}\");\n```\n\n| Case | Bytes | Notes |\n|---|---:|---|\n\
+        | key | **40** | one row |\n| resize | 900 | `a \\| b` |\n\n\n---\nThat is all.";
+
 /// Screens as people see them, to be read when they change:
 /// `screens.txt`.
 #[test]
 fn what_it_looks_like() {
     let say = |title: &str, output: &str, seconds: u64, fails: bool| {
-        let [title, output] = [title, output].map(|s| json::encode(s));
+        let [title, output] = [title, output].map(json::encode);
         let input =
             format!(r#"{{"title":{title},"output":{output},"seconds":{seconds},"fails":{fails}}}"#);
         ("say".to_owned(), input)
@@ -1672,19 +1680,10 @@ fn what_it_looks_like() {
         })
     };
     let sec = Duration::from_secs(1);
-    let markdown = "## What it does\n\nThe *painter* writes only **what is new**: see \
-        [`extend_live`](src/lib.rs:932).\n\n1. It keeps `body`, the bytes it wrote.\n\
-        2. It compares.\n   - A line that grew is *appended* to.\n   - Else it paints a frame.\n\n\
-        > Nothing wakes while idle.\n\n```rust\n/// Rows of `n`.\nlet n: usize = 42; // answer\n\
-        println!(\"{n}\");\n```\n\n| Case | Bytes | Notes |\n|---|---:|---|\n\
-        | key | **40** | one row |\n| resize | 900 | `a \\| b` |\n\n\n---\nThat is all.";
     let diff = "@@ -12,4 +12,5 @@ fn paint\n     let rows = 3;\n-    let old = rows;\n\
         +    let new = rows + 1;\n+    check(new);\n }\n";
-    let build = "\n".to_owned()
-        + &(0..9)
-            .map(|n| format!("   Compiling part{n}\n"))
-            .collect::<String>()
-        + "    Finished in 12s\n";
+    let parts: Vec<_> = (0..9).map(|n| format!("   Compiling part{n}\n")).collect();
+    let build = format!("\n{}    Finished in 12s\n", parts.concat());
     let broken = "error[E0425]: no `nwe` here\n --> src/lib.rs:12\n\n[exit code: 101]\n";
     let work = || {
         [
@@ -1705,7 +1704,7 @@ fn what_it_looks_like() {
     let screens = [
         (
             "a reply in Markdown, 80 columns",
-            Server::with([reply(markdown, Vec::new())]),
+            Server::with([reply(MARKDOWN, Vec::new())]),
             ScriptTerm::new(80, 44).typed(MS, "what does it do?\r"),
         ),
         (
@@ -1758,7 +1757,7 @@ fn what_it_looks_like() {
         let term = term.bytes(sec, b"\x15\x04");
         let r = session(1, term, Arc::default(), &server, config());
         let shot = r.seen.lock().unwrap().shots.pop().unwrap();
-        all.push_str(&format!("\u{2550}\u{2550} {name}\n{}\n\n", shot.trim_end()));
+        all.extend(["\u{2550}\u{2550} ", name, "\n", shot.trim_end(), "\n\n"]);
     }
     let want = include_str!("screens.txt").replace('\r', "");
     assert!(all == want, "\n{all}");

@@ -230,9 +230,8 @@ impl Markdown {
 /// The marks a fence is made of that `body` begins with, how many there are,
 /// and what follows them.
 fn fence(body: &str) -> (u8, usize, &str) {
-    let mark = match body.as_bytes().first() {
-        Some(&b @ (b'`' | b'~')) => b,
-        _ => return (0, 0, body),
+    let Some(&mark @ (b'`' | b'~')) = body.as_bytes().first() else {
+        return (0, 0, body);
     };
     let marks = body.bytes().take_while(|&b| b == mark).count();
     (mark, marks, body[marks..].trim())

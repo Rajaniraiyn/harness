@@ -975,11 +975,7 @@ impl Painter {
         }
         let below = menu_rows + footer;
         let room = d.h.get() - (wend - wtop).min(d.h.get()) - notes - below;
-        core::mem::swap(&mut self.live, &mut self.was);
-        self.live.clear();
-        for (text, style) in view.live.iter().flat_map(|l| l.runs(0)) {
-            self.live.push_visible(text, style);
-        }
+        self.take_live(view.live);
         let tail = if finish {
             Tail::default()
         } else {
@@ -1023,17 +1019,7 @@ impl Painter {
             body.extend_from_slice(b"\r\n");
         }
         let end = top + self.body(view, cursor, &mut body, (wtop, wend, all), finish);
-        if menu_rows > 0
-            && let Some(m) = &view.menu
-        {
-            self.paint_menu(&mut body, view, m, menu_rows);
-        }
-        if footer > 0
-            && let Some(line) = view.footer
-        {
-            body.extend_from_slice(b"\r\n");
-            self.paint_note(&mut body, line);
-        }
+        self.paint_below(&mut body, view, menu_rows, footer);
         out.extend_from_slice(&body);
         self.body = body;
         if finish {
@@ -1056,6 +1042,30 @@ impl Painter {
             menu: menu_rows,
             footer,
         };
+    }
+
+    /// The menu and the footer, in as many rows as they get.
+    fn paint_below(&mut self, f: &mut Vec<u8>, view: &View<'_>, menu: usize, footer: usize) {
+        if menu > 0
+            && let Some(m) = &view.menu
+        {
+            self.paint_menu(f, view, m, menu);
+        }
+        if footer > 0
+            && let Some(line) = view.footer
+        {
+            f.extend_from_slice(b"\r\n");
+            self.paint_note(f, line);
+        }
+    }
+
+    /// `line` is the unfinished one now; what it was is kept to compare.
+    fn take_live(&mut self, line: Option<&Line>) {
+        core::mem::swap(&mut self.live, &mut self.was);
+        self.live.clear();
+        for (text, style) in line.iter().flat_map(|l| l.runs(0)) {
+            self.live.push_visible(text, style);
+        }
     }
 
     /// Bring the unfinished line on screen up to date by writing only what
