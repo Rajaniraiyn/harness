@@ -55,7 +55,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::core::BOOL;
 
 use crate::lease::{Lease, Op, Slot};
-use crate::probe::{self, Verdict};
+use crate::probe;
 
 /// How long the probe waits for the host's replies.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -608,18 +608,16 @@ impl Console {
             return;
         };
         seen.extend_from_slice(&bytes);
-        match probe::scan(seen) {
-            Verdict::Pending => {}
-            Verdict::Confirmed => {
-                // The replies go to the app's decoder too (as reports).
-                let seen = std::mem::take(seen);
-                self.probe = Probe::Confirmed;
-                self.queue.push_back(TermEvent::Bytes(seen));
-            }
-            Verdict::Refused => {
-                let seen = std::mem::take(seen);
-                self.records_only(&seen);
-            }
+        let Some(confirmed) = probe::answer(seen) else {
+            return;
+        };
+        let seen = std::mem::take(seen);
+        if confirmed {
+            // The replies go to the app's decoder too (as reports).
+            self.probe = Probe::Confirmed;
+            self.queue.push_back(TermEvent::Bytes(seen));
+        } else {
+            self.records_only(&seen);
         }
     }
 

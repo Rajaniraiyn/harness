@@ -4,65 +4,27 @@
 //! (always). `v` = 1 or 3 confirms win32-input-mode; any other value, or DA1
 //! first, refuses it.
 
-/// What the bytes read so far say about the probe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    /// No answer yet.
-    Pending,
-    /// win32-input-mode is on: keep VT input.
-    Confirmed,
-    /// Not supported: back to plain console records.
-    Refused,
-}
+use std::time::Duration;
 
-/// Scan `bytes` (everything read since the probe was written) for the replies.
-pub(crate) fn scan(bytes: &[u8]) -> Verdict {
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] != 0x1b || bytes[i + 1] != b'[' || bytes[i + 2] != b'?' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 3;
-        // Up to two numeric parameters; saturating so huge numbers stay finite.
-        let mut params = [0u32; 2];
-        let mut n = 0usize;
-        while j < bytes.len() {
-            match bytes[j] {
-                d @ b'0'..=b'9' => {
-                    if n < params.len() {
-                        params[n] = params[n]
-                            .saturating_mul(10)
-                            .saturating_add(u32::from(d - b'0'));
-                    }
-                }
-                b';' => {
-                    n += 1;
-                }
-                _ => break,
+use ansi::Mode;
+use vt::{Decoder, Input, Report, Step};
+
+/// Whether win32-input-mode is on, by `bytes` (everything read since the
+/// probe was written); `None` as long as there is no answer.
+pub(crate) fn answer(bytes: &[u8]) -> Option<bool> {
+    const ASKED: u32 = Mode::Win32Input as u32;
+    let mut decoder = Decoder::new();
+    decoder.extend(bytes);
+    while let Step::Input(input) = decoder.next(Duration::ZERO) {
+        match input {
+            Input::Report(Report::Mode { mode: ASKED, value }) => {
+                return Some(matches!(value, 1 | 3));
             }
-            j += 1;
+            Input::Report(Report::Attributes(_)) => return Some(false),
+            _ => {}
         }
-        match bytes.get(j) {
-            // Unfinished reply: wait for the rest.
-            None => return Verdict::Pending,
-            Some(b'c') => return Verdict::Refused,
-            Some(b'$') => match bytes.get(j + 1) {
-                None => return Verdict::Pending,
-                Some(b'y') if n == 1 && params[0] == ansi::Mode::Win32Input as u32 => {
-                    return if matches!(params[1], 1 | 3) {
-                        Verdict::Confirmed
-                    } else {
-                        Verdict::Refused
-                    };
-                }
-                Some(_) => {}
-            },
-            Some(_) => {}
-        }
-        i = j.max(i + 1);
     }
-    Verdict::Pending
+    None
 }
 
 /// How many of `wide`'s units one console write of at most `max` units
@@ -78,7 +40,7 @@ pub(crate) fn chunk_end(wide: &[u16], max: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Verdict, chunk_end, scan};
+    use super::{answer, chunk_end};
 
     #[test]
     fn chunks_keep_pairs() {
@@ -102,43 +64,21 @@ mod tests {
 
     #[test]
     fn replies() {
-        assert_eq!(scan(b""), Verdict::Pending);
-        assert_eq!(scan(b"ab\x1b[?9001;1$y\x1b[?1;0c"), Verdict::Confirmed);
-        assert_eq!(scan(b"\x1b[?9001;3$y"), Verdict::Confirmed);
-        assert_eq!(scan(b"\x1b[?9001;2$y"), Verdict::Refused);
-        assert_eq!(scan(b"\x1b[?9001;0$y"), Verdict::Refused);
-        assert_eq!(scan(b"\x1b[?61;4c"), Verdict::Refused);
-        assert_eq!(scan(b"\x1b[?9001;1"), Verdict::Pending);
-        assert_eq!(scan(b"\x1b[?9001;1$"), Verdict::Pending);
+        assert_eq!(answer(b""), None);
+        assert_eq!(answer(b"ab\x1b[?9001;1$y\x1b[?1;0c"), Some(true));
+        assert_eq!(answer(b"\x1b[?9001;3$y"), Some(true));
+        assert_eq!(answer(b"\x1b[?9001;2$y"), Some(false));
+        assert_eq!(answer(b"\x1b[?9001;0$y"), Some(false));
+        assert_eq!(answer(b"\x1b[?61;4c"), Some(false));
         // Another mode's report is skipped.
-        assert_eq!(scan(b"\x1b[?2004;1$y"), Verdict::Pending);
-        assert_eq!(scan(b"\x1b[?2004;1$y\x1b[?9001;1$y"), Verdict::Confirmed);
-        // Keys typed before the reply (win32-input-mode records) don't matter.
-        assert_eq!(
-            scan(b"\x1b[65;30;97;1;0;1_\x1b[?9001;1$y"),
-            Verdict::Confirmed
-        );
-    }
-
-    /// Every input up to 4 bytes over the structural alphabet, and every split
-    /// of the confirm reply: no panic, and a prefix of a reply is `Pending`.
-    #[test]
-    fn total_and_prefix_pending() {
-        let alphabet = b"\x1b[?9;1$yc";
-        let mut buf = Vec::new();
-        for len in 0..=4u32 {
-            for mut k in 0..(alphabet.len() as u32).pow(len) {
-                buf.clear();
-                for _ in 0..len {
-                    buf.push(alphabet[(k % alphabet.len() as u32) as usize]);
-                    k /= alphabet.len() as u32;
-                }
-                let _ = scan(&buf);
-            }
-        }
+        assert_eq!(answer(b"\x1b[?2004;1$y"), None);
+        assert_eq!(answer(b"\x1b[?2004;1$y\x1b[?9001;1$y"), Some(true));
+        // Keys typed before the reply don't matter: records, or an Esc.
+        assert_eq!(answer(b"\x1b[65;30;97;1;0;1_\x1b[?9001;1$y"), Some(true));
+        assert_eq!(answer(b"\x1b\x1b[?9001;1$y"), Some(true));
         let reply = b"\x1b[?9001;1$y";
         for cut in 0..reply.len() {
-            assert_eq!(scan(&reply[..cut]), Verdict::Pending, "prefix {cut}");
+            assert_eq!(answer(&reply[..cut]), None, "prefix {cut}");
         }
     }
 }
