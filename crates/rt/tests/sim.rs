@@ -176,7 +176,7 @@ fn deadlock_report_lists_live_tasks() {
     });
     let msg = r.unwrap_err().downcast::<String>().unwrap();
     assert!(
-        msg.contains("#1 (spawned at") && msg.contains("tests/sim.rs"),
+        msg.contains("#1 (spawned at") && msg.contains(file!()),
         "{msg}"
     );
 }
@@ -412,7 +412,7 @@ fn livelock_of_a_waking_pair_is_detected() {
         )),
         "{msg}"
     );
-    assert!(msg.contains("tests/sim.rs"), "names the spawn site: {msg}");
+    assert!(msg.contains(file!()), "names the spawn site: {msg}");
     assert!(
         msg.contains("#1 (spawned at") && msg.contains("#2 (spawned at"),
         "{msg}"
