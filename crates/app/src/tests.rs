@@ -165,7 +165,7 @@ impl Tool for Say {
         SPEC
     }
 
-    fn start(&self, input: &str) -> Box<dyn Running + Send> {
+    fn start(&self, input: &str, _: &Agent) -> Box<dyn Running + Send> {
         Box::new(Said(json::decode(input).ok(), None))
     }
 
@@ -182,11 +182,12 @@ impl Running for Said {
         }
         let over = rt::sleep(Duration::from_secs(saying.seconds));
         std::task::ready!(std::pin::Pin::new(self.1.get_or_insert(over)).poll(cx));
-        Poll::Ready(Progress::Done(if saying.fails {
+        let result = if saying.fails {
             ToolResult::error("it failed")
         } else {
             ToolResult::ok("fine")
-        }))
+        };
+        Poll::Ready(Progress::Done(result, String::new()))
     }
 }
 
