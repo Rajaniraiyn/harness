@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use llm::testing::{self, Asked, Script};
-use net::transport::{BodyControl, ChunkSender, Head, Prepared, Pushed, Transport};
+use net::transport::{
+    BodyControl, CONNECT_TIMEOUT, ChunkSender, Head, Prepared, Pushed, Transport,
+};
 use net::{HeaderMap, HeaderValue, NetError, StatusCode, TimeoutPhase};
 
 use crate::notify::Notify;
@@ -676,8 +678,7 @@ impl Transport for SimTransport {
             tx,
             control,
             rng,
-            idle: req.timeouts.idle,
-            connect_limit: req.timeouts.connect,
+            idle: req.idle,
         };
         drop(rt::spawn(async move { server.serve(plan, body).await }));
         self.log.notify.bump();
@@ -759,7 +760,6 @@ struct Server {
     control: Arc<Control>,
     rng: Rng,
     idle: Option<Duration>,
-    connect_limit: Duration,
 }
 
 impl Server {
@@ -846,10 +846,10 @@ impl Server {
     #[expect(clippy::too_many_lines, reason = "one exchange, phase by phase")]
     async fn run(&mut self, plan: &Plan, body: &[u8]) -> Result<(), Stop> {
         // Connect phase.
-        if plan.connect > self.connect_limit {
+        if plan.connect > CONNECT_TIMEOUT {
             let n = Arc::clone(&self.log.notify);
             let control = Arc::clone(&self.control);
-            if n.until(self.connect_limit, || {
+            if n.until(CONNECT_TIMEOUT, || {
                 control.cancelled.load(Ordering::Acquire)
             })
             .await

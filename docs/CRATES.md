@@ -101,8 +101,11 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
 References: [net-core.md](reference/net-core.md), [net-backends.md](reference/net-backends.md).
 Client, ClientOptions, Request, Response, BodyStream, NetError. Deliberate changes:
 
-* One set of options for every OS. Left out, as nobody set them: a preferred
-  HTTP version, what a network may cost, accepting certificates unseen.
+* One set of options for every OS, the ones this program sets. Left out: a
+  preferred HTTP version, what a network may cost, accepting certificates
+  unseen, a proxy other than the system's, no cookies, other limits on
+  redirects and connecting, headers and a URL to start from. A deadline for
+  a whole request is `rt::timeout` around it.
 * Bytes in, bytes out: framing is `sse`'s, encoding `json`'s, so a body
   can feed either.
 
@@ -112,7 +115,7 @@ Client, ClientOptions, Request, Response, BodyStream, NetError. Deliberate chang
 
 ```rust
 pub mod transport {
-    pub struct Prepared { /* as in the reference: method, url: Url, headers, body, redirects, timeouts, use_cookies, decompress, h3 */ }
+    pub struct Prepared { /* as in the reference: method, url: Url, headers, body, idle, decompress, h3 */ }
     pub struct ChunkSender;  pub struct Head;  pub struct HeadInfo;  pub enum Chunk<'a>;  pub enum Pushed;
     pub trait BodyControl: Send + Sync + 'static { fn set_paused(&self, paused: bool); fn cancel(&self); }
     pub trait Transport: Send + Sync + 'static {

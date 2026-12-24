@@ -20,8 +20,8 @@ use super::ffi::{
 use super::gate::{self, CURL_HTTP_VERSION_2TLS, CURL_HTTP_VERSION_3, since};
 use crate::error::{NetError, TimeoutPhase};
 use crate::exchange::{ChunkSender, Head, HeadInfo, Pushed};
-use crate::options::ClientOptions;
 use crate::policy;
+use crate::policy::CONNECT_TIMEOUT;
 use crate::transport::Prepared;
 use crate::util::{append_header_line, has_token, parse_status_line};
 
@@ -194,7 +194,7 @@ unsafe extern "C" fn write_cb(
         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) }
     };
     // A panic must not unwind into curl: 0 aborts the transfer instead.
-    crate::rtx::os_callback(|| write(t, data, total)).unwrap_or(0)
+    rt::os_callback(|| write(t, data, total)).unwrap_or(0)
 }
 
 fn write(t: &mut Transfer, data: &[u8], total: usize) -> usize {
@@ -238,7 +238,7 @@ unsafe extern "C" fn header_cb(
     }
     // SAFETY: curl passes `total` readable bytes.
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
-    let ok = crate::rtx::os_callback(|| header(t, line).map_err(|e| t.tx.fail(e)).is_ok());
+    let ok = rt::os_callback(|| header(t, line).map_err(|e| t.tx.fail(e)).is_ok());
     if ok == Some(true) { total } else { 0 }
 }
 
@@ -288,7 +288,6 @@ unsafe extern "C" fn prereq_cb(
 /// ready for the multi.
 pub(super) fn transfer(
     api: &'static Api,
-    options: &ClientOptions,
     id: usize,
     req: Prepared,
     hops: u32,
@@ -380,17 +379,8 @@ pub(super) fn transfer(
     if has_token(&req.headers, &crate::http::header::CONNECTION, b"close") {
         e.long(CURLOPT_FORBID_REUSE, 1)?;
     }
-    ffi::http_timeouts(e, req.timeouts)?;
-    common(options, e, req)?;
+    e.timeouts(CONNECT_TIMEOUT, req.idle)?;
+    // Empty COOKIEFILE enables the in-memory cookie engine.
+    e.str_if_built(ffi::CURLOPT_COOKIEFILE, c"")?;
     Ok(tb)
-}
-
-/// Options of the client.
-fn common(options: &ClientOptions, e: &Easy, req: &Prepared) -> Result<(), NetError> {
-    e.set_proxy(&options.proxy, &req.url)?;
-    if req.use_cookies {
-        // Empty COOKIEFILE enables the in-memory cookie engine.
-        e.str_if_built(ffi::CURLOPT_COOKIEFILE, c"")?;
-    }
-    Ok(())
 }

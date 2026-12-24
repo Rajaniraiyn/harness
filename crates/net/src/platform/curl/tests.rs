@@ -93,7 +93,7 @@ fn url(port: u16, path: &str) -> String {
 }
 
 fn run<F: Future>(f: F) -> F::Output {
-    crate::rtx::run(f)
+    rt::run(f)
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn get_text_and_headers() {
             body.len()
         );
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -116,7 +116,6 @@ fn get_text_and_headers() {
             .expect("send");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.headers.get("x-a").unwrap(), "b");
-        assert_eq!(resp.version(), Some(crate::http::Version::Http11));
         assert_eq!(&*resp.text().await.expect("text"), "GET /p?q=1");
         // A second request reuses the pooled connection.
         let resp = c
@@ -142,7 +141,7 @@ fn post_bodies_and_empty_lengths() {
             body.len()
         );
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -186,7 +185,7 @@ fn a_chunked_body_streams_before_the_body_ends() {
         chunk(w, b" wo\n\n");
         let _ = w.write_all(b"0\r\n\r\n");
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -249,7 +248,7 @@ fn redirects_keep_credentials_on_their_origin() {
             );
         }
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -281,7 +280,7 @@ fn large_body_under_backpressure_arrives_intact() {
             }
         }
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -298,7 +297,7 @@ fn large_body_under_backpressure_arrives_intact() {
             resp.body.check();
             if chunks.is_multiple_of(16) {
                 // A slow consumer: the window fills and the transfer pauses.
-                crate::rtx::sleep_until(crate::rtx::now() + Duration::from_millis(2)).await;
+                rt::sleep_until(rt::now() + Duration::from_millis(2)).await;
             }
         }
         assert_eq!(seen, LEN);
@@ -322,7 +321,7 @@ fn dropping_the_body_cancels_the_transfer() {
             }
         }
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -339,27 +338,6 @@ fn dropping_the_body_cancels_the_transfer() {
 }
 
 #[test]
-fn total_timeout_fails_a_stalled_head() {
-    let port = serve(|mut r| {
-        let _ = read_req(&mut r);
-        std::thread::sleep(Duration::from_secs(5));
-    });
-    let Some(c) = client(ClientOptions::new().timeout(Duration::from_millis(300))) else {
-        return;
-    };
-    let err = run(c.send(Request::get(url(port, "/")))).expect_err("timeout");
-    assert!(
-        matches!(
-            err,
-            NetError::Timeout {
-                phase: TimeoutPhase::Total
-            }
-        ),
-        "{err:?}"
-    );
-}
-
-#[test]
 fn idle_timeout_fails_a_stalled_body() {
     let port = serve(|mut r| {
         let _ = read_req(&mut r);
@@ -368,7 +346,7 @@ fn idle_timeout_fails_a_stalled_body() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab");
         std::thread::sleep(Duration::from_secs(6));
     });
-    let Some(c) = client(ClientOptions::new().idle_timeout(Duration::from_secs(1))) else {
+    let Some(c) = client(Client::builder().idle_timeout(Duration::from_secs(1))) else {
         return;
     };
     let err = run(async {
@@ -392,7 +370,7 @@ fn refused_connection_is_a_connect_error() {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         l.local_addr().expect("addr").port()
     };
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     let err = run(c.send(Request::get(url(port, "/")))).expect_err("refused");
@@ -411,7 +389,7 @@ fn oversized_head_is_a_protocol_error() {
         }
         let _ = w.write_all(b"Content-Length: 0\r\n\r\n");
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     let err = run(c.send(Request::get(url(port, "/")))).expect_err("too big");

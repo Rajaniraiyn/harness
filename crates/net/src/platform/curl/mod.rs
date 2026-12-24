@@ -3,8 +3,7 @@
 //! One reactor thread per client starts on first use and owns the curl
 //! multi and its easy handles ([`reactor`]). Redirects are followed here, not by curl: each hop is a
 //! new easy built from [`crate::policy::next_hop`], so credentials stay on
-//! their origin on every curl version (CVE-2022-27776) and the proxy
-//! route is decided per hop.
+//! their origin on every curl version (CVE-2022-27776).
 //!
 //! Floor: libcurl 7.68 with asynchronous DNS; a library that is not is
 //! skipped for the next candidate name, and [`NetError::Unsupported`] only
@@ -27,7 +26,6 @@ use reactor::{Cmd, Control, Handle, Reactor};
 
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
-use crate::options::ClientOptions;
 use crate::transport::{Prepared, Transport};
 
 /// Reactor thread stack: curl + TLS callbacks are shallow.
@@ -45,8 +43,11 @@ struct Running {
 }
 
 /// The libcurl [`Transport`]: lazy, no thread until the first request.
+/// libcurl (and the ~25 libraries it pulls in) loads with it too; it reports
+/// [`NetError::Io`] when there is none and [`NetError::Unsupported`] when
+/// none qualifies.
+#[derive(Default)]
 pub(crate) struct Curl {
-    options: Arc<ClientOptions>,
     running: Mutex<Option<Running>>,
 }
 
@@ -57,16 +58,6 @@ impl std::fmt::Debug for Curl {
 }
 
 impl Curl {
-    /// A transport for `options`. libcurl (and the ~25 libraries it pulls
-    /// in) loads with the first request, which reports [`NetError::Io`] when
-    /// there is none and [`NetError::Unsupported`] when none qualifies.
-    pub(crate) fn open(options: &Arc<ClientOptions>) -> Self {
-        Self {
-            options: Arc::clone(options),
-            running: Mutex::new(None),
-        }
-    }
-
     /// The running reactor, started on first use (and again after its
     /// multi failed: it stopped its wakeups first).
     fn handle(&self) -> Result<Arc<Handle>, NetError> {
@@ -79,15 +70,15 @@ impl Curl {
         if let Some(r) = slot.take() {
             let _ = r.thread.join();
         }
-        let r = self.spawn_reactor(ffi::api()?)?;
+        let r = Self::spawn_reactor(ffi::api()?)?;
         let handle = Arc::clone(&r.handle);
         *slot = Some(r);
         Ok(handle)
     }
 
-    fn spawn_reactor(&self, api: &'static ffi::Api) -> Result<Running, NetError> {
+    fn spawn_reactor(api: &'static ffi::Api) -> Result<Running, NetError> {
         // Owns the multi: freed even if the thread never starts.
-        let (reactor, handle) = Reactor::new(api, Arc::clone(&self.options))?;
+        let (reactor, handle) = Reactor::new(api)?;
         let thread = rt::linux::spawn_thread("net-curl", REACTOR_STACK, || {
             reactor.run();
         });
@@ -100,7 +91,7 @@ impl Transport for Curl {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         let handle = self.handle()?;
         let id = next_id();
-        let tb = transfer::transfer(ffi::api()?, &self.options, id, req, 0, tx.clone())?;
+        let tb = transfer::transfer(ffi::api()?, id, req, 0, tx.clone())?;
         tx.set_control(Arc::new(Control {
             id,
             handle: Arc::clone(&handle),

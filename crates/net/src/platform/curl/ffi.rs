@@ -15,7 +15,7 @@ use crate::http::{HeaderMap, Version};
 use super::gate::{self, CurlVersion, since};
 use crate::error::{NetError, TimeoutPhase};
 use crate::exchange::Connection;
-use crate::policy::{EffectiveTimeouts, ProxyOptions, ProxyScheme, ProxyUrl, millis};
+use crate::policy::millis;
 
 pub(super) type CurlCode = c_int;
 pub(super) type RawEasy = *mut c_void;
@@ -44,7 +44,6 @@ pub(super) struct PtrOpt(c_int);
 
 pub(super) const CURLOPT_WRITEDATA: PtrOpt = PtrOpt(10001);
 pub(super) const CURLOPT_URL: StrOpt = StrOpt(10002);
-pub(super) const CURLOPT_PROXY: StrOpt = StrOpt(10004);
 pub(super) const CURLOPT_ERRORBUFFER: PtrOpt = PtrOpt(10010);
 /// Not copied by curl (unlike the `StrOpt`s).
 pub(super) const CURLOPT_POSTFIELDS: PtrOpt = PtrOpt(10015);
@@ -55,7 +54,6 @@ pub(super) const CURLOPT_CUSTOMREQUEST: StrOpt = StrOpt(10036);
 pub(super) const CURLOPT_SHARE: PtrOpt = PtrOpt(10100);
 pub(super) const CURLOPT_ACCEPT_ENCODING: StrOpt = StrOpt(10102);
 pub(super) const CURLOPT_PRIVATE: PtrOpt = PtrOpt(10103);
-pub(super) const CURLOPT_NOPROXY: StrOpt = StrOpt(10177);
 pub(super) const CURLOPT_PREREQDATA: PtrOpt = PtrOpt(10313);
 pub(super) const CURLOPT_LOW_SPEED_LIMIT: LongOpt = LongOpt(19);
 pub(super) const CURLOPT_LOW_SPEED_TIME: LongOpt = LongOpt(20);
@@ -498,44 +496,6 @@ impl Easy {
             _ => None,
         }
     }
-
-    /// The proxy route for `target`, decided per hop with the bypass
-    /// matcher every backend shares (curl's NOPROXY has no `<local>`).
-    pub(super) fn set_proxy(
-        &self,
-        proxy: &ProxyOptions,
-        target: &crate::url::Url,
-    ) -> Result<(), NetError> {
-        match proxy {
-            ProxyOptions::Custom(c) => {
-                let host = crate::util::unbracket(target.host()).to_ascii_lowercase();
-                let Some(p) = c.for_target(target).filter(|_| !c.bypasses(&host)) else {
-                    return self.str_if_built(CURLOPT_PROXY, c"");
-                };
-                let url = format!("{}://{p}", proxy_scheme(self.api, p)?);
-                self.str(CURLOPT_PROXY, &cstring(&url, "proxy")?)?;
-                // Empty: no `no_proxy` environment either.
-                self.str(CURLOPT_NOPROXY, c"")
-            }
-            ProxyOptions::None => self.str_if_built(CURLOPT_PROXY, c""),
-            // System: curl honours the `*_proxy` environment.
-            _ => Ok(()),
-        }
-    }
-}
-
-/// Scheme curl uses to reach an explicit proxy: `https` (TLS to the proxy)
-/// only where the build has it, never silently plaintext.
-fn proxy_scheme(api: &Api, proxy: &ProxyUrl) -> Result<&'static str, NetError> {
-    if proxy.scheme() == ProxyScheme::Http {
-        Ok("http")
-    } else if api.features & gate::CURL_VERSION_HTTPS_PROXY != 0 {
-        Ok("https")
-    } else {
-        Err(NetError::Unsupported(
-            "https:// proxy (libcurl without HTTPS-proxy support)",
-        ))
-    }
 }
 
 impl Drop for Easy {
@@ -543,11 +503,6 @@ impl Drop for Easy {
         // SAFETY: owned handle, removed from any multi first.
         unsafe { (self.api.easy_cleanup)(self.raw()) };
     }
-}
-
-/// Native deadlines of `t` for an HTTP transfer.
-pub(super) fn http_timeouts(e: &Easy, t: EffectiveTimeouts) -> Result<(), NetError> {
-    e.timeouts(t.connect, t.idle)
 }
 
 /// Owned `curl_slist`.

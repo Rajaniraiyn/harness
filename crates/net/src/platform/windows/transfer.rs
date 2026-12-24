@@ -49,8 +49,8 @@ use super::{Opened, Session, Strip, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo};
 use crate::policy;
-use crate::rtx::{self, Sleep};
 use crate::transport::Prepared;
+use rt::Sleep;
 
 /// Notifications a transfer handles.
 const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
@@ -98,7 +98,7 @@ pub(super) struct Transfer {
     /// Strip credentials on redirects that leave this origin.
     strip: Option<Strip>,
     /// The last URL `WinHTTP` redirected to (it follows natively).
-    redirected: Option<Mutex<Option<Url>>>,
+    redirected: Mutex<Option<Url>>,
     body_tx: ChunkSender,
     /// The read buffer, reachable only through a [`Claim`].
     buf: ReadBuf,
@@ -114,8 +114,6 @@ pub(super) struct Transfer {
     pumps: AtomicUsize,
     /// The request again, until a response byte arrives ([`policy::resend`]).
     resend: Mutex<Option<Resend>>,
-    /// The effective connect timeout.
-    connect: Duration,
     /// The effective idle timeout.
     idle: Option<Duration>,
     deadline: Deadline,
@@ -140,8 +138,8 @@ struct Deadline {
 impl Deadline {
     /// A timer for `at`, registered to wake [`Transfer::on_deadline`];
     /// `None` when `at` has passed already (nothing would wake then).
-    fn register(&self, at: rtx::Instant) -> Option<Sleep> {
-        let mut sleep = rtx::sleep_until(at);
+    fn register(&self, at: rt::Instant) -> Option<Sleep> {
+        let mut sleep = rt::sleep_until(at);
         let pending = Pin::new(&mut sleep)
             .poll(&mut Context::from_waker(&self.waker))
             .is_pending();
@@ -339,12 +337,7 @@ fn open(
     }
     let opened = open_request(session, &req)?;
     // `REDIRECT` reports the effective URL (and strips credentials).
-    let follows = req.redirects.follows();
-    let mut flags = if follows {
-        FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
-    } else {
-        FLAGS
-    };
+    let mut flags = FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT;
     // A request body delays `REQUEST_SENT` until the response: such a pilot
     // opens its dial when the connection is ready to send instead.
     if dial.is_some() && req.body.is_some() {
@@ -358,14 +351,14 @@ fn open(
         strip,
     } = opened;
 
-    let timeouts = req.timeouts;
+    let idle = req.idle;
     let ctx = Arc::new_cyclic(|weak| Transfer {
         gate: Gate::new(request),
         session: (connect, Arc::clone(session)),
         secure: req.url.is_secure(),
         body: req.body.clone(),
         strip,
-        redirected: follows.then(Mutex::default),
+        redirected: Mutex::default(),
         body_tx,
         buf: ReadBuf(UnsafeCell::new(BytesMut::new())),
         flags: AtomicU8::new(role),
@@ -374,8 +367,7 @@ fn open(
         held: Mutex::new(None),
         pumps: AtomicUsize::new(0),
         resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend { req, attempt })),
-        connect: timeouts.connect,
-        idle: timeouts.idle,
+        idle,
         deadline: Deadline {
             sleep: Mutex::new(None),
             waker: Waker::from(Arc::new(DeadlineWake(Weak::clone(weak)))),
@@ -456,7 +448,7 @@ impl Transfer {
                 return;
             }
             // No limit, or one past what `Instant` can hold (the same).
-            let Some(at) = after.and_then(|after| rtx::now().checked_add(after)) else {
+            let Some(at) = after.and_then(|after| rt::now().checked_add(after)) else {
                 *slot = None;
                 return;
             };
@@ -499,7 +491,7 @@ impl Transfer {
         });
         match sent {
             Some(Err(code)) => self.fail(ffi::map_error("WinHttpSendRequest", code)),
-            _ => self.arm(0, Some(self.connect)),
+            _ => self.arm(0, Some(policy::CONNECT_TIMEOUT)),
         }
     }
 
@@ -719,10 +711,7 @@ impl Transfer {
             None => return,
         };
         let info = HeadInfo {
-            url: self
-                .redirected
-                .as_ref()
-                .and_then(|r| crate::util::lock(r).take()),
+            url: crate::util::lock(&self.redirected).take(),
             ..HeadInfo::default()
         };
         // WinHTTP removes `Content-Encoding` / `Content-Length` itself when it
@@ -807,9 +796,7 @@ impl Transfer {
         {
             return self.fail(err);
         }
-        if let Some(r) = &self.redirected {
-            *crate::util::lock(r) = next;
-        }
+        *crate::util::lock(&self.redirected) = next;
     }
 }
 
@@ -829,15 +816,15 @@ unsafe extern "system" fn callback(
         // notification for the handle: terminal reclaim.
         let ctx = unsafe { ffi::reclaim::<Transfer>(context) };
         // Dropping the last sender may wake the consumer.
-        rtx::os_callback(|| drop(ctx));
+        rt::os_callback(|| drop(ctx));
         return;
     }
     // SAFETY: the lend is live until HANDLE_CLOSING.
     let ctx = unsafe { ffi::borrow::<Transfer>(context) };
-    let handled = rtx::os_callback(|| dispatch(&ctx, status, info, info_len));
+    let handled = rt::os_callback(|| dispatch(&ctx, status, info, info_len));
     if handled.is_none() {
         // A waker (or waiter) panicked: end the transfer, contained again.
-        rtx::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
+        rt::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
     }
 }
 

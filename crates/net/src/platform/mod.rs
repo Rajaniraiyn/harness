@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use crate::NetError;
-use crate::options::ClientOptions;
 use crate::transport::Transport;
 
 #[cfg(all(target_os = "linux", not(kani)))]
@@ -56,29 +54,15 @@ mod apple_map;
 #[path = "windows/logic.rs"]
 mod winlogic;
 
-/// The platform transport for `options` (lazy: no thread, session or
-/// handle until the first request).
-///
-/// # Errors
-/// An option the stack cannot honour. A missing stack (no libcurl) fails
-/// the first request instead.
-#[cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "the other stacks can refuse an option"
-    )
-)]
-pub(crate) fn open(options: &Arc<ClientOptions>) -> Result<Arc<dyn Transport>, NetError> {
+/// The platform transport (lazy: no thread, session or handle until the
+/// first request, which also reports a missing stack).
+pub(crate) fn open() -> Arc<dyn Transport> {
     #[cfg(all(target_os = "linux", not(kani)))]
-    return Ok(Arc::new(curl::Curl::open(options)));
+    return Arc::new(curl::Curl::default());
     #[cfg(all(windows, not(kani)))]
-    return windows::WinHttp::open(options).map(|t| Arc::new(t) as Arc<dyn Transport>);
+    return Arc::new(windows::WinHttp::default());
     #[cfg(all(target_vendor = "apple", not(kani)))]
-    return apple::Session::open(options).map(|t| Arc::new(t) as Arc<dyn Transport>);
+    return Arc::new(apple::Session::default());
     #[cfg(not(all(any(target_os = "linux", windows, target_vendor = "apple"), not(kani))))]
-    {
-        let _ = options;
-        Ok(Arc::new(unsupported::Unsupported))
-    }
+    Arc::new(unsupported::Unsupported)
 }

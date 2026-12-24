@@ -11,7 +11,7 @@ use rt::sim::Sim;
 
 use crate::fake::Fake;
 use crate::transport::{ChunkSender, Connection, Head, HeadInfo, Prepared, Transport};
-use crate::{Client, NetError, Request, TimeoutPhase};
+use crate::{Client, Request};
 
 const SEEDS: u64 = if cfg!(miri) { 3 } else { 64 };
 
@@ -25,59 +25,16 @@ async fn accept(fake: &Fake) -> (Prepared, ChunkSender) {
     }
 }
 
-fn client(fake: &Arc<Fake>, total: Option<Duration>) -> Client {
-    let mut o = Client::builder().transport(Arc::clone(fake) as Arc<dyn Transport>);
-    if let Some(t) = total {
-        o = o.timeout(t);
-    }
+fn client(fake: &Arc<Fake>) -> Client {
+    let o = Client::builder().transport(Arc::clone(fake) as Arc<dyn Transport>);
     o.build().expect("client")
-}
-
-/// A head that never comes fails at the total deadline, on virtual time.
-#[test]
-fn stalled_head_times_out_on_virtual_time() {
-    for seed in 0..SEEDS {
-        let sim = Sim::new(seed);
-        let fake = Fake::new();
-        let c = client(&fake, Some(Duration::from_secs(30)));
-        let err = sim.block_on(async {
-            let server = rt::spawn({
-                let fake = Arc::clone(&fake);
-                async move {
-                    let (_req, tx) = accept(&fake).await;
-                    rt::sleep(Duration::from_secs(3600)).await;
-                    drop(tx);
-                }
-            });
-            let err = c
-                .send(Request::get("http://sim.test/"))
-                .await
-                .expect_err("deadline");
-            server.abort();
-            err
-        });
-        assert!(
-            matches!(
-                err,
-                NetError::Timeout {
-                    phase: TimeoutPhase::Total
-                }
-            ),
-            "seed {seed}: {err:?}"
-        );
-        let at = sim.now().since_origin();
-        assert!(
-            at >= Duration::from_secs(30) && at < Duration::from_secs(31),
-            "seed {seed}: {at:?}"
-        );
-    }
 }
 
 /// One paced run: the body read and the trace hash.
 fn paced(seed: u64) -> (String, u64) {
     let sim = Sim::new(seed).record(true);
     let fake = Fake::new();
-    let c = client(&fake, Some(Duration::from_secs(10)));
+    let c = client(&fake);
     let got = sim.block_on(async {
         let server = rt::spawn({
             let fake = Arc::clone(&fake);
@@ -104,8 +61,6 @@ fn paced(seed: u64) -> (String, u64) {
         while let Some(c) = body.next_chunk().await {
             got.extend_from_slice(&c.expect("a chunk"));
         }
-        // Past the 10 s deadline: the completed stream stays as it ended.
-        rt::sleep(Duration::from_secs(20)).await;
         assert!(body.next_chunk().await.is_none(), "fused");
         server.await;
         String::from_utf8(got).expect("UTF-8")
@@ -113,9 +68,8 @@ fn paced(seed: u64) -> (String, u64) {
     (got, sim.trace().hash())
 }
 
-/// Chunks paced by the server arrive in order on every schedule; a
-/// body that completes before the deadline outlives it; a seed replays
-/// the same run.
+/// Chunks paced by the server arrive in order on every schedule; a seed
+/// replays the same run.
 #[test]
 fn a_paced_stream_is_schedule_independent() {
     let want: Vec<String> = (0..20).map(|i| format!("id: {i}\ndata: {i}\n\n")).collect();
@@ -133,7 +87,7 @@ fn dropped_sender_fails_the_body() {
     for seed in 0..SEEDS {
         let sim = Sim::new(seed);
         let fake = Fake::new();
-        let c = client(&fake, None);
+        let c = client(&fake);
         let res = sim.block_on(async {
             let server = rt::spawn({
                 let fake = Arc::clone(&fake);
@@ -199,7 +153,7 @@ fn alt_svc_follows_the_model() {
     for seed in 0..SEEDS {
         let sim = Sim::new(seed).time_limit(Duration::from_hours(24 * 3650));
         let fake = Fake::learning();
-        let c = client(&fake, None);
+        let c = client(&fake);
         let mut state = seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut below = move |n: u64| {
             state ^= state << 13;

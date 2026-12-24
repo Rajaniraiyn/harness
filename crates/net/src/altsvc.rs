@@ -24,7 +24,6 @@ use std::time::Duration;
 use crate::http::{HeaderMap, is_token};
 use crate::url::Url;
 
-use crate::rtx;
 use crate::util::{parse_u64, unbracket};
 
 /// Default `ma` (RFC 7838 §3.1).
@@ -494,7 +493,7 @@ pub(crate) struct AltSvcCache {
 #[derive(Debug, Default)]
 struct Shell {
     table: Table,
-    loading: Option<rtx::JoinHandle<Vec<Entry>>>,
+    loading: Option<rt::JoinHandle<Vec<Entry>>>,
 }
 
 impl AltSvcCache {
@@ -505,7 +504,7 @@ impl AltSvcCache {
             .flatten()
             .filter(|d| d.is_absolute())
             .map(|d| d.join(FILE));
-        let loading = file.clone().map(|f| rtx::spawn_blocking(move || load(&f)));
+        let loading = file.clone().map(|f| rt::spawn_blocking(move || load(&f)));
         Self {
             learns,
             table: Mutex::new(Shell {
@@ -529,7 +528,7 @@ impl AltSvcCache {
     }
 
     fn now() -> Duration {
-        rtx::now().since_origin()
+        rt::now().since_origin()
     }
 
     /// The core learns for this stack.
@@ -626,7 +625,7 @@ fn read_store(file: &Path) -> Vec<u8> {
 }
 
 fn load(file: &Path) -> Vec<Entry> {
-    load_text(&read_store(file), rtx::now().since_origin(), unix_now())
+    load_text(&read_store(file), rt::now().since_origin(), unix_now())
 }
 
 /// Write-then-rename through a temporary file of this process, which does it
@@ -634,7 +633,7 @@ fn load(file: &Path) -> Vec<Entry> {
 fn save(file: &Path, table: &Table) -> std::io::Result<()> {
     static WRITING: Mutex<()> = Mutex::new(());
     let _writing = crate::util::lock(&WRITING);
-    let (now, wall) = (rtx::now().since_origin(), unix_now());
+    let (now, wall) = (rt::now().since_origin(), unix_now());
     let h3 = table.merged_for_save(load_text(&read_store(file), now, wall));
     let text = render(&h3, now, wall);
     if let Some(dir) = file.parent() {

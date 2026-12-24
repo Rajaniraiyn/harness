@@ -16,7 +16,6 @@ use super::ffi::{
 use super::transfer::{Intake, NextHop, TransferBox, transfer};
 use crate::error::NetError;
 use crate::exchange::BodyControl;
-use crate::options::ClientOptions;
 use crate::util::{Table, lock};
 
 /// Commands waiting for the reactor, and the multi to wake it through.
@@ -101,55 +100,39 @@ impl BodyControl for Control {
     }
 }
 
-/// The curl multi and its share handles, used by the reactor thread only.
-/// The shares (no lock callbacks) carry TLS sessions across easy handles,
-/// and `jar` also the cookie jar; either may be null (OOM: no sharing).
+/// The curl multi and its share handle, used by the reactor thread only.
+/// The share (no lock callbacks) carries TLS sessions and cookies across
+/// easy handles; it may be null (OOM: no sharing).
 pub(super) struct Multi {
     pub(super) api: &'static Api,
     raw: RawMulti,
-    plain: RawShare,
-    jar: RawShare,
+    share: RawShare,
 }
 
 impl Multi {
-    fn new(
-        api: &'static Api,
-        options: &ClientOptions,
-    ) -> Result<(Self, NonNull<c_void>), NetError> {
+    fn new(api: &'static Api) -> Result<(Self, NonNull<c_void>), NetError> {
         // SAFETY: plain constructor.
         let raw = unsafe { (api.multi_init)() };
         let raw = NonNull::new(raw).ok_or_else(|| NetError::io("curl_multi_init failed"))?;
-        let share = |data: &[c_int]| {
-            // SAFETY: plain constructor (null on OOM).
-            let share = unsafe { (api.share_init)() };
-            if !share.is_null() {
-                for &d in data {
-                    // SAFETY: CURLSHOPT_SHARE reads one `int`.
-                    let _ = unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, d) };
-                }
+        // SAFETY: plain constructor (null on OOM).
+        let share = unsafe { (api.share_init)() };
+        if !share.is_null() {
+            for data in [CURL_LOCK_DATA_SSL_SESSION, CURL_LOCK_DATA_COOKIE] {
+                // SAFETY: CURLSHOPT_SHARE reads one `int`.
+                let _ = unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, data) };
             }
-            share
-        };
+        }
         let multi = Self {
             api,
             raw: raw.as_ptr(),
-            plain: share(&[CURL_LOCK_DATA_SSL_SESSION]),
-            jar: if options.use_cookies {
-                share(&[CURL_LOCK_DATA_SSL_SESSION, CURL_LOCK_DATA_COOKIE])
-            } else {
-                ptr::null_mut()
-            },
+            share,
         };
         Ok((multi, raw))
     }
 
-    /// Start driving `easy`, joined to its share.
-    pub(super) fn add(&self, easy: &Easy, use_cookies: bool) -> Result<(), NetError> {
-        easy.attach_share(if use_cookies && !self.jar.is_null() {
-            self.jar
-        } else {
-            self.plain
-        });
+    /// Start driving `easy`, joined to the share.
+    pub(super) fn add(&self, easy: &Easy) -> Result<(), NetError> {
+        easy.attach_share(self.share);
         // SAFETY: valid easy + multi, reactor thread.
         match unsafe { (self.api.multi_add)(self.raw, easy.raw()) } {
             0 => Ok(()),
@@ -167,17 +150,14 @@ impl Drop for Multi {
     fn drop(&mut self) {
         // SAFETY: every easy is removed; the multi is owned by this thread.
         let _ = unsafe { (self.api.multi_cleanup)(self.raw) };
-        for share in [self.plain, self.jar] {
-            if !share.is_null() {
-                // SAFETY: no easy references the share any more.
-                let _ = unsafe { (self.api.share_cleanup)(share) };
-            }
+        if !self.share.is_null() {
+            // SAFETY: no easy references the share any more.
+            let _ = unsafe { (self.api.share_cleanup)(self.share) };
         }
     }
 }
 
 pub(super) struct Reactor {
-    options: Arc<ClientOptions>,
     handle: Arc<Handle>,
     http: Table<TransferBox>,
     /// The batch being applied (kept for its capacity).
@@ -194,11 +174,8 @@ unsafe impl Send for Reactor {}
 
 impl Reactor {
     /// A reactor ready to [`run`](Self::run) on its thread, and its handle.
-    pub(super) fn new(
-        api: &'static Api,
-        options: Arc<ClientOptions>,
-    ) -> Result<(Self, Arc<Handle>), NetError> {
-        let (multi, raw) = Multi::new(api, &options)?;
+    pub(super) fn new(api: &'static Api) -> Result<(Self, Arc<Handle>), NetError> {
+        let (multi, raw) = Multi::new(api)?;
         let handle = Arc::new(Handle {
             api,
             mail: Mutex::new(Some(Mailbox {
@@ -207,7 +184,6 @@ impl Reactor {
             })),
         });
         let reactor = Self {
-            options,
             handle: Arc::clone(&handle),
             http: Table::default(),
             cmds: Vec::new(),
@@ -220,7 +196,7 @@ impl Reactor {
     pub(super) fn run(mut self) {
         // One turn is one OS callback: wakes batch, a panic ends the
         // reactor (live transfers then fail through dropped senders).
-        while let Some(turn) = crate::rtx::os_callback(|| self.turn()) {
+        while let Some(turn) = rt::os_callback(|| self.turn()) {
             let polled = turn.and_then(|()| {
                 if self.finished() {
                     return Ok(false);
@@ -333,7 +309,7 @@ impl Reactor {
         if t.tx.is_closed() {
             return;
         }
-        match self.multi.add(&t.easy, t.req.use_cookies) {
+        match self.multi.add(&t.easy) {
             Ok(()) => {
                 let id = t.id;
                 self.http.insert(id, tb);
@@ -346,7 +322,7 @@ impl Reactor {
     fn follow(&mut self, id: usize, next: NextHop) {
         let NextHop { req, hops, tx } = next;
         let fail = tx.clone();
-        match transfer(self.multi.api, &self.options, id, req, hops, tx) {
+        match transfer(self.multi.api, id, req, hops, tx) {
             Ok(tb) => self.add(tb),
             Err(e) => fail.fail(e),
         }

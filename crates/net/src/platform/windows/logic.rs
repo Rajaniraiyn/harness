@@ -1,5 +1,5 @@
 //! The `WinHTTP` backend's pure decisions: error mapping, TLS failure
-//! reasons, the named-proxy list, the QUIC handshake budget, the data-cost
+//! reasons, the QUIC handshake budget, the data-cost
 //! reading of a connectivity hint, read sizing, the close gate's state word
 //! and the HTTP/3 dial gate. No OS calls and no `windows-sys` here, so the
 //! file compiles (and its tests run) on every target: the platform module
@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::url::Url;
 
 use crate::error::{NetError, TimeoutPhase};
-use crate::policy::{self, CustomProxy};
+use crate::policy;
 
 // —— winhttp.h numbers ——
 
@@ -200,26 +200,11 @@ pub(super) const fn lost_before_response(code: u32) -> bool {
 
 // —— session ——
 
-/// `WinHTTP`'s named-proxy list, routed as [`CustomProxy::for_target`]
-/// does: a bare entry serves both schemes, so an `https`-only proxy is
-/// named for `https` (plain `http` goes direct, as on every other OS), and
-/// an `http`-only one serves `https` too. `None`: no proxy at all.
-pub(super) fn proxy_list(c: &CustomProxy) -> Option<String> {
-    Some(match (&c.http, &c.https) {
-        (Some(h), Some(s)) if h != s => format!("http={h};https={s}"),
-        (Some(p), _) => p.to_string(),
-        (None, Some(s)) => format!("https={s}"),
-        (None, None) => return None,
-    })
-}
-
 /// How long one QUIC handshake may take before a request falls back to
-/// TCP: a quarter of the connect deadline, at most 2 s (a round trip and a
-/// retransmit or two). `WinHTTP` keeps no memory of a failed one; the
-/// Alt-Svc penalty bounds that to once per penalty.
-pub(super) fn quic_handshake_budget(connect: Duration) -> Duration {
-    (connect / 4).min(Duration::from_secs(2))
-}
+/// TCP (a round trip and a retransmit or two). `WinHTTP` keeps no memory of
+/// a failed one; the Alt-Svc penalty bounds that to once per penalty.
+#[cfg_attr(not(windows), expect(dead_code, reason = "an option of WinHTTP"))]
+pub(super) const QUIC_HANDSHAKE_MS: u32 = 2_000;
 
 /// Millisecond timeout for `WinHttpSetTimeouts`; `None` → `0`, `WinHTTP`'s
 /// "infinite". A zero duration would read as infinite: clamped to 1 ms.
@@ -598,45 +583,8 @@ mod tests {
         assert!(!lost_before_response(E_CANNOT_CONNECT));
     }
 
-    /// The named-proxy list routes each scheme as `CustomProxy::for_target`
-    /// does on every other backend.
     #[test]
-    fn named_proxy_list_matches_for_target() {
-        let p = |http: Option<&str>, https: Option<&str>| {
-            proxy_list(&CustomProxy {
-                http: http.map(|h| h.parse().unwrap()),
-                https: https.map(|h| h.parse().unwrap()),
-                bypass: Vec::new(),
-            })
-        };
-        assert_eq!(
-            p(Some("h:1"), Some("s:2")).as_deref(),
-            Some("http=h:1;https=s:2")
-        );
-        assert_eq!(p(Some("h:1"), Some("h:1")).as_deref(), Some("h:1"));
-        assert_eq!(
-            p(Some("h:1"), None).as_deref(),
-            Some("h:1"),
-            "https falls back to http"
-        );
-        assert_eq!(
-            p(None, Some("s:2")).as_deref(),
-            Some("https=s:2"),
-            "http goes direct"
-        );
-        assert_eq!(p(None, None), None);
-    }
-
-    #[test]
-    fn quic_budget_and_timeouts() {
-        assert_eq!(
-            quic_handshake_budget(Duration::from_secs(60)),
-            Duration::from_secs(2)
-        );
-        assert_eq!(
-            quic_handshake_budget(Duration::from_secs(4)),
-            Duration::from_secs(1)
-        );
+    fn timeouts() {
         assert_eq!(timeout_ms(None), 0, "infinite");
         assert_eq!(timeout_ms(Some(Duration::ZERO)), 1, "zero is not infinite");
         assert_eq!(timeout_ms(Some(Duration::from_millis(1500))), 1500);

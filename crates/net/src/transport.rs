@@ -17,7 +17,7 @@
 //! | [`Transport::start`] | core, inside `Client::send` | the caller's executor; must return promptly (hand off, never block on I/O) |
 //! | [`ChunkSender`] methods | transport | any (its callback thread, a reactor, a sim task) |
 //! | [`BodyControl::set_paused`] | core | the thread that pushed (pause) or polled (resume) |
-//! | [`BodyControl::cancel`] | core | the consumer's thread (drop), or the `rt` timer (total deadline) |
+//! | [`BodyControl::cancel`] | core | the consumer's thread (drop) |
 //!
 //! # Ordering and terminal states (HTTP)
 //!
@@ -37,9 +37,7 @@
 //!    the exchange with [`NetError::Io`].
 //!
 //! Terminal states, each final: clean close, failure, consumer cancel
-//! (drop / frame error → `cancel()` once), total deadline (`Timeout{Total}`
-//! after the queued bytes, then `cancel()` once). `cancel()` never follows
-//! a close or fail. At the terminal transition the core drops the
+//! (drop → `cancel()` once). `cancel()` never follows a close or fail. At the terminal transition the core drops the
 //! control, which breaks `control → sender → control` cycles.
 //!
 //! The core does not follow redirects: a transport either follows them
@@ -52,17 +50,17 @@ use crate::http::{HeaderMap, Method};
 use crate::url::Url;
 use bytes::Bytes;
 
+use crate::NetError as Error;
 pub use crate::exchange::{
     BodyControl, COALESCE_MAX, Chunk, ChunkSender, Connection, HIGH_WATER, Head, HeadInfo,
     LOW_WATER, Pushed,
 };
-pub use crate::policy::{DEFAULT_CONNECT, EffectiveTimeouts, expected_len};
+pub use crate::policy::{CONNECT_TIMEOUT, MAX_REDIRECTS, expected_len};
 pub use crate::util::MAX_HEAD_FIELDS;
 #[cfg(doc)]
 use crate::{BodyStream, NetError};
-use crate::{NetError as Error, Redirects};
 
-/// A request after core preparation: every policy is an effective value.
+/// A request after core preparation.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Prepared {
@@ -70,17 +68,14 @@ pub struct Prepared {
     pub method: Method,
     /// Absolute `http(s)` URL without fragment.
     pub url: Url,
-    /// Caller headers merged with the client defaults (`User-Agent`
-    /// included; transports add no agent string).
+    /// The caller's headers and the client's `User-Agent` (transports add no
+    /// agent string).
     pub headers: HeaderMap,
     /// A non-empty body, only for methods that carry one.
     pub body: Option<Bytes>,
-    /// Redirect policy for transports that follow redirects.
-    pub redirects: Redirects,
-    /// Deadlines (`total` is the core's; `connect` / `idle` are native).
-    pub timeouts: EffectiveTimeouts,
-    /// Use the client's cookie jar.
-    pub use_cookies: bool,
+    /// The longest without progress; `None` = no limit. The transport keeps
+    /// it, and [`CONNECT_TIMEOUT`].
+    pub idle: Option<std::time::Duration>,
     /// Ask for compressed content and decode it (the caller set no
     /// `Accept-Encoding`). Apple decodes regardless.
     pub decompress: bool,

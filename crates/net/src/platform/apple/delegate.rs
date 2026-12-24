@@ -1,8 +1,8 @@
 //! The session delegate: per-task state, redirect policy, response heads,
-//! body bytes, metrics and completion, all on the serial delegate queue.
+//! body bytes and completion, all on the serial delegate queue.
 //!
 //! Every callback runs inside an autorelease pool and
-//! [`crate::rtx::os_callback`], so a panic never unwinds into Foundation;
+//! [`rt::os_callback`], so a panic never unwinds into Foundation;
 //! completion handlers Foundation hands us are always called.
 
 use std::cell::{Cell, RefCell};
@@ -20,22 +20,20 @@ use objc2_foundation::{
     NSData, NSError, NSHTTPURLResponse, NSMutableCopying, NSObject, NSObjectProtocol, NSString,
     NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask,
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate, NSURLSessionTaskMetrics,
+    NSURLSessionTaskDelegate,
 };
 
 use super::bridge::{self, byte_range, bytes_from_nsdata, nn_ref, nsstring, utf8};
 use super::map::{self, Domain};
 use crate::error::NetError;
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo, Pushed};
-use crate::policy::{self, Redirect, Redirects};
+use crate::policy::{self, Redirect};
 use crate::util::{self, Table};
 
 /// One HTTP exchange the delegate is serving.
 pub(super) struct PendingHttp {
     /// The core's side of the exchange.
     pub(super) tx: ChunkSender,
-    /// The request's redirect policy.
-    pub(super) redirects: Redirects,
     /// Names whose values the caller marked sensitive (stripped with
     /// [`policy::CREDENTIAL_HEADERS`] when a redirect changes origin).
     pub(super) sensitive: Vec<HeaderName>,
@@ -120,7 +118,7 @@ define_class!(
             error: Option<&NSError>,
         ) {
             autoreleasepool(|pool| {
-                crate::rtx::os_callback(|| self.completed(task, error, pool));
+                rt::os_callback(|| self.completed(task, error, pool));
             });
         }
 
@@ -135,7 +133,7 @@ define_class!(
             completion_handler: &Block<dyn Fn(*mut NSURLRequest)>,
         ) {
             autoreleasepool(|pool| {
-                let next = crate::rtx::os_callback(|| {
+                let next = rt::os_callback(|| {
                     let pending = self.ivars().get(task)?;
                     redirect_request(&pending, task, response, request, pool)
                 })
@@ -144,36 +142,6 @@ define_class!(
                     .as_deref()
                     .map_or(std::ptr::null_mut(), |r| std::ptr::from_ref(r).cast_mut());
                 completion_handler.call((ptr,));
-            });
-        }
-
-        /// The negotiated protocol (runs before `didCompleteWithError:`,
-        /// so the body is still open).
-        #[unsafe(method(URLSession:task:didFinishCollectingMetrics:))]
-        fn did_finish_metrics(
-            &self,
-            _session: &NSURLSession,
-            task: &NSURLSessionTask,
-            metrics: &NSURLSessionTaskMetrics,
-        ) {
-            autoreleasepool(|pool| {
-                crate::rtx::os_callback(|| {
-                    let Some(pending) = self.ivars().get(task) else {
-                        return;
-                    };
-                    let name = metrics
-                        .transactionMetrics()
-                        .lastObject()
-                        .and_then(|t| t.networkProtocolName());
-                    // SAFETY: `name` is retained for the rest of this
-                    // innermost pool and immutable.
-                    let version = name
-                        .as_deref()
-                        .and_then(|n| policy::alpn_version(unsafe { utf8(n, pool) }));
-                    if let Some(version) = version {
-                        pending.tx.set_version(version);
-                    }
-                });
             });
         }
     }
@@ -190,7 +158,7 @@ define_class!(
             completion_handler: &Block<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
             autoreleasepool(|pool| {
-                crate::rtx::os_callback(|| {
+                rt::os_callback(|| {
                     let Some(pending) = self.ivars().get(task) else {
                         return;
                     };
@@ -221,7 +189,7 @@ define_class!(
             data: &NSData,
         ) {
             autoreleasepool(|_| {
-                crate::rtx::os_callback(|| {
+                rt::os_callback(|| {
                     if let Some(pending) = self.ivars().get(task) {
                         push_data(&pending.tx, data);
                     }
@@ -303,14 +271,7 @@ fn redirect_request(
     let to: Url = unsafe { utf8(&url, pool) }.parse().ok()?;
     let mut hop = util::lock(&pending.hop);
     let status = u16::try_from(response.statusCode()).unwrap_or(0);
-    match policy::redirect(
-        pending.redirects,
-        hop.count,
-        status,
-        &hop.method,
-        &hop.url,
-        &to,
-    ) {
+    match policy::redirect(hop.count, status, &hop.method, &hop.url, &to) {
         Redirect::Stop => None,
         Redirect::TooMany => {
             pending.tx.fail(NetError::TooManyRedirects);
