@@ -990,3 +990,5 @@ hub 2309  # panic: it left after 2891.01819s
 hub 2348  # panic: it left after 34.464188s
 hub 2241  # panic: it left after 97.66s
 hub 2767  # panic: it left after 25.986s
+hub 105  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 11797529032921606514" }, Calling { name: "run" }, Calling { name: "ru
+hub 130  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 17738160644900933434" }, Text { text: "r00jfvuq stream back\\slash ha

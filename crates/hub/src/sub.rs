@@ -11,7 +11,7 @@ use json::{Decode, Schema};
 use llm::ToolResult;
 use proto::{Event, Usage};
 
-use crate::chat::{Chat, sum};
+use crate::chat::{Chat, News, sum};
 
 /// How many may be at work for one conversation.
 const MOST: usize = 8;
@@ -100,12 +100,12 @@ impl Running for Sub {
                 self.chat.steer(&news);
             }
             let line = match ready!(self.chat.poll_event(cx)) {
-                Some(Event::Started { title, .. }) => title,
-                Some(Event::Finished {
+                News::Event(Event::Started { title, .. }) => title,
+                News::Event(Event::Finished {
                     error: Some(error), ..
                 }) => format!("  {error}"),
-                Some(Event::Retrying { error, .. }) => error,
-                Some(Event::Done { error, .. }) => {
+                News::Event(Event::Retrying { error, .. }) => error,
+                News::Event(Event::Done { error, .. }) => {
                     let report = self.chat.last_reply();
                     let result = match error {
                         None if !report.trim().is_empty() => ToolResult::ok(report),

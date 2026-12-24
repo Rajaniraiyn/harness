@@ -235,7 +235,7 @@ impl Agent {
             let lost = reply.calls().map(|_| ToolResult::error(LOST));
             let lost: Vec<_> = lost.collect();
             if !lost.is_empty() {
-                log.push(Message::Tools(lost));
+                log.push(lost.into());
             }
         }
         Self {
@@ -358,8 +358,8 @@ impl Agent {
                 let result = s.clone();
                 result.unwrap_or_else(|| ToolResult::ok(answer))
             };
-            let results = slots.iter().map(result).collect();
-            fork.log.push(Message::Tools(results));
+            let results: Vec<_> = slots.iter().map(result).collect();
+            fork.log.push(results.into());
         }
         if self.is_compacting() {
             fork.log.pop();
@@ -561,7 +561,8 @@ impl Agent {
             let Message::Tools(results) = message else {
                 continue;
             };
-            for part in results.iter_mut().flat_map(|r| &mut r.content) {
+            let results = Arc::make_mut(results).iter_mut();
+            for part in results.flat_map(|r| &mut r.content) {
                 if let Part::Text(text) = part
                     // (With room for the line that says so.)
                     && text.len() > most + 100
@@ -648,11 +649,9 @@ impl Agent {
             State::Idle | State::Waiting { .. } => {}
             State::Calling { stream, .. } => self.interrupted(stream.into_reply()),
             State::Running(slots) => {
-                let results = slots
-                    .into_iter()
-                    .map(|s| s.unwrap_or_else(|| ToolResult::error(CANCELLED)))
-                    .collect();
-                self.log.push(Message::Tools(results));
+                let cancelled = || ToolResult::error(CANCELLED);
+                let results = slots.into_iter().map(|s| s.unwrap_or_else(cancelled));
+                self.log.push(results.collect::<Vec<_>>().into());
             }
         }
     }
@@ -663,10 +662,8 @@ impl Agent {
         if self.is_compacting() {
             self.not_compacted();
         } else if !reply.content.is_empty() {
-            self.log.push(Message::Assistant(Reply {
-                stop: Stop::Unfinished,
-                ..reply
-            }));
+            let stop = Stop::Unfinished;
+            self.log.push(Reply { stop, ..reply }.into());
         }
     }
 
@@ -692,7 +689,7 @@ impl Agent {
                 outcome => outcome,
             });
         }
-        self.log.push(Message::Assistant(reply));
+        self.log.push(reply.into());
         self.starts.push(self.log.len());
         let text = alloc::format!("{}{COMPACTED}\n\n{}", self.kept(), text.trim());
         let mut summary = alloc::vec![Part::from(text)];
@@ -786,7 +783,7 @@ impl Agent {
                     .then(|| ToolResult::error("INVALID_JSON: the input is not a JSON object."))
             })
             .collect();
-        self.log.push(Message::Assistant(reply));
+        self.log.push(reply.into());
         if outcome == Outcome::Length && self.lengths < MAX_LENGTHS {
             self.lengths += 1;
             return self.go_on(alloc::vec![LENGTH.into()]);
@@ -807,8 +804,8 @@ impl Agent {
         if slots.iter().any(Option::is_none) {
             return None;
         }
-        let results = slots.drain(..).flatten().collect();
-        self.log.push(Message::Tools(results));
+        let results: Vec<_> = slots.drain(..).flatten().collect();
+        self.log.push(results.into());
         self.state = State::Idle;
         Some(match self.same() {
             MAX_SAME.. => Step::Done(Outcome::Stopped(
@@ -824,8 +821,8 @@ impl Agent {
     fn same(&self) -> usize {
         let steps = self.context().iter().rev().filter(|m| !is_again(m));
         let steps = steps.map(|m| match m {
-            Message::Assistant(reply) => Some((Some(reply), None)),
-            Message::Tools(results) => Some((None, Some(results))),
+            Message::Assistant(reply) => Some((Some(&**reply), None)),
+            Message::Tools(results) => Some((None, Some(&**results))),
             _ => None,
         });
         let mut steps = steps.map_while(|m| m);

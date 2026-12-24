@@ -891,7 +891,7 @@ fn going_back_and_apart() {
         let fork = talk.fork("elsewhere");
         fork.check();
         let results = vec![ToolResult::ok("elsewhere"), ToolResult::ok("done")];
-        assert_eq!(fork.log().last(), Some(&Message::Tools(results)));
+        assert_eq!(fork.log().last(), Some(&results.into()));
         assert!(talk.is_busy() && !fork.is_busy());
         talk.rewind(0);
         assert!(talk.log().is_empty() && !talk.is_busy());

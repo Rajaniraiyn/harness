@@ -238,8 +238,8 @@ need: tokens, usage, what a compaction did.
 `keep` where conversations and entered lines are written down, if anywhere; `prepare` makes a session's model
 configuration and tools from what its front end said of its place. `attach`
 serves one connection, `serve` a listener until nobody has been connected and
-nothing has run for `IDLE` (10 s). The log joins pieces of text and keeps the
-last 4 MB.
+nothing has run for `IDLE` (10 s). The log joins pieces of text, shares what is
+in the conversation too with it, and keeps the last 4 MB.
 
 * Closing a connection only stops watching. `/exit` ends the session, unless
   others watch it.

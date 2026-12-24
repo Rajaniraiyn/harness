@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use proto::{Ask, Choice, Event, Link, Open, SessionId, Tell, Usage, words};
 
 use crate::Shared;
-use crate::chat::{Change, Chat, Idle, Kept};
+use crate::chat::{Change, Chat, Idle, Kept, News};
 use crate::command::{self, About, Command, Id};
 use crate::keep::{self, Loaded};
 use crate::log::Log;
@@ -218,8 +218,9 @@ impl Session {
         link.send(&Tell::Model {
             model: self.chat.model(),
         });
-        for event in self.log.iter().filter(|_| from.is_none()) {
-            link.send_written(&proto::event_message(event));
+        if from.is_none() {
+            self.log
+                .each(|event| link.send_written(&proto::event_message(event)));
         }
         self.viewers.push(viewer);
     }
@@ -847,7 +848,7 @@ impl Session {
                 continue;
             }
             match self.chat.poll_event(cx) {
-                Poll::Ready(Some(event)) => {
+                Poll::Ready(News::Event(event)) => {
                     let summed_up = matches!(event, Event::Compacted { .. });
                     self.tell(event);
                     if summed_up && !self.chat.is_busy() {
@@ -855,7 +856,8 @@ impl Session {
                         self.tell(Event::Done { error: None, usage });
                     }
                 }
-                Poll::Ready(None) => self.heard(self.chat.waiting()),
+                Poll::Ready(News::Heard) => self.heard(self.chat.waiting()),
+                Poll::Ready(News::Added(message)) => self.log.share(&message),
                 Poll::Pending if self.doze(cx) => {}
                 Poll::Pending => return false,
             }

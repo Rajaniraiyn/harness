@@ -178,7 +178,7 @@ impl<'a> Decode<'a> for Message {
         Ok(
             match Line::<String, Vec<Part>, Vec<Block>, Vec<ToolResult>>::decode(r)? {
                 Line::User { content } => Self::User(content),
-                Line::Tools { results } => Self::Tools(results),
+                Line::Tools { results } => Self::from(results),
                 Line::Assistant {
                     protocol,
                     server,
@@ -203,7 +203,7 @@ impl<'a> Decode<'a> for Message {
                     // goes to other servers all the same: it needs no name.
                     let known = [Anthropic.name(), OpenAi.name()];
                     let known = known.into_iter().find(|name| *name == protocol);
-                    Self::Assistant(Reply {
+                    Self::from(Reply {
                         protocol: known.unwrap_or_default(),
                         server,
                         id,

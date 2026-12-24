@@ -8,22 +8,35 @@ use json::{Decode, Encode};
 
 use crate::Provider;
 
-/// One entry of a conversation. Entries are only ever appended.
+/// One entry of a conversation. Entries are only ever appended. (What there is
+/// most of is shared, not copied, when one is cloned.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Message {
     /// What the user said or showed.
     User(Vec<Part>),
     /// What the model said.
-    Assistant(Reply),
+    Assistant(Arc<Reply>),
     /// The results of the previous reply's [`Reply::calls`], in their order.
-    Tools(Vec<ToolResult>),
+    Tools(Arc<Vec<ToolResult>>),
 }
 
 impl Message {
     /// A user's message; one text is `Message::user("hi")`.
     pub fn user(content: impl Into<Part>) -> Self {
         Self::User(alloc::vec![content.into()])
+    }
+}
+
+impl From<Reply> for Message {
+    fn from(reply: Reply) -> Self {
+        Self::Assistant(Arc::new(reply))
+    }
+}
+
+impl From<Vec<ToolResult>> for Message {
+    fn from(results: Vec<ToolResult>) -> Self {
+        Self::Tools(Arc::new(results))
     }
 }
 

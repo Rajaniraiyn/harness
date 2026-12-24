@@ -59,6 +59,16 @@ struct Running {
     compacting: Option<u64>,
 }
 
+/// What happens in a turn.
+pub(crate) enum News {
+    /// The model has heard what was said meanwhile, but for what is
+    /// [`waiting`](Chat::waiting).
+    Heard,
+    /// The conversation has this now, of which all was told.
+    Added(Message),
+    Event(Event),
+}
+
 type Warming = os::BoxFuture<'static, Result<llm::Usage, llm::Error>>;
 
 /// Another model, or another way to use it.
@@ -328,7 +338,7 @@ impl Chat {
     /// The replies the model gets to see.
     fn replies(&self) -> impl DoubleEndedIterator<Item = &Reply> {
         self.seen().iter().filter_map(|m| match m {
-            Message::Assistant(reply) => Some(reply),
+            Message::Assistant(reply) => Some(&**reply),
             _ => None,
         })
     }
@@ -575,11 +585,9 @@ impl Chat {
         self.agent.as_ref().map_or(0, Agent::waiting)
     }
 
-    /// The next thing that happens in the turn; pending without one. `None`:
-    /// it took what was said meanwhile, but for what is
-    /// [`waiting`](Self::waiting). (A turn that was to sum up ends with
-    /// [`Event::Compacted`].)
-    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+    /// The next thing that happens in the turn; pending without one. (A turn
+    /// that was to sum up ends with [`Event::Compacted`].)
+    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<News> {
         let (Some(Running { turn, compacting }), Some(agent)) = (&mut self.turn, &mut self.agent)
         else {
             return Poll::Pending;
@@ -602,10 +610,8 @@ impl Chat {
                 // Once is enough, however it went.
                 self.world.sent = None;
                 if *outcome == Outcome::Finished {
-                    return Poll::Ready(Some(Event::Compacted {
-                        from,
-                        to: self.context(),
-                    }));
+                    let to = self.context();
+                    return Poll::Ready(News::Event(Event::Compacted { from, to }));
                 }
             }
         }
@@ -613,10 +619,11 @@ impl Chat {
     }
 
     /// `event` as front ends hear of it.
-    fn told(&self, event: agent::Event) -> Option<Event> {
+    fn told(&self, event: agent::Event) -> News {
         use agent::Event as E;
-        Some(match event {
-            E::Heard => return None,
+        News::Event(match event {
+            E::Heard => return News::Heard,
+            E::Added(message) => return News::Added(message),
             E::Text(text) => Event::Text { text },
             E::Thinking(text) => Event::Thinking { text },
             E::Calling(name) => Event::Calling { name },

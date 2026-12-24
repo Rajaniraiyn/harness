@@ -234,6 +234,11 @@ impl<'a> Reader<'a> {
         Ok(Cow::Borrowed(""))
     }
 
+    /// What is left.
+    pub fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
     /// Nothing but white space is left.
     ///
     /// # Errors
