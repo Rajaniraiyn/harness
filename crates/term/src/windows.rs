@@ -1,5 +1,5 @@
 //! Windows console: console input/output modes, VT output, input as
-//! `ReadConsoleInputW` records.
+//! `ReadConsoleInputExW` records.
 //!
 //! Records mode: key records are decoded with [`vt::win32::Records`] and a
 //! burst of text keys read together becomes a paste
