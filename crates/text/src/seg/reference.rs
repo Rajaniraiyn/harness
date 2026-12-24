@@ -1,15 +1,14 @@
 //! The table, made from what `unicode-segmentation` and `unicode-width` do
 //! (they tell nobody what they know of a code point), and compared with them.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    AS_PICTURE, AS_TEXT, BLOCK, CLASSES, Class, Kind, LEAF, PLANES, TAGS, class, cluster_cols,
-    table,
+    AS_PICTURE, AS_TEXT, BLOCK, CLASSES, Class, HANGUL, KIND_BITS, Kind, LONG, PLANES, REST, TAGS,
+    class, cluster_cols, table,
 };
 use crate::graphemes;
 
@@ -78,55 +77,57 @@ fn kind(c: char) -> u8 {
     class | (cols as u8) << 4 | changes
 }
 
-/// `item`'s place in `all`, made if need be.
-fn place<T: Ord + Clone>(all: &mut Vec<T>, known: &mut BTreeMap<T, u16>, item: T) -> u16 {
-    *known.entry(item).or_insert_with_key(|item| {
-        all.push(item.clone());
-        u16::try_from(all.len() - 1).expect("few")
-    })
-}
-
-fn rows<T: std::fmt::Debug>(rows: &[Vec<T>]) -> String {
-    rows.iter().fold(String::new(), |mut out, row| {
-        let _ = writeln!(out, "    {row:?},");
-        out
-    })
+/// The runs of a block, as [`RUNS`](table::RUNS) has them.
+fn runs(block: &[u8], kinds: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut runs = block.chunk_by(|a, b| a == b).peekable();
+    while let Some(run) = runs.next() {
+        let kind = kinds.binary_search(&run[0]).expect("listed");
+        assert!(kind < 1 << KIND_BITS);
+        let (len, more) = match run.len() {
+            _ if runs.peek().is_none() => (REST, None),
+            n if n < LONG => (n, None),
+            n => (
+                LONG,
+                Some(u8::try_from(n - LONG).expect("shorter than a block")),
+            ),
+        };
+        out.push(u8::try_from(len << KIND_BITS | kind).expect("a byte"));
+        out.extend(more);
+    }
+    out
 }
 
 fn source() -> String {
-    let end = PLANES + 0x1000;
-    let kinds: Vec<u8> = (0..end)
-        .map(|at| {
-            let c = if at < PLANES { at } else { at - PLANES + TAGS };
-            char::from_u32(c as u32).map_or(Kind::NARROW.0, kind)
+    let all: Vec<u8> = (0..PLANES + 0x1000)
+        .map(|at| match at {
+            // (Reckoned; one run here.)
+            at if HANGUL.contains(&at) => *HANGUL.start() as u32,
+            at if at < PLANES => at as u32,
+            at => (at - PLANES + TAGS) as u32,
         })
+        .map(|c| char::from_u32(c).map_or(Kind::NARROW.0, kind))
         .collect();
-    let (mut leaves, mut blocks) = (Vec::new(), Vec::new());
-    let (mut known, mut known_blocks) = (BTreeMap::new(), BTreeMap::new());
-    let ids: Vec<u16> = kinds
-        .chunks(LEAF)
-        .map(|leaf| place(&mut leaves, &mut known, leaf.to_vec()))
+    let kinds: Vec<u8> = BTreeSet::from_iter(all.iter().copied())
+        .into_iter()
         .collect();
-    let top: Vec<u16> = ids
-        .chunks(BLOCK)
-        .map(|block| place(&mut blocks, &mut known_blocks, block.to_vec()))
-        .collect();
-    let mut out = String::from(
-        "//! Written by `mise run graphemes` from what `unicode-segmentation` and `unicode-width` do.\n\n",
-    );
-    let _ = write!(
-        out,
-        "/// Which of [`BLOCKS`] each {} code points are.\n#[rustfmt::skip]\npub(super) static TOP: [u8; {}] = {top:?};\n\n\
-         /// Which of [`LEAVES`] each {LEAF} are.\n#[rustfmt::skip]\npub(super) static BLOCKS: [[u16; {BLOCK}]; {}] = [\n{}];\n\n\
-         /// A `Kind` each.\n#[rustfmt::skip]\npub(super) static LEAVES: [[u8; {LEAF}]; {}] = [\n{}];\n",
-        LEAF * BLOCK,
-        top.len(),
+    let (mut blocks, mut data, mut known) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for block in all.chunks(BLOCK) {
+        blocks.push(*known.entry(block).or_insert_with(|| {
+            let at = data.len();
+            data.extend(runs(block, &kinds));
+            at
+        }));
+    }
+    format!(
+        "//! Written by `mise run graphemes` from what `unicode-segmentation` and `unicode-width` do.\n\n\
+         /// Every `Kind` there is.\n#[rustfmt::skip]\npub(super) static KINDS: [u8; {}] = {kinds:?};\n\n\
+         /// Where in [`RUNS`] each {BLOCK} code points begin.\n#[rustfmt::skip]\npub(super) static BLOCKS: [u16; {}] = {blocks:?};\n\n\
+         /// How many of which of the [`KINDS`] follow each other.\n#[rustfmt::skip]\npub(super) static RUNS: [u8; {}] = {data:?};\n",
+        kinds.len(),
         blocks.len(),
-        rows(&blocks),
-        leaves.len(),
-        rows(&leaves),
-    );
-    out
+        data.len(),
+    )
 }
 
 #[test]
@@ -308,13 +309,19 @@ fn pictures_take_two_columns() {
     }
 }
 
+/// Every block has a last run, and every run a kind.
 #[test]
 fn the_table_is_all_there() {
-    assert!(
-        table::TOP
-            .iter()
-            .all(|&b| usize::from(b) < table::BLOCKS.len())
-    );
-    let mut leaves = table::BLOCKS.as_flattened().iter();
-    assert!(leaves.all(|&l| usize::from(l) < table::LEAVES.len()));
+    for &from in &table::BLOCKS {
+        let mut runs = table::RUNS[usize::from(from)..].iter();
+        loop {
+            let run = usize::from(*runs.next().expect("a last one"));
+            assert!(run % (1 << KIND_BITS) < table::KINDS.len());
+            match run >> KIND_BITS {
+                REST => break,
+                LONG => assert!(runs.next().is_some()),
+                _ => {}
+            }
+        }
+    }
 }
