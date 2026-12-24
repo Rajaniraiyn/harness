@@ -91,6 +91,27 @@ pub(crate) fn for_each_field(
     Ok(())
 }
 
+/// The peer's close as `recv` reports it, from the task's `closeCode` /
+/// `closeReason`: `None` when no close frame arrived (`0` = none yet,
+/// 1006 = the connection dropped), so the receive error stands.
+#[cfg(feature = "ws")]
+pub(crate) fn peer_close(
+    code: isize,
+    reason: &[u8],
+) -> Option<Result<Option<(u16, String)>, NetError>> {
+    match code {
+        0 | 1006 => None,
+        // `NSURLSessionWebSocketCloseCodeNoStatusReceived`.
+        1005 => Some(Ok(None)),
+        _ => Some(match u16::try_from(code) {
+            Ok(code) => crate::ws::close_status(code, reason).map(Some),
+            Err(_) => Err(NetError::Protocol(format!(
+                "invalid websocket close code {code}"
+            ))),
+        }),
+    }
+}
+
 /// A header value as `&str`.
 fn utf8<'v>(
     name: &crate::http::HeaderName,
@@ -211,6 +232,25 @@ mod tests {
             HeaderValue::from_bytes(b"\xfe").unwrap(),
         );
         assert!(matches!(fields(&h), Err(NetError::Invalid(_))));
+    }
+
+    #[test]
+    fn peer_closes() {
+        assert_eq!(peer_close(0, b""), None);
+        assert_eq!(peer_close(1006, b""), None);
+        assert_eq!(peer_close(1005, b""), Some(Ok(None)));
+        assert_eq!(
+            peer_close(1000, b"bye"),
+            Some(Ok(Some((1000, "bye".into()))))
+        );
+        assert!(matches!(
+            peer_close(1004, b""),
+            Some(Err(NetError::Protocol(_)))
+        ));
+        assert!(matches!(
+            peer_close(70_000, b""),
+            Some(Err(NetError::Protocol(_)))
+        ));
     }
 
     #[test]

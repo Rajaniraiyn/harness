@@ -118,5 +118,6 @@ a later reflow shifted the final screen's rows).
 * `@"…"`
   quoted mentions, folder descend with Tab, Windows
   `TermEvent::Inputs` (records) and win32-input-mode bytes.
+* WebSocket servers (`connect_ws` is `Unsupported`).
 * Workspace builds unify `rt/sim` into every crate (`cargo build --workspace`);
   the release binary (`-p harness`) is unaffected.

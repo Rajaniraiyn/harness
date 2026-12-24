@@ -13,6 +13,8 @@ pub enum TimeoutPhase {
     Connect,
     /// No progress for [`crate::ClientOptions::idle_timeout`].
     Idle,
+    /// The peer did not answer a `WebSocket`'s close frame.
+    Close,
 }
 
 /// Normalized networking error.
@@ -33,7 +35,8 @@ pub enum NetError {
     Tls(String),
     /// More redirects than [`crate::transport::MAX_REDIRECTS`].
     TooManyRedirects,
-    /// A body exceeded [`crate::Response::bytes_limited`]'s cap.
+    /// A body exceeded [`crate::Response::bytes_limited`]'s cap, or a
+    /// WebSocket message [`crate::ClientOptions::max_ws_message`].
     BodyLimit(u64),
     /// The operation was cancelled (dropped consumer, closed channel).
     Cancelled,
@@ -41,7 +44,7 @@ pub enum NetError {
     Invalid(String),
     /// Not available on this target, OS version or library build.
     Unsupported(&'static str),
-    /// Malformed response, framing, SSE or line data.
+    /// Malformed response, framing, SSE, line or WebSocket data.
     Protocol(String),
     /// An OS error (`errno` / Win32 code), or a backend failure without one.
     Io(IoError),
@@ -133,6 +136,7 @@ impl fmt::Display for NetError {
             Self::Timeout { phase } => f.write_str(match phase {
                 TimeoutPhase::Connect => "connect timeout",
                 TimeoutPhase::Idle => "idle timeout",
+                TimeoutPhase::Close => "close timeout",
             }),
             Self::Dns(msg) => write!(f, "dns error: {msg}"),
             Self::Connect(msg) => write!(f, "connect error: {msg}"),

@@ -42,6 +42,7 @@ mod queue;
 mod runtime;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod sync;
 mod task;
 mod time;
 #[cfg(any(test, kani))]
@@ -52,11 +53,6 @@ pub use clock::{Instant, now, random_u64};
 pub use io::{Interest, OwnedIo, ReadyEvent, Registration};
 pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
-
-/// Executor-agnostic synchronization primitives.
-pub mod sync {
-    pub use crate::waker::AtomicWaker;
-}
 
 /// Linux-only API.
 #[cfg(target_os = "linux")]

@@ -4,11 +4,13 @@
 //! and would forward every caller header across origins: the `REDIRECT`
 //! callback strips credentials ([`Strip`]). Pure decisions live in
 //! [`logic`] (compiled and tested on every target); OS calls in [`ffi`];
-//! the request state machine in [`transfer`].
+//! the request state machine in [`transfer`]; the WebSocket in [`ws`].
 
 mod ffi;
 mod logic;
 mod transfer;
+#[cfg(feature = "ws")]
+mod ws;
 
 use std::ptr;
 use std::sync::{Arc, OnceLock};
@@ -20,6 +22,8 @@ use self::ffi::{Handle, Hinternet};
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
 use crate::policy;
+#[cfg(feature = "ws")]
+use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
 
 /// Advance [`crate::network`] when the default network may have changed:
@@ -87,6 +91,19 @@ impl WinHttp {
 impl Transport for WinHttp {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         transfer::start(self.session()?, req, tx)
+    }
+
+    #[cfg(feature = "ws")]
+    fn connect_ws(
+        &self,
+        req: Prepared,
+    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
+        let ready = self.session().map(Arc::clone);
+        Box::pin(async move {
+            let session = ready?;
+            let socket = ws::connect(&session, req).await?;
+            Ok(Box::new(socket) as Box<dyn WsTransport>)
+        })
     }
 
     fn learns_alt_svc(&self) -> bool {
@@ -309,4 +326,6 @@ impl Strip {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<WinHttp>();
+    #[cfg(feature = "ws")]
+    assert_send_sync::<ws::WinHttpWebSocket>();
 };

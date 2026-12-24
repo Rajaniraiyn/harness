@@ -7,6 +7,15 @@ use crate::error::NetError;
 use crate::http::Malformed;
 use crate::util::RedactedUrl;
 
+/// What a request is prepared for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// `http(s)` exchange.
+    Http,
+    /// `ws(s)` upgrade (`http(s)` mapped).
+    WebSocket,
+}
+
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`,
 /// then `//`): `localhost:8080/x` and `a/b?u=http://x` have none.
 /// The scheme, and what follows its `://`.
@@ -158,9 +167,9 @@ impl Url {
         &self.text[..self.scheme]
     }
 
-    /// `https`.
+    /// `https` or `wss`.
     pub fn is_secure(&self) -> bool {
-        self.scheme() == "https"
+        matches!(self.scheme(), "https" | "wss")
     }
 
     /// `[userinfo@]host[:port]`.
@@ -193,9 +202,16 @@ impl Url {
         &self.text[self.path..]
     }
 
-    /// This program's schemes: `http(s)`.
-    fn is_http(&self) -> bool {
-        matches!(self.scheme(), "http" | "https")
+    /// The same resource for `kind`, which wants `http(s)` or `ws(s)`: a
+    /// WebSocket also takes `http(s)`, mapped. `None`: no fit.
+    pub(crate) fn fit(self, kind: Kind) -> Option<Self> {
+        let scheme = match (self.scheme(), kind) {
+            ("http" | "https", Kind::Http) | ("ws" | "wss", Kind::WebSocket) => return Some(self),
+            ("http", Kind::WebSocket) => "ws",
+            ("https", Kind::WebSocket) => "wss",
+            _ => return None,
+        };
+        Self::parse(&format!("{scheme}{}", &self.text[self.scheme..])).ok()
     }
 }
 
@@ -225,29 +241,35 @@ impl PartialEq<&str> for Url {
     }
 }
 
-/// A request's `url`, its fragment cut off.
+/// A request's `url` for `kind`, its fragment cut off.
 ///
 /// # Errors
 /// [`NetError::Invalid`].
-pub(crate) fn checked(url: &str) -> Result<Url, NetError> {
+pub(crate) fn checked(url: &str, kind: Kind) -> Result<Url, NetError> {
     let shown = RedactedUrl(url);
     let parsed = Url::parse(url).map_err(|e| NetError::Invalid(format!("url {shown:?}: {e}")))?;
-    if !parsed.is_http() {
-        return Err(NetError::Invalid(format!(
-            "url {shown:?} must be http(s)://"
-        )));
-    }
-    Ok(parsed)
+    parsed.fit(kind).ok_or_else(|| {
+        let want = match kind {
+            Kind::Http => "http(s)://",
+            Kind::WebSocket => "ws(s):// or http(s)://",
+        };
+        NetError::Invalid(format!("url {shown:?} must be {want}"))
+    })
 }
 
 /// The absolute URL a `Location` value points to from `base` (RFC 3986
-/// §5.2, fragment dropped), when it is `http(s)`.
+/// §5.2, fragment dropped), when its scheme fits `base`'s.
 #[cfg_attr(
     all(any(windows, target_vendor = "apple"), not(test)),
     expect(dead_code, reason = "the OS stack follows redirects and parses heads")
 )]
 pub(crate) fn target(base: &Url, location: &str) -> Option<Url> {
-    resolve_reference(base, location.trim()).filter(Url::is_http)
+    let next = resolve_reference(base, location.trim())?;
+    if matches!(base.scheme(), "ws" | "wss") {
+        next.fit(Kind::WebSocket)
+    } else {
+        next.fit(Kind::Http)
+    }
 }
 
 /// RFC 3986 §5.2.2 (strict) resolution of `reference` against `base`,
@@ -349,11 +371,15 @@ mod tests {
     }
 
     #[test]
-    fn only_http() {
-        let n = |u: &str| checked(u).map(|u| u.to_string());
-        assert_eq!(n("https://a").unwrap(), "https://a/");
-        assert!(n("ws://a").is_err());
-        let e = n("ftp://me:pw@a/").unwrap_err().to_string();
+    fn schemes_fit_the_kind() {
+        let n = |u: &str, kind| checked(u, kind).map(|u| u.to_string());
+        assert_eq!(n("https://a/b", Kind::WebSocket).unwrap(), "wss://a/b");
+        assert_eq!(n("HTTP://a", Kind::WebSocket).unwrap(), "ws://a/");
+        assert_eq!(n("ws://a", Kind::WebSocket).unwrap(), "ws://a/");
+        assert!(n("ftp://a", Kind::WebSocket).is_err());
+        assert!(n("ws://a", Kind::Http).is_err());
+        assert_eq!(n("https://a", Kind::Http).unwrap(), "https://a/");
+        let e = n("ftp://me:pw@a/", Kind::Http).unwrap_err().to_string();
         assert!(!e.contains("pw"), "{e}");
     }
 
@@ -405,8 +431,23 @@ mod tests {
             r("next").as_deref(),
             Some("https://a.example:8443/dir/next")
         );
-        assert_eq!(r("ws://a.example/"), None);
+        assert_eq!(r("ws://a.example/"), None, "ws target for an http request");
         assert_eq!(r("ftp://a.example/"), None);
+    }
+
+    #[test]
+    fn websocket_targets() {
+        let f = |s: &str| target(&uri("wss://b.example/"), s).map(|u| u.to_string());
+        assert_eq!(
+            f("https://a.example/p?q").as_deref(),
+            Some("wss://a.example/p?q")
+        );
+        assert_eq!(
+            f("http://a.example:8080/").as_deref(),
+            Some("ws://a.example:8080/")
+        );
+        assert_eq!(f("ws://a.example/").as_deref(), Some("ws://a.example/"));
+        assert_eq!(f("ftp://a.example/"), None);
     }
 
     /// RFC 3986 §5.4.1 and §5.4.2, base `http://a/b/c/d;p?q` (fragments

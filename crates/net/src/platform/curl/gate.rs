@@ -13,6 +13,9 @@ pub(crate) mod since {
     pub(crate) const FLOOR: u32 = 0x07_44_00;
     /// `CURLOPT_PREREQFUNCTION` (7.80).
     pub(crate) const PREREQ: u32 = 0x07_50_00;
+    /// `curl_ws_*` (7.86, experimental until 8.11).
+    #[cfg(feature = "ws")]
+    pub(crate) const WEBSOCKET: u32 = 0x07_56_00;
     /// `CURL_HTTP_VERSION_3` falls back to TCP (7.88; h3-only before).
     pub(crate) const H3_FALLBACK: u32 = 0x07_58_00;
     /// Transfers share the multi's receive buffer (8.7): a large
@@ -128,6 +131,7 @@ mod tests {
         let table = [
             (since::FLOOR, "7.68.0"),
             (since::PREREQ, "7.80.0"),
+            (since::WEBSOCKET, "7.86.0"),
             (since::H3_FALLBACK, "7.88.0"),
             (since::SHARED_RECV_BUFFER, "8.7.0"),
             (since::EARLY_DATA, "8.11.0"),

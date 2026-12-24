@@ -1,5 +1,5 @@
 //! Small shared helpers: the lock policy, number and header-line parsing,
-//! `Debug` redaction and an id table. All
+//! `Debug` redaction, a fire-once completion slot and an id table. All
 //! pure (no OS calls).
 
 use std::fmt::{self, Write as _};
@@ -168,6 +168,51 @@ impl fmt::Debug for RedactedUrl<'_> {
     }
 }
 
+/// [`rt::sync::oneshot`] carrying `Result<T, NetError>`: the first
+/// completion wins, and a sender dropped without completing resolves the
+/// receiver with [`NetError::Cancelled`].
+#[cfg(feature = "ws")]
+pub(crate) mod oneshot {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use rt::sync::oneshot;
+
+    use crate::error::NetError;
+
+    /// Completing half (`&self`: OS callbacks need no `Mutex<Option<_>>`).
+    #[derive(Debug)]
+    pub(crate) struct Sender<T>(oneshot::Sender<Result<T, NetError>>);
+
+    /// Awaiting half.
+    #[derive(Debug)]
+    pub(crate) struct Receiver<T>(oneshot::Receiver<Result<T, NetError>>);
+
+    /// A new pair.
+    pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
+        let (tx, rx) = oneshot::channel();
+        (Sender(tx), Receiver(rx))
+    }
+
+    impl<T> Sender<T> {
+        /// Deliver `result`; only the first completion counts.
+        pub(crate) fn complete(&self, result: Result<T, NetError>) {
+            let _ = self.0.complete(result);
+        }
+    }
+
+    impl<T> Future for Receiver<T> {
+        type Output = Result<T, NetError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.0)
+                .poll(cx)
+                .map(|r| r.unwrap_or(Err(NetError::Cancelled)))
+        }
+    }
+}
+
 /// Values by id, kept sorted. Ids come from a counter, so an insert is a
 /// push at the end; lookups are a binary search and iteration is dense.
 /// Used where a map holds what one client has in flight.
@@ -229,8 +274,13 @@ impl<T> IntoIterator for Table<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
 
     #[test]
     fn header_line_edge_cases() {
@@ -320,5 +370,45 @@ mod tests {
         assert_eq!(parse_u64(b"+1"), None);
         assert_eq!(read_len(0, 10), 1);
         assert_eq!(read_len(5, 3), 3);
+    }
+
+    pub(crate) struct Count(pub(crate) AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A waker that counts its wakes.
+    pub(crate) fn task() -> (Arc<Count>, Waker) {
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        (Arc::clone(&count), Waker::from(count))
+    }
+
+    #[test]
+    fn oneshot_first_completion_wins() {
+        let (tx, mut rx) = oneshot::channel::<u32>();
+        let (count, waker) = task();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
+        tx.complete(Ok(7));
+        tx.complete(Ok(8));
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            Pin::new(&mut rx).poll(&mut cx),
+            Poll::Ready(Ok(7))
+        ));
+    }
+
+    #[test]
+    fn oneshot_sender_drop_cancels() {
+        let (tx, mut rx) = oneshot::channel::<u32>();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
+        drop(tx);
+        assert!(matches!(
+            Pin::new(&mut rx).poll(&mut cx),
+            Poll::Ready(Err(NetError::Cancelled))
+        ));
     }
 }

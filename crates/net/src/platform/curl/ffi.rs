@@ -5,7 +5,7 @@
 //! 7.x); `curl_easy_setopt` & co. are C variadics and are declared as such
 //! (calling a variadic through a non-variadic pointer is UB on some ABIs).
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
@@ -22,6 +22,7 @@ pub(super) type RawEasy = *mut c_void;
 pub(super) type RawMulti = *mut c_void;
 pub(super) type RawShare = *mut c_void;
 pub(super) type RawSlist = *mut c_void;
+pub(super) type Socket = c_int;
 
 /// `curl_write_callback` (WRITE / HEADERFUNCTION).
 pub(super) type DataCb = unsafe extern "C" fn(*mut c_char, usize, usize, *mut c_void) -> usize;
@@ -82,6 +83,8 @@ pub(super) const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 /// Connections opened for the transfer (0 = it reused a pooled one).
 const CURLINFO_NUM_CONNECTS: c_int = 0x20_0000 + 26;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
+#[cfg(feature = "ws")]
+const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
 /// Start → just before the request is sent (connect + TLS + proxy done).
 const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
 
@@ -125,7 +128,57 @@ pub(super) struct CurlMsg {
     pub(super) data: CurlMsgData,
 }
 
-/// `curl_version_info_data` (the age-0 fields but the last).
+/// `struct curl_waitfd`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct WaitFd {
+    pub(super) fd: Socket,
+    pub(super) events: c_short,
+    pub(super) revents: c_short,
+}
+
+/// The declarations only `WebSockets` use.
+#[cfg(feature = "ws")]
+pub(super) mod ws {
+    use std::ffi::{c_int, c_short, c_uint, c_void};
+
+    use super::{CurlCode, LongOpt, RawEasy};
+
+    pub(in crate::platform::curl) const CURLOPT_CONNECT_ONLY: LongOpt = LongOpt(141);
+    pub(in crate::platform::curl) const CURL_WAIT_POLLIN: c_short = 1;
+    pub(in crate::platform::curl) const CURL_WAIT_POLLOUT: c_short = 4;
+    pub(in crate::platform::curl) const CURLE_GOT_NOTHING: CurlCode = 52;
+    pub(in crate::platform::curl) const CURLE_AGAIN: CurlCode = 81;
+
+    pub(in crate::platform::curl) type WsSend =
+        unsafe extern "C" fn(RawEasy, *const c_void, usize, *mut usize, i64, c_uint) -> CurlCode;
+    pub(in crate::platform::curl) type WsRecv = unsafe extern "C" fn(
+        RawEasy,
+        *mut c_void,
+        usize,
+        *mut usize,
+        *mut *const WsFrame,
+    ) -> CurlCode;
+
+    pub(in crate::platform::curl) const CURLWS_TEXT: c_uint = 1 << 0;
+    pub(in crate::platform::curl) const CURLWS_BINARY: c_uint = 1 << 1;
+    pub(in crate::platform::curl) const CURLWS_CONT: c_uint = 1 << 2;
+    pub(in crate::platform::curl) const CURLWS_CLOSE: c_uint = 1 << 3;
+    pub(in crate::platform::curl) const CURLWS_PING: c_uint = 1 << 4;
+    pub(in crate::platform::curl) const CURLWS_PONG: c_uint = 1 << 6;
+
+    /// `struct curl_ws_frame`.
+    #[repr(C)]
+    pub(in crate::platform::curl) struct WsFrame {
+        pub(in crate::platform::curl) age: c_int,
+        pub(in crate::platform::curl) flags: c_int,
+        pub(in crate::platform::curl) offset: i64,
+        pub(in crate::platform::curl) bytesleft: i64,
+        pub(in crate::platform::curl) len: usize,
+    }
+}
+
+/// `curl_version_info_data` through its last age-0 field (`protocols`).
 #[repr(C)]
 struct VersionInfo {
     age: c_int,
@@ -136,6 +189,8 @@ struct VersionInfo {
     ssl_version: *const c_char,
     ssl_version_num: c_long,
     libz_version: *const c_char,
+    /// Null-terminated list of the schemes this build speaks.
+    protocols: *const *const c_char,
 }
 
 /// libcurl's exports used here, resolved together at load. The library
@@ -158,11 +213,16 @@ pub(super) struct Api {
     pub(super) multi_perform: unsafe extern "C" fn(RawMulti, *mut c_int) -> c_int,
     pub(super) multi_info_read: unsafe extern "C" fn(RawMulti, *mut c_int) -> *mut CurlMsg,
     pub(super) multi_poll:
-        unsafe extern "C" fn(RawMulti, *mut c_void, c_uint, c_int, *mut c_int) -> c_int,
+        unsafe extern "C" fn(RawMulti, *mut WaitFd, c_uint, c_int, *mut c_int) -> c_int,
     pub(super) multi_wakeup: unsafe extern "C" fn(RawMulti) -> c_int,
     pub(super) share_init: unsafe extern "C" fn() -> RawShare,
     pub(super) share_cleanup: unsafe extern "C" fn(RawShare) -> c_int,
     pub(super) share_setopt: unsafe extern "C" fn(RawShare, c_int, ...) -> c_int,
+    /// `None` without WebSocket support (< 7.86, or `ws` not built in).
+    #[cfg(feature = "ws")]
+    pub(super) ws_send: Option<ws::WsSend>,
+    #[cfg(feature = "ws")]
+    pub(super) ws_recv: Option<ws::WsRecv>,
     lib: Library,
 }
 
@@ -211,7 +271,7 @@ fn load() -> Result<Api, NetError> {
 macro_rules! sym {
     ($lib:expr, $name:literal) => {{
         // SAFETY: the field's type is the documented C prototype of the
-        // symbol (curl.h, multi.h); the library stays loaded.
+        // symbol (curl.h, multi.h, websockets.h); the library stays loaded.
         unsafe { $lib.get($name) }?
     }};
     (? $lib:expr, $name:literal) => {{
@@ -234,6 +294,18 @@ fn qualify(lib: Library) -> Result<Api, String> {
     }
     let multi_poll = sym!(?lib, c"curl_multi_poll").ok_or("no curl_multi_poll")?;
     let multi_wakeup = sym!(?lib, c"curl_multi_wakeup").ok_or("no curl_multi_wakeup")?;
+    #[cfg(feature = "ws")]
+    let (ws_send, ws_recv) = {
+        // 7.86 – 8.10 builds without WebSockets still export stubs.
+        // SAFETY: `protocols` is a null-terminated list of static strings.
+        let ws = info.version_num >= since::WEBSOCKET
+            && unsafe { lists_protocol(info.protocols, b"ws") };
+        if ws {
+            (sym!(?lib, c"curl_ws_send"), sym!(?lib, c"curl_ws_recv"))
+        } else {
+            (None, None)
+        }
+    };
     Ok(Api {
         version_num: info.version_num,
         features: info.features,
@@ -256,6 +328,10 @@ fn qualify(lib: Library) -> Result<Api, String> {
         share_init: sym!(lib, c"curl_share_init"),
         share_cleanup: sym!(lib, c"curl_share_cleanup"),
         share_setopt: sym!(lib, c"curl_share_setopt"),
+        #[cfg(feature = "ws")]
+        ws_send,
+        #[cfg(feature = "ws")]
+        ws_recv,
         lib,
     })
 }
@@ -275,6 +351,31 @@ fn init(api: Api) -> Result<Api, NetError> {
         return Err(NetError::io(format!("curl_global_init failed ({rc})")));
     }
     Ok(api)
+}
+
+/// Does a `curl_version_info_data::protocols` list name `protocol`?
+///
+/// # Safety
+/// `list` is null or a null-terminated array of NUL-terminated strings.
+#[cfg(feature = "ws")]
+unsafe fn lists_protocol(mut list: *const *const c_char, protocol: &[u8]) -> bool {
+    if list.is_null() {
+        return false;
+    }
+    loop {
+        // SAFETY: within the array, up to and including its terminator.
+        let entry = unsafe { *list };
+        if entry.is_null() {
+            return false;
+        }
+        // SAFETY: a non-null entry is a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(entry) };
+        if name.to_bytes().eq_ignore_ascii_case(protocol) {
+            return true;
+        }
+        // SAFETY: `entry` was not the terminator, so a next slot exists.
+        list = unsafe { list.add(1) };
+    }
 }
 
 impl Api {
@@ -470,6 +571,14 @@ impl Easy {
         v
     }
 
+    #[cfg(feature = "ws")]
+    pub(super) fn active_socket(&self) -> Option<Socket> {
+        let mut s: Socket = -1;
+        // SAFETY: CURLINFO_ACTIVESOCKET writes one `curl_socket_t` (int on Linux).
+        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_ACTIVESOCKET, &raw mut s) };
+        (rc == CURLE_OK && s >= 0).then_some(s)
+    }
+
     /// Whether the transfer opened its connection or reused a pooled one;
     /// a new one feeds its local address to [`crate::network::local_address`].
     pub(super) fn connection(&self) -> Connection {
@@ -643,5 +752,18 @@ mod tests {
         v.clear();
         header_line(&mut v, b"x-empty", b"");
         assert_eq!(v, b"x-empty;\0");
+    }
+
+    #[test]
+    fn protocol_list() {
+        let ws = c"WS".as_ptr();
+        let http = c"http".as_ptr();
+        let list = [http, ws, ptr::null()];
+        // SAFETY: null-terminated array of C strings.
+        assert!(unsafe { lists_protocol(list.as_ptr(), b"ws") });
+        // SAFETY: as above.
+        assert!(!unsafe { lists_protocol(list.as_ptr(), b"wss") });
+        // SAFETY: null is allowed.
+        assert!(!unsafe { lists_protocol(ptr::null(), b"ws") });
     }
 }

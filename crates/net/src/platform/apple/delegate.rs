@@ -22,12 +22,16 @@ use objc2_foundation::{
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate,
 };
+#[cfg(feature = "ws")]
+use objc2_foundation::{NSURLSessionWebSocketDelegate, NSURLSessionWebSocketTask};
 
 use super::bridge::{self, byte_range, bytes_from_nsdata, nn_ref, nsstring, utf8};
 use super::map::{self, Domain};
 use crate::error::NetError;
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo, Pushed};
 use crate::policy::{self, Redirect};
+#[cfg(feature = "ws")]
+use crate::util::oneshot;
 use crate::util::{self, Table};
 
 /// One HTTP exchange the delegate is serving.
@@ -76,12 +80,21 @@ pub(super) fn sensitive_names(headers: &HeaderMap) -> Vec<HeaderName> {
 pub(super) struct Ivars {
     /// HTTP exchanges by `taskIdentifier`.
     pending: Mutex<Table<Arc<PendingHttp>>>,
+    /// WebSocket tasks awaiting `didOpenWithProtocol:` (or failure).
+    #[cfg(feature = "ws")]
+    opening: Mutex<Table<oneshot::Sender<()>>>,
 }
 
 impl Ivars {
     /// The HTTP exchange table.
     pub(super) fn pending(&self) -> MutexGuard<'_, Table<Arc<PendingHttp>>> {
         util::lock(&self.pending)
+    }
+
+    /// The WebSocket handshake table.
+    #[cfg(feature = "ws")]
+    pub(super) fn opening(&self) -> MutexGuard<'_, Table<oneshot::Sender<()>>> {
+        util::lock(&self.opening)
     }
 
     /// The exchange `task` serves.
@@ -93,7 +106,7 @@ impl Ivars {
 }
 
 define_class!(
-    /// `NSURLSession{,Task,Data}Delegate` over [`Ivars`].
+    /// `NSURLSession{,Task,Data,WebSocket}Delegate` over [`Ivars`].
     // SAFETY: `NSObject` has no subclassing requirements; `Drop` is not
     // implemented and the ivars are thread-safe (mutex-guarded).
     #[unsafe(super(NSObject))]
@@ -109,7 +122,8 @@ define_class!(
 
     // SAFETY: the signatures match `NSURLSessionTaskDelegate`'s methods.
     unsafe impl NSURLSessionTaskDelegate for SessionDelegate {
-        /// The end of a task: close or fail its exchange.
+        /// The end of a task: close or fail its exchange, or settle a
+        /// WebSocket that ended before its handshake.
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
         fn task_completed(
             &self,
@@ -142,6 +156,28 @@ define_class!(
                     .as_deref()
                     .map_or(std::ptr::null_mut(), |r| std::ptr::from_ref(r).cast_mut());
                 completion_handler.call((ptr,));
+            });
+        }
+    }
+
+    // SAFETY: the signature matches `URLSession:webSocketTask:didOpenWithProtocol:`.
+    #[cfg(feature = "ws")]
+    unsafe impl NSURLSessionWebSocketDelegate for SessionDelegate {
+        /// The upgrade succeeded.
+        #[unsafe(method(URLSession:webSocketTask:didOpenWithProtocol:))]
+        fn ws_opened(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionWebSocketTask,
+            _protocol: Option<&NSString>,
+        ) {
+            autoreleasepool(|_| {
+                rt::os_callback(|| {
+                    let opening = self.ivars().opening().remove(task.taskIdentifier());
+                    if let Some(opened) = opening {
+                        opened.complete(Ok(()));
+                    }
+                });
             });
         }
     }
@@ -204,6 +240,8 @@ impl SessionDelegate {
     pub(super) fn new() -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars {
             pending: Mutex::new(Table::default()),
+            #[cfg(feature = "ws")]
+            opening: Mutex::new(Table::default()),
         });
         // SAFETY: `NSObject`'s designated initialiser on a fresh allocation.
         unsafe { msg_send![super(this), init] }
@@ -217,12 +255,28 @@ impl SessionDelegate {
         pool: AutoreleasePool<'_>,
     ) {
         let id = task.taskIdentifier();
+        #[cfg(feature = "ws")]
+        self.never_opened(id, error, pool);
         let pending = self.ivars().pending().remove(id);
         if let Some(pending) = pending {
             match error {
                 Some(err) => pending.tx.fail(ns_error(err, pool)),
                 None => pending.tx.close(),
             }
+        }
+    }
+
+    /// A WebSocket ending before it opened: a rejected upgrade, a transport
+    /// failure or a cancel.
+    #[cfg(feature = "ws")]
+    fn never_opened(&self, id: usize, error: Option<&NSError>, pool: AutoreleasePool<'_>) {
+        // Out of the lock before completing (that wakes a task).
+        let opening = self.ivars().opening().remove(id);
+        if let Some(opened) = opening {
+            opened.complete(Err(error.map_or_else(
+                || NetError::Protocol("websocket closed before the handshake".into()),
+                |e| ns_error(e, pool),
+            )));
         }
     }
 }

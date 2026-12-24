@@ -1,5 +1,5 @@
-//! HTTP client on the OS network stack, plus a pluggable
-//! [`transport::Transport`] for simulation.
+//! HTTP and `WebSocket` client on the OS network stack, plus a
+//! pluggable [`transport::Transport`] for simulation.
 //!
 //! Backends: libcurl loaded at run time (Linux), `NSURLSession` (Apple),
 //! `WinHTTP` (Windows). DNS, TLS, HTTP/2–3, proxies and cookies come from
@@ -8,15 +8,15 @@
 //! The crate is a functional core around a thin shell:
 //!
 //! - pure, sans-IO parts (no clock, no I/O): the URL / redirect / length
-//!   policies, the Alt-Svc table.
+//!   policies, the Alt-Svc table, `WebSocket` close validation.
 //!   Their properties live in `verify.rs` and run as unit tests, bolero
 //!   property tests / fuzz targets and Kani proofs;
 //! - the exchange bridge between a backend and the consumer (head, body
 //!   queue, backpressure, cancellation);
 //! - the backends, behind [`transport::Transport`].
 //!
-//! [`Client`] is `Clone + Send + Sync`; `send` futures are `Send`.
-//! Dropping a `send` future, a [`Response`] or its [`BodyStream`]
+//! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
+//! `Send`. Dropping a `send` future, a [`Response`] or its [`BodyStream`]
 //! before the end cancels the transfer.
 #![cfg_attr(
     kani,
@@ -37,8 +37,16 @@ mod response;
 pub mod transport;
 mod url;
 mod util;
+#[cfg(all(feature = "ws", not(target_vendor = "apple")))]
+mod waiters;
+#[cfg(feature = "ws")]
+mod ws;
 
-#[cfg(any(all(test, not(loom)), kani))]
+#[cfg(all(test, not(feature = "ws")))]
+compile_error!("net's tests need its default features");
+
+// Not when another crate's proofs build this one without WebSockets.
+#[cfg(any(all(test, not(loom)), all(kani, feature = "ws")))]
 mod verify;
 
 #[cfg(all(test, not(any(kani, loom))))]
@@ -51,6 +59,8 @@ pub use options::ClientOptions;
 pub use request::Request;
 pub use response::Response;
 pub use url::Url;
+#[cfg(feature = "ws")]
+pub use ws::{WsConnection, WsMessage};
 
 /// `body` compressed for this `Content-Encoding` (`gzip`, `zstd`), if the OS
 /// has a library for it. Takes milliseconds for a megabyte.
@@ -63,8 +73,9 @@ use std::time::Duration;
 
 use crate::altsvc::AltSvcCache;
 use crate::transport::{Prepared, Transport};
+use crate::url::Kind;
 
-/// An HTTP client. Cheap to [`Clone`] (one `Arc`); concurrent
+/// An HTTP / `WebSocket` client. Cheap to [`Clone`] (one `Arc`); concurrent
 /// requests share one OS session (connection reuse and multiplexing are the
 /// stack's).
 #[derive(Clone)]
@@ -84,6 +95,7 @@ struct Inner {
     user_agent: Option<HeaderValue>,
     /// The longest a request may go without progress.
     idle: Option<Duration>,
+    max_ws_message: u64,
     alt_svc: AltSvcCache,
 }
 
@@ -109,6 +121,7 @@ impl Client {
                 transport,
                 user_agent,
                 idle: options.idle,
+                max_ws_message: options.max_ws_message.unwrap_or(options::MAX_WS_MESSAGE),
                 alt_svc,
             }),
         })
@@ -130,7 +143,7 @@ impl Client {
     /// Invalid request (before any I/O), transport failure, or no progress.
     pub async fn send(&self, req: Request) -> Result<Response, NetError> {
         let inner = &*self.inner;
-        let prepared = self.prepare(req)?;
+        let prepared = self.prepare(req, Kind::Http)?;
         let learns = inner.alt_svc.learns();
         let request_url = learns.then(|| prepared.url.clone());
         let attempt = (learns && prepared.h3).then(AltSvcCache::attempt);
@@ -159,8 +172,25 @@ impl Client {
         })
     }
 
+    /// Open a `WebSocket` (`ws://`, `wss://`; `http(s)://` is mapped). The
+    /// whole handshake has [`transport::CONNECT_TIMEOUT`].
+    ///
+    /// # Errors
+    /// Invalid URL, handshake failure, timeout, or no `WebSocket` support.
+    #[cfg(feature = "ws")]
+    pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
+        let prepared = self.prepare(req, Kind::WebSocket)?;
+        let connect = self.inner.transport.connect_ws(prepared);
+        // Here once for every backend: a peer that takes the connection and
+        // never answers the upgrade trips none of the native timeouts.
+        let socket = rt::timeout(transport::CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
+        Ok(WsConnection::new(socket))
+    }
+
     /// URL validation, the `User-Agent`, the HTTP/3 decision.
-    fn prepare(&self, req: Request) -> Result<Prepared, NetError> {
+    fn prepare(&self, req: Request, kind: Kind) -> Result<Prepared, NetError> {
         let inner = &*self.inner;
         let Request {
             method,
@@ -168,7 +198,7 @@ impl Client {
             mut headers,
             body,
         } = req;
-        let url = url::checked(&url)?;
+        let url = url::checked(&url, kind)?;
         if let Some(ua) = &inner.user_agent
             && !headers.contains_key(header::USER_AGENT)
         {
@@ -185,6 +215,7 @@ impl Client {
             body,
             idle: inner.idle,
             h3,
+            max_ws_message: inner.max_ws_message,
         })
     }
 }
@@ -194,13 +225,16 @@ const _: () = {
     send_sync::<Client>();
     send_sync::<Response>();
     send_sync::<BodyStream>();
+    #[cfg(feature = "ws")]
+    send_sync::<WsConnection>();
     send_sync::<NetError>();
 };
 
 #[cfg(test)]
 fn _assert_send_futures(client: &Client, req: Request) {
     fn send<T: Send>(_: &T) {}
-    send(&client.send(req));
+    send(&client.send(req.clone()));
+    send(&client.connect_ws(req));
 }
 
 #[cfg(test)]
@@ -238,7 +272,7 @@ mod tests {
         assert_eq!(&*rt::run(resp.text()).unwrap(), "hi");
         assert!(!server.join().unwrap().h3, "nothing known yet");
         let next = client
-            .prepare(Request::get("https://h3.example/x"))
+            .prepare(Request::get("https://h3.example/x"), Kind::Http)
             .unwrap();
         assert!(next.h3, "learned from Alt-Svc");
     }
@@ -255,15 +289,20 @@ mod tests {
             .header("accept-encoding", "identity")
             .unwrap()
             .body(&b"ignored for GET"[..]);
-        let p = client.prepare(req).unwrap();
+        let p = client.prepare(req, Kind::Http).unwrap();
         assert_eq!(p.url, "https://api.example/items");
         assert_eq!(p.idle, Some(Duration::from_secs(5)));
         assert!(p.body.is_none());
         assert!(!p.decompress, "the caller chose an encoding");
         assert_eq!(p.headers.get("user-agent").unwrap(), "ua/1");
-        assert!(client.prepare(Request::get("ftp://x/")).is_err());
+        let ftp = Request::get("ftp://x/");
+        assert!(client.prepare(ftp, Kind::Http).is_err());
+        let ws = Request::get("https://h/ws");
+        let p = client.prepare(ws, Kind::WebSocket).unwrap();
+        assert_eq!(p.url, "wss://h/ws");
+        assert_eq!(p.max_ws_message, options::MAX_WS_MESSAGE);
         let mine = Request::get("https://h/").header("user-agent", "mine");
-        let p = client.prepare(mine.unwrap()).unwrap();
+        let p = client.prepare(mine.unwrap(), Kind::Http).unwrap();
         assert!(p.headers.get_all("user-agent").eq(["mine"]));
         let bad = Client::builder().user_agent("a\nb");
         assert!(matches!(bad.build(), Err(NetError::Invalid(_))));

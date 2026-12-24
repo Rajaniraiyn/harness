@@ -15,8 +15,12 @@ pub struct ClientOptions {
     pub(crate) user_agent: Option<String>,
     pub(crate) idle: Option<Duration>,
     pub(crate) alt_svc_dir: Option<PathBuf>,
+    pub(crate) max_ws_message: Option<u64>,
     pub(crate) transport: Option<Custom>,
 }
+
+/// [`ClientOptions::max_ws_message`] unless set.
+pub(crate) const MAX_WS_MESSAGE: u64 = 16 << 20;
 
 impl ClientOptions {
     /// Persist learned HTTP/3 support in this directory (an absolute path;
@@ -47,6 +51,15 @@ impl ClientOptions {
     #[must_use]
     pub fn idle_timeout(mut self, v: Duration) -> Self {
         self.idle = Some(v);
+        self
+    }
+
+    /// Largest `WebSocket` message `recv` assembles (default 16 MiB); a
+    /// bigger one fails the socket with [`crate::NetError::BodyLimit`]
+    /// (close 1009) before the buffer grows past it.
+    #[must_use]
+    pub fn max_ws_message(mut self, bytes: u64) -> Self {
+        self.max_ws_message = Some(bytes);
         self
     }
 

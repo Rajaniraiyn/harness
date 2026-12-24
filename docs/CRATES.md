@@ -62,7 +62,7 @@ pub struct JoinHandle<T>;                          // Future + Unpin + Send + Sy
 // io (readiness, sticky) — Unix fds, Windows sockets; Windows HandleWait for kernel objects
 pub struct Interest; pub struct ReadyEvent; pub struct Registration;
 // sync
-pub mod sync { pub struct AtomicWaker; }
+pub mod sync { pub struct AtomicWaker; pub mod oneshot; }
 // entropy
 pub fn random_u64() -> u64;                        // OS entropy; seeded under sim
 // simulation (cargo feature "sim")
@@ -98,15 +98,16 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
 ## net
 
 References: [net-core.md](reference/net-core.md), [net-backends.md](reference/net-backends.md).
-Client, ClientOptions, Request, Response, BodyStream, NetError. Deliberate changes:
+Client, ClientOptions, Request, Response, BodyStream, WsConnection/WsMessage,
+NetError. Deliberate changes:
 
 * One set of options for every OS, the ones this program sets. Left out: a
   preferred HTTP version, what a network may cost, accepting certificates
   unseen, a proxy other than the system's, no cookies, other limits on
   redirects and connecting, headers and a URL to start from. A deadline for
   a whole request is `rt::timeout` around it.
-* Bytes in, bytes out: framing is `sse`'s, encoding `json`'s, so a body
-  can feed either.
+* Bytes in, bytes out: framing is `sse`'s, encoding `json`'s, so a body or a
+  WebSocket message can feed either.
 
 * Backends: Linux libcurl (`dlopen`, by libc: `platform/dl.rs`), Apple NSURLSession, Windows **WinHTTP only**
   (no Winsock/QUIC stack); elsewhere `Unsupported`.
@@ -121,7 +122,10 @@ pub mod transport {
         fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError>;
         fn learns_alt_svc(&self) -> bool { false }
         fn warm_up(&self) {}
+        /* feature `ws` */ fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> { /* Unsupported */ }
     }
+    pub trait WsTransport: Send + Sync + Debug { fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), NetError>>;
+        fn recv(&self) -> BoxFuture<'_, Result<WsMessage, NetError>>; fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), NetError>>; }
 }
 ClientOptions::transport(Arc<dyn Transport>)   // default: the platform backend
 ```

@@ -133,12 +133,12 @@ pub(crate) const BODY_HEADERS: [HeaderName; 5] = [
     crate::http::header::CONTENT_LOCATION,
 ];
 
-/// A URL's origin as every backend compares it (RFC 6454): the default port
-/// explicit, the host without IPv6
+/// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
+/// onto `http(s)`, the default port explicit, the host without IPv6
 /// brackets and compared case-insensitively.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Origin<'a> {
-    /// `https`.
+    /// `https` / `wss`.
     pub secure: bool,
     /// As written in the URL, minus IPv6 brackets.
     pub host: &'a str,
@@ -423,7 +423,8 @@ mod tests {
         };
         let same = |a: &str, b: &str| Origin::of(&uri(a)) == Origin::of(&uri(b));
         assert!(same("https://A.com/x", "https://a.com:443/y"));
-        assert!(same("http://a.com", "http://a.com:80"));
+        assert!(same("wss://a.com", "https://a.com"));
+        assert!(same("ws://a.com", "http://a.com:80"));
         assert!(same("http://[::1]:8080/", "http://[::1]:8080/x"));
         assert!(!same("https://a.com", "http://a.com"));
         assert!(!same("https://a.com", "https://b.com"));

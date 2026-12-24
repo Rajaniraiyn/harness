@@ -45,7 +45,7 @@ structure below is what changes.
 ### Who owns what
 
 ```
- net            bytes in chunks                            the OS's HTTP stack
+ net            bytes in chunks, WebSocket messages        the OS's HTTP stack
   └ sse         bytes → events                             any cuts, no copies when whole
      └ json     event → typed value                        code written by the derives
         └ llm   value → delta + universal reply            one `Protocol` per provider
@@ -326,7 +326,7 @@ What sits at which layer:
   `build:*` tasks, the flags and std's levels `.cargo/{dist,dist-min,record}.toml`.
 * `mise run build-min` is for size alone. Both need nightly, for std; plain
   `cargo build --release` works on stable, without std and the profile.
-* The binary links only what it uses, and starts
+* The binary links only what it uses (features such as `net/ws`), and starts
   without the OS HTTP stack: that loads when the user begins to type.
 * Windows: `harness.manifest` asks for the segment heap (after six long replies
   the hub has 2.9 MB committed instead of 4.3) and long paths; Winsock
