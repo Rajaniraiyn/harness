@@ -9,7 +9,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 
-use llm::{Call, Delta, Error, Part, Request, ToolResult};
+use llm::{Call, Delta, Error, Message, Part, Request, ToolResult};
 
 use crate::core::{Agent, Outcome, Step};
 
@@ -82,6 +82,9 @@ pub enum Event {
     Thinking(String),
     /// It is writing a call to this tool.
     Calling(String),
+    /// The log has it now: the reply that all pieces since the last one were
+    /// of, or the results of the calls.
+    Added(Message),
     /// Tool call `nth` starts (its input is in the log's last reply).
     Started {
         /// Its number in the reply.
@@ -248,7 +251,7 @@ impl<H: Host> Turn<H> {
     /// Carry on with what is under way; ready if something came of it.
     fn advance(&mut self, agent: &mut Agent, host: &mut H, cx: &mut Context<'_>) -> Poll<()> {
         let (waiting, compacting) = (agent.waiting(), agent.is_compacting());
-        let start = agent.start();
+        let (start, end) = (agent.start(), agent.log().len());
         let step = match &mut self.io {
             Io::None => return Poll::Pending,
             Io::Sending(sending) => match core::task::ready!(Pin::new(sending).poll(cx)) {
@@ -325,6 +328,12 @@ impl<H: Host> Turn<H> {
             }
         };
         if let Some(step) = step {
+            if !compacting
+                && let Some(added @ (Message::Assistant(_) | Message::Tools(_))) =
+                    agent.log().get(end)
+            {
+                self.events.push_back(Event::Added(added.clone()));
+            }
             if agent.waiting() < waiting {
                 self.events.push_back(Event::Heard);
             }

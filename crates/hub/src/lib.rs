@@ -424,11 +424,7 @@ fn resume(shared: &Arc<Shared>, open: &Open, loaded: keep::Loaded) -> Result<Pas
     });
     let setup = (shared.prepare)(Arc::clone(&open))?;
     let mut chat = converse(shared, &open, setup);
-    let mut log = log::Log::default();
-    let events = loaded.events(|name, input| chat.title(name, input));
-    for event in events {
-        log.push(event);
-    }
+    let log = loaded.told(|name, input| chat.title(name, input));
     let title = loaded.title.clone();
     chat.resume(loaded)?;
     Ok(Past {

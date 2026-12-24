@@ -178,6 +178,15 @@ impl Stream {
     /// [`Stop::Unfinished`].
     pub fn into_reply(self) -> Reply {
         let mut reply = self.draft.reply;
+        // (It is kept, and grew by doubling.)
+        for block in &mut reply.content {
+            if let Block::Text { text, .. }
+            | Block::Thinking { text, .. }
+            | Block::ToolCall { input: text, .. } = block
+            {
+                text.shrink_to_fit();
+            }
+        }
         // (Another model than the one asked may have answered.)
         reply.usage.cost = price::cost(&reply.server, &reply.model, reply.usage);
         reply

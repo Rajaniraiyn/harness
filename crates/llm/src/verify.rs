@@ -204,9 +204,9 @@ fn log(steps: &[Step]) -> Vec<Message> {
             is_error: how & 128 != 0,
         };
         let results = vec![result; reply.calls().count()];
-        log.push(Message::Assistant(reply));
+        log.push(reply.into());
         if !results.is_empty() {
-            log.push(Message::Tools(results));
+            log.push(results.into());
         }
     }
     log
@@ -609,7 +609,7 @@ mod tests {
     fn saved_replies() {
         check!()
             .with_type::<AnyReply>()
-            .for_each(|r| prop_saved(&Message::Assistant(any_reply(r))));
+            .for_each(|r| prop_saved(&any_reply(r).into()));
     }
 
     #[test]
@@ -666,11 +666,11 @@ mod tests {
                 r#"{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image","media_type":"image/gif","data":"R0lGODlh"}]}"#,
             ),
             (
-                Message::Assistant(reply),
+                reply.into(),
                 r#"{"role":"assistant","protocol":"anthropic","server":"https://api.anthropic.com","id":"msg_1","model":"claude-opus-5-6","content":[{"type":"thinking","text":"hm","native":"c2ln"},{"type":"tool_call","id":"toolu_1","name":"shell","input":"{\"command\": \"ls\"}","native":""},{"type":"raw","kind":"new","json":"{\"type\":\"new\",\n \"n\": 1.0e2, \"s\":\"\\ud800\"}"}],"usage":{"input":12,"cached":3,"written":0,"keeps":300,"output":4},"stop":"refused","why":"no"}"#,
             ),
             (
-                Message::Tools(vec![ToolResult::error(Image::Url("https://x/y".into()))]),
+                vec![ToolResult::error(Image::Url("https://x/y".into()))].into(),
                 r#"{"role":"tools","results":[{"content":[{"type":"image","url":"https://x/y"}],"is_error":true}]}"#,
             ),
         ];
@@ -937,7 +937,7 @@ mod tests {
         };
         let log = [
             Message::user("hi"),
-            Message::Assistant(Reply {
+            Message::from(Reply {
                 protocol: "anthropic",
                 server: crate::Anthropic::BASE.into(),
                 content: vec![
@@ -952,7 +952,7 @@ mod tests {
                 stop: Stop::Tools,
                 ..Reply::default()
             }),
-            Message::Tools(vec![
+            Message::from(vec![
                 ToolResult {
                     content: vec![
                         "1".into(),
@@ -962,7 +962,7 @@ mod tests {
                 },
                 ToolResult::error("bad"),
             ]),
-            Message::Assistant(Reply {
+            Message::from(Reply {
                 protocol: "openai",
                 server: "https://localhost:1/v1".into(),
                 content: vec![
@@ -984,7 +984,7 @@ mod tests {
                 stop: Stop::Tools,
                 ..Reply::default()
             }),
-            Message::Tools(vec![ToolResult::ok("2")]),
+            vec![ToolResult::ok("2")].into(),
         ];
         let a = Provider::anthropic("k").request(&Prompt {
             system: "S",
@@ -1088,11 +1088,7 @@ mod tests {
                 ..Reply::default()
             };
             let sent = |from: &Provider, to: &Provider| {
-                let log = [
-                    Message::user("hi"),
-                    Message::Assistant(reply(from)),
-                    Message::user("so"),
-                ];
+                let log = [Message::user("hi"), reply(from).into(), Message::user("so")];
                 to.request(&Prompt::new("m", &log)).body.expect("a body")
             };
             assert!(!sent(&home, &home).contains("hm"));
@@ -1201,13 +1197,13 @@ fn the_other_side_agrees() {
                 let want: Vec<_> = script.calls.iter().map(|c| c.1.clone()).collect();
                 assert_eq!(calls, want);
             }
-            let mut log = vec![Message::user("one"), Message::Assistant(reply)];
+            let mut log = vec![Message::user("one"), reply.into()];
             let results: Vec<_> = calls.iter().map(|c| format!("r {c}")).collect();
             if results.is_empty() {
                 log.push(Message::user("two"));
             } else {
-                let r = results.iter().map(|r| ToolResult::ok(&**r)).collect();
-                log.push(Message::Tools(r));
+                let r: Vec<_> = results.iter().map(|r| ToolResult::ok(&**r)).collect();
+                log.push(r.into());
             }
             let request = p.request(&Prompt::new("m", &log));
             let asked = asked(&request.body.expect("a body")).expect("a request");

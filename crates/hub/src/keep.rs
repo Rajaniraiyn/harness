@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use agent::{Agent, Role};
 use json::{Decode, Encode, Raw};
-use llm::{Block, Message, Part, Reply, Usage as Tokens};
+use llm::{Message, Part, Reply, Usage as Tokens};
 use proto::Event;
 use store::{Body, Id, Origin, Session, Store};
 
 use crate::chat::{add, size};
+use crate::log::Log;
 
 /// Bytes of what came before the last summary that are read again, for
 /// people to look at.
@@ -423,9 +424,9 @@ fn text(part: &Part) -> Option<&str> {
 
 impl Loaded {
     /// What viewers would have seen, about. `title`: what a call is about.
-    pub(crate) fn events(&self, title: impl Fn(&str, &str) -> String) -> Vec<Event> {
+    pub(crate) fn told(&self, title: impl Fn(&str, &str) -> String) -> Log {
         let mut replay = Replay {
-            events: Vec::new(),
+            told: Log::default(),
             turn: None,
             input: 0,
             ended: true,
@@ -438,12 +439,12 @@ impl Loaded {
             replay.entry(begins, at == 0 && self.summed_up, message, &title);
         }
         replay.over();
-        replay.events
+        replay.told
     }
 }
 
 struct Replay {
-    events: Vec<Event>,
+    told: Log,
     /// What the turn under way took.
     turn: Option<proto::Usage>,
     /// How long the conversation was at the last request.
@@ -456,7 +457,7 @@ impl Replay {
     fn over(&mut self) {
         if let Some(usage) = self.turn.take() {
             let error = (!self.ended).then(|| "interrupted".to_owned());
-            self.events.push(Event::Done { error, usage });
+            self.told.push(Event::Done { error, usage });
         }
     }
 
@@ -473,14 +474,14 @@ impl Replay {
                 if from > 0 {
                     let (within, made) = (self.turn.is_some(), Event::Compacted { from, to });
                     if within {
-                        self.events.extend([Event::Shortening, made]);
+                        self.told.extend([Event::Shortening, made]);
                     } else {
                         let begun = Event::Compacting { idle: false };
                         let over = Event::Done {
                             error: None,
                             usage: proto::Usage::default(),
                         };
-                        self.events.extend([begun, made, over]);
+                        self.told.extend([begun, made, over]);
                     }
                 }
                 self.said(texts(message).skip(1), false);
@@ -494,17 +495,21 @@ impl Replay {
             }
             // The end of a turn whose beginning is too long ago.
             _ if self.turn.is_none() => {}
-            Message::Assistant(reply) => self.reply(reply, title),
+            Message::Assistant(reply) => {
+                self.told.share(message);
+                self.reply(reply, title);
+            }
             Message::Tools(results) => {
                 for (nth, result) in (0..).zip(&results[..]) {
                     let text: String = result.content.iter().filter_map(text).collect();
                     let error = result.is_error;
                     let error = error.then(|| text.lines().next().unwrap_or_default().to_owned());
                     if error.is_none() {
-                        self.events.push(Event::Output { nth, text });
+                        self.told.push(Event::Output { nth, text });
                     }
-                    self.events.push(Event::Finished { nth, error });
+                    self.told.push(Event::Finished { nth, error });
                 }
+                self.told.share(message);
             }
             _ => {}
         }
@@ -519,27 +524,19 @@ impl Replay {
         };
         for text in texts {
             let text = text.to_owned();
-            self.events.push(Event::Said { by, text });
+            self.told.push(Event::Said { by, text });
             self.turn.get_or_insert_default();
             self.ended = false;
         }
     }
 
     fn reply(&mut self, reply: &Reply, title: &impl Fn(&str, &str) -> String) {
-        for block in &reply.content {
-            let event = match block {
-                Block::Text { text, .. } => Event::Text { text: text.clone() },
-                Block::Thinking { text, .. } => Event::Thinking { text: text.clone() },
-                _ => continue,
-            };
-            self.events.push(event);
-        }
         let calls = reply.calls();
         let started = |(nth, call): (u64, llm::Call<'_>)| Event::Started {
             nth,
             title: title(call.name, call.input),
         };
-        self.events.extend((0..).zip(calls).map(started));
+        self.told.extend((0..).zip(calls).map(started));
         self.ended = reply.calls().next().is_none() && reply.stop != llm::Stop::Unfinished;
         let usage: Tokens = reply.usage;
         self.input = usage.input;
