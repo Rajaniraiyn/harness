@@ -191,7 +191,7 @@ only grows, `frame` writes just the new text; with nothing new, nothing.
 ## md
 
 Markdown as it streams. `Markdown::line` takes a finished line and gives its
-pieces, `peek` those of the line being written; between lines it keeps 28 bytes
+pieces, `peek` those of the line being written; between lines it keeps 16 bytes
 (inside a code block, column widths of a table), so how a stream was cut cannot
 matter. Marks go once they are known to be marks; one that nothing closes stays.
 Lines are not joined, wrapped, framed or indented. A row of a table is as wide as
