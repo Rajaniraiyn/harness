@@ -1,4 +1,5 @@
-use alloc::borrow::ToOwned as _;
+use alloc::borrow::{Cow, ToOwned as _};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::message::{Block, Reply, Stop, Usage};
@@ -30,6 +31,9 @@ pub struct Draft {
     reply: Reply,
     /// The provider's number for each block, and where it is.
     slots: Vec<(u64, usize)>,
+    /// The slot that grew last, and with which text: where that lies and how
+    /// long it is.
+    grew: Option<(u64, usize, usize)>,
     done: bool,
 }
 
@@ -68,6 +72,7 @@ impl Draft {
     /// # Errors
     /// No such block has begun.
     pub fn grow(&mut self, slot: u64, more: &str, show: Show<'_>) -> Result<(), Error> {
+        self.grew = Some((slot, more.as_ptr().addr(), more.len()));
         match self.slot(slot)? {
             Block::Text { text, .. } => {
                 text.push_str(more);
@@ -110,6 +115,42 @@ pub struct Stream {
     protocol: &'static dyn Protocol,
     sse: Sse,
     draft: Draft,
+    last: Last,
+}
+
+/// The last event that made a block grow by a string in it. Nearly all events
+/// of a reply differ from the one before in that string alone, and so does
+/// what they mean: comparing is far less work than reading them. (This holds
+/// as no protocol has an event that makes two blocks grow.)
+#[derive(Debug, Default)]
+struct Last {
+    slot: u64,
+    before: String,
+    /// Empty: there was none.
+    after: String,
+}
+
+impl Last {
+    /// The string in `event`, if all else is the same.
+    fn more<'a>(&self, event: &'a str) -> Option<Cow<'a, str>> {
+        let mut rest = json::Reader::new(event.strip_prefix(&*self.before)?);
+        let more = rest.string().ok()?;
+        (!self.after.is_empty() && rest.rest() == self.after).then_some(more)
+    }
+
+    /// `event` was read, and made `draft` grow. (One with an escape in its
+    /// string is not remembered: the text is not a part of it.)
+    fn learn(&mut self, event: &str, draft: &mut Draft) {
+        if let Some((slot, at, len)) = draft.grew.take()
+            && let Some(start) = at.checked_sub(event.as_ptr().addr())
+            && let Some(before) = start.checked_sub(1).and_then(|quote| event.get(..quote))
+            && let Some(after) = event.get(start + len + 1..)
+        {
+            self.slot = slot;
+            before.clone_into(&mut self.before);
+            after.clone_into(&mut self.after);
+        }
+    }
 }
 
 impl Stream {
@@ -121,6 +162,7 @@ impl Stream {
             protocol,
             sse: Sse::default(),
             draft,
+            last: Last::default(),
         }
     }
 
@@ -134,11 +176,12 @@ impl Stream {
             protocol,
             sse,
             draft,
+            last,
         } = self;
         sse.push(bytes, |data| {
             let event = core::str::from_utf8(data)
                 .map_err(|_| Error::protocol("the server sent an event that is not UTF-8"))?;
-            accept(*protocol, draft, event, show)
+            accept(*protocol, draft, last, event, show)
         })
     }
 
@@ -148,7 +191,7 @@ impl Stream {
     /// # Errors
     /// As [`push`](Self::push).
     pub fn event(&mut self, event: &str, show: &mut dyn FnMut(Delta<'_>)) -> Result<(), Error> {
-        accept(self.protocol, &mut self.draft, event, show)
+        accept(self.protocol, &mut self.draft, &mut self.last, event, show)
     }
 
     /// The reply is complete; later bytes are ignored.
@@ -196,13 +239,20 @@ impl Stream {
 fn accept(
     protocol: &dyn Protocol,
     draft: &mut Draft,
+    last: &mut Last,
     event: &str,
     show: Show<'_>,
 ) -> Result<(), Error> {
     if draft.done || event.is_empty() || event == "[DONE]" {
         return Ok(());
     }
-    protocol.event(event, draft, show)
+    if let Some(more) = last.more(event) {
+        return draft.grow(last.slot, &more, show);
+    }
+    draft.grew = None;
+    protocol.event(event, draft, show)?;
+    last.learn(event, draft);
+    Ok(())
 }
 
 impl From<TooLong> for Error {

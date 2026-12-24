@@ -773,6 +773,50 @@ mod tests {
             .for_each(|(p, c)| prop_lossless(p, c));
     }
 
+    /// An event like the one before it but for its string is not read whole:
+    /// it means the same as if it were.
+    #[test]
+    fn events_alike() {
+        let start = |n: u8| {
+            let start = r#"{"type":"content_block_start","content_block":{"type":"text"},"index":"#;
+            format!("{start}{n}}}")
+        };
+        let more = |n: u8, text: &str, end: &str| {
+            let head = r#"{"type":"content_block_delta","index":"#;
+            format!(r#"{head}{n},"delta":{{"type":"text_delta","text":{text}}}{end}}}"#)
+        };
+        let mut stream = Provider::anthropic("k").stream();
+        let mut say = |event: &str| stream.event(event, &mut |_| {});
+        say(&start(0)).unwrap();
+        say(&start(1)).unwrap();
+        for (n, text) in [
+            (0, r#""a""#),
+            (0, r#""\u0062\n""#),
+            (0, r#""""#),
+            (0, r#" "c""#),
+            (1, r#""d""#),
+            (1, r#""e""#),
+            (0, r#""f\\""#),
+        ] {
+            say(&more(n, text, "")).unwrap();
+        }
+        say(&more(1, r#""g""#, r#","more":[1]"#)).unwrap();
+        // One that is cut, or has something behind it, is no event at all.
+        let whole = more(1, r#""h""#, r#","more":[1]"#);
+        for bad in [&whole[..whole.len() - 1], &format!("{whole}}}")] {
+            assert!(say(bad).is_err(), "{bad}");
+        }
+        say(&start(0)).unwrap();
+        say(&more(0, r#""i""#, "")).unwrap();
+        say(&more(0, r#""j""#, "")).unwrap();
+        let reply = stream.into_reply();
+        let texts = reply.content.iter().map(|b| match b {
+            Block::Text { text, .. } => &**text,
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(texts.collect::<Vec<_>>(), ["ab\ncf\\", "deg", "ij"]);
+    }
+
     #[test]
     fn failures() {
         let a = Provider::anthropic("k");
