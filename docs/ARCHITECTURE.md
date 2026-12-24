@@ -53,7 +53,7 @@ structure below is what changes.
               └ hub      sessions, each one ordered log of events
                  ⇅ proto     fields by position, any byte stream
                  app      events → lines, input → requests
-                 └ src/      environment, shell tool, wiring
+                 └ src/      environment, shell and edit tools, wiring
 ```
 
 Each layer knows only the one below by its types, and can be used without the
@@ -242,6 +242,15 @@ on as many threads as there is work for, and what blocks has threads of its own.
   holds back processes without a window, to a third of the speed: the hub, the
   shell and, as its job tells of them, all it starts ask not to be
   (`ipc::process::hurry`).
+
+**The edit tool changes text, not files it remembers** (`src/edit.rs`). It
+looks for the exact text in the file as it is now, so there is no reading first
+and no state to be wrong: what somebody else changed is not found. All changes
+of a call are found in the file as it was, then made together or not at all,
+and the file is replaced whole. Line endings are the file's, whatever the
+model writes. What fails says what to do next: the line that is not the same,
+or the lines it could be. The user sees a diff; the model, which knows what it
+wrote, hears "done". It goes wherever the shell can.
 
 **Lossless.** `llm::Message` keeps everything a provider sent, signatures and
 unknown blocks included, and which server it came from. Sent back there it is

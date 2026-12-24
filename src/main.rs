@@ -2,7 +2,7 @@
 //! machinery.
 //!
 //! The only place that touches the real OS: arguments and environment, the
-//! terminal, files, the network stack and the shell are built here and
+//! terminal, files, the network stack and the tools are built here and
 //! handed on as capabilities.
 //!
 //! One program, two roles. In a terminal it is a front end ([`app`]) of the
@@ -12,6 +12,7 @@
 //! of its own, in the same process.
 
 mod config;
+mod edit;
 mod shell;
 
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use config::Args;
+use edit::Edit;
 use shell::Shell;
 
 /// How long a server may be silent before the request is sent again. (One
@@ -107,7 +109,7 @@ fn own(env: &os::Env, keep: bool) -> Result<Way, String> {
     let hub = hub(env, false, keep, move |_| {
         Ok(hub::Setup {
             config: config::config(&variable, system.clone())?,
-            tools: vec![Box::new(Shell::new(None, outputs.clone()))],
+            tools: tools(None, outputs.clone()),
         })
     })?;
     let (ours, theirs) = proto::pipe();
@@ -141,11 +143,17 @@ fn serve() -> Result<u8, String> {
         };
         Ok(hub::Setup {
             config: config::config(&var, system(Path::new(&open.cwd)))?,
-            tools: vec![Box::new(Shell::new(Some(open), outputs.clone()))],
+            tools: tools(Some(open), outputs.clone()),
         })
     })?;
     let served = rt::run(hub.serve(listener, hub::IDLE));
     served.map(|()| 0).map_err(|e| e.to_string())
+}
+
+/// What the model may do at `place`, or where this process runs.
+fn tools(place: Option<Arc<proto::Open>>, outputs: Option<PathBuf>) -> Vec<Box<dyn agent::Tool>> {
+    let edit = Edit(place.clone());
+    vec![Box::new(Shell::new(place, outputs)), Box::new(edit)]
 }
 
 /// Where output goes that is too long for the model.
