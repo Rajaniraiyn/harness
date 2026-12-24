@@ -78,8 +78,8 @@ pub(crate) struct RunQueue<T> {
     pub(crate) took: Option<Instant>,
 }
 
-impl<T> Default for RunQueue<T> {
-    fn default() -> Self {
+impl<T> RunQueue<T> {
+    pub(crate) const fn new() -> Self {
         Self {
             woken: VecDeque::new(),
             fresh: VecDeque::new(),
@@ -88,9 +88,7 @@ impl<T> Default for RunQueue<T> {
             took: None,
         }
     }
-}
 
-impl<T> RunQueue<T> {
     /// Queue every task of `tasks` as `origin`.
     pub(crate) fn push_all(&mut self, tasks: impl IntoIterator<Item = T>, origin: Origin) {
         let fifo = match origin {
@@ -227,7 +225,7 @@ mod tests {
     fn fresh_not_starved_from(start: u32) {
         let mut q = RunQueue {
             pops: start,
-            ..RunQueue::default()
+            ..RunQueue::new()
         };
         q.push_all([1u8], Origin::Spawned);
         for _ in 0..FRESH_INTERVAL {
@@ -265,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_burst_does_not_stay_resident() {
-        let mut q = RunQueue::default();
+        let mut q = RunQueue::new();
         q.push_all(0..10, Origin::Spawned);
         q.pop_batch(BATCH);
         assert!(q.spare().is_none(), "small: kept");
@@ -279,7 +277,7 @@ mod tests {
 
     #[test]
     fn woken_first_fifo() {
-        let mut q = RunQueue::default();
+        let mut q = RunQueue::new();
         q.push_all([1], Origin::Spawned);
         q.push_all([2, 3], Origin::Woken);
         q.push_all([4], Origin::Spawned);
@@ -289,7 +287,7 @@ mod tests {
 
     #[test]
     fn wake_ramp() {
-        let mut q = RunQueue::default();
+        let mut q = RunQueue::new();
         assert!(!q.wants_consumer(0, 0, Kind::Async), "empty");
         q.push_all(0..3, Origin::Spawned);
         assert!(q.wants_consumer(0, 0, Kind::Async), "chain: one");
@@ -304,7 +302,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "timing")]
     fn cheap_backlog_waits_for_the_draining_consumer() {
-        let mut q = RunQueue::default();
+        let mut q = RunQueue::new();
         q.push_all(0..BATCH as i32, Origin::Spawned);
         assert!(q.wants_consumer(0, 1, Kind::Async), "not proven cheap yet");
         q.cheap = true;
@@ -325,7 +323,7 @@ mod tests {
 
     #[test]
     fn pace_batches_only_cheap_tasks() {
-        let mut q = RunQueue::default();
+        let mut q = RunQueue::new();
         q.push_all(0..100, Origin::Spawned);
         let mut pace = Pace::new();
         let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
@@ -343,12 +341,12 @@ mod tests {
 
     #[test]
     fn batch_is_fair_share() {
-        let mut q = RunQueue::default();
+        let mut q = RunQueue::new();
         q.push_all(0..100, Origin::Woken);
         let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
         assert_eq!(q.share(16), 100 / 16 + 1, "share of the backlog");
         assert_eq!(q.share(1), BATCH, "capped");
         assert_eq!(n(q.pop_batch(usize::MAX)), BATCH, "capped pop");
-        assert_eq!(n(RunQueue::<i32>::default().pop_batch(4)), 0, "empty");
+        assert_eq!(n(RunQueue::<i32>::new().pop_batch(4)), 0, "empty");
     }
 }

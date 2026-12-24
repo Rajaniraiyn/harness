@@ -1,27 +1,16 @@
-//! Windows-only backend tests (private pools, precise timers).
-#![expect(
-    clippy::unwrap_used,
-    reason = "test helpers outside #[test] fns panic on failure"
-)]
-
-use std::num::NonZeroUsize;
+//! Windows-only backend tests (precise timers, the port's drainers).
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Builder, sleep, spawn};
-
-fn nz(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).unwrap()
-}
+use crate::{run, sleep, spawn};
 
 /// Short sleeps take the high-resolution path (so they
 /// beat the ~15.6 ms tick) and never wake early. Latency itself depends on
 /// host load, so it is the benchmark's to measure, not this test's.
 #[test]
 fn short_sleep_is_precise() {
-    let rt = Builder::new().build();
-    rt.block_on(rt.spawn(async {
+    run(spawn(async {
         for _ in 0..10 {
             let start = Instant::now();
             sleep(Duration::from_millis(1)).await;
@@ -43,42 +32,6 @@ fn timer_path_by_delay() {
     use super::timer::wants_precise;
     assert!(wants_precise(Duration::from_millis(5)), "short: precise");
     assert!(!wants_precise(Duration::from_millis(40)), "long: coarse");
-}
-
-#[test]
-fn builder_ceiling_applies() {
-    let rt = Builder::new().worker_ceiling(nz(1)).build();
-    let live = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    rt.block_on(async {
-        let hs: Vec<_> = (0..16)
-            .map(|_| {
-                let (live, peak) = (Arc::clone(&live), Arc::clone(&peak));
-                spawn(async move {
-                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(2));
-                    live.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.await;
-        }
-    });
-    assert_eq!(peak.load(Ordering::SeqCst), 1, "ceiling of one worker");
-    assert!(
-        Builder::new().build().handle().inner.sched.is_private(),
-        "the async lane never shares the default pool with OS work items"
-    );
-}
-
-/// The blocking cap holds in the lane too, not only as the private pool's
-/// thread maximum (which a pool-creation fallback would lose).
-#[test]
-fn blocking_cap_in_lane() {
-    let rt = Builder::new().blocking_concurrency(nz(1)).build();
-    assert!(rt.handle().inner.sched.blocking_cap() == 1, "lane cap");
 }
 
 /// A registered loopback pair: the nonblocking client's registration and a
@@ -129,12 +82,11 @@ impl Pair {
 fn a_blocked_readiness_task_does_not_stall_other_sockets() {
     use std::io::Write;
     use std::sync::mpsc;
-    let rt = Builder::new().build();
     let (mut tasks, servers) = pairs(2);
     let (b, a) = (tasks.pop().expect("pair"), tasks.pop().expect("pair"));
     let (tx, rx) = mpsc::channel::<()>();
     let mut joins = Vec::new();
-    joins.push(rt.spawn(async move {
+    joins.push(spawn(async move {
         for _ in 0..20 {
             a.read_byte().await;
             // Blocks this thread until the other socket's task has run.
@@ -142,7 +94,7 @@ fn a_blocked_readiness_task_does_not_stall_other_sockets() {
                 .expect("the other socket's task never ran");
         }
     }));
-    joins.push(rt.spawn(async move {
+    joins.push(spawn(async move {
         for _ in 0..20 {
             b.read_byte().await;
             tx.send(()).expect("send");
@@ -155,7 +107,7 @@ fn a_blocked_readiness_task_does_not_stall_other_sockets() {
         (&servers[1]).write_all(b"x").expect("write b");
     }
     for j in joins {
-        rt.block_on(j);
+        run(j);
     }
 }
 
@@ -166,14 +118,12 @@ fn a_blocked_readiness_task_does_not_stall_other_sockets() {
 #[test]
 fn readiness_wakes_run_on_the_port_waiter() {
     use std::io::Write;
-    use std::sync::atomic::AtomicBool;
     const MAX: usize = 1000;
-    let rt = Builder::new().build();
     let (mut tasks, servers) = pairs(1);
     let a = tasks.pop().expect("pair");
     let done = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&done);
-    let join = rt.spawn(async move {
+    let join = spawn(async move {
         for _ in 0..MAX {
             a.read_byte().await;
             if std::thread::current().name() == Some("rt-iocp") {
@@ -190,7 +140,7 @@ fn readiness_wakes_run_on_the_port_waiter() {
         std::thread::sleep(Duration::from_millis(2));
         (&servers[0]).write_all(b"x").expect("write");
     }
-    assert!(rt.block_on(join), "no wake of {MAX} ran on a drainer");
+    assert!(run(join), "no wake of {MAX} ran on a drainer");
 }
 
 /// Registrations dropped while their notifications are in flight on several
@@ -199,7 +149,6 @@ fn readiness_wakes_run_on_the_port_waiter() {
 #[test]
 fn registrations_dropped_mid_flight() {
     use std::io::Write;
-    let rt = Builder::new().build();
     for _ in 0..50 {
         let (tasks, servers) = pairs(8);
         for s in &servers {
@@ -209,7 +158,7 @@ fn registrations_dropped_mid_flight() {
             .into_iter()
             .enumerate()
             .map(|(i, p)| {
-                rt.spawn(async move {
+                spawn(async move {
                     if i.is_multiple_of(2) {
                         p.read_byte().await;
                     }
@@ -217,7 +166,7 @@ fn registrations_dropped_mid_flight() {
             })
             .collect();
         for j in joins {
-            rt.block_on(j);
+            run(j);
         }
     }
 }

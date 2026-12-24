@@ -19,7 +19,7 @@ pub(crate) enum Claim {
 
 /// A lane's consumers. Each is in one place: submitted and on its way,
 /// draining, parked, or blocked inside a task.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Hash))]
 #[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct Crew {
@@ -61,6 +61,16 @@ impl Crew {
 }
 
 impl Crew {
+    pub(crate) const fn new() -> Self {
+        Self {
+            starting: 0,
+            live: 0,
+            parked: 0,
+            unparking: 0,
+            blocked: 0,
+        }
+    }
+
     /// On their way to the queue.
     pub(crate) const fn starting(&self) -> usize {
         self.starting

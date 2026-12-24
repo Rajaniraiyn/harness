@@ -307,8 +307,8 @@ impl Drainers {
 }
 
 impl WorkerPool for Drainers {
-    fn block(&self) {}
-    fn unblock(&self) {}
+    fn block(&'static self) {}
+    fn unblock(&'static self) {}
 }
 
 impl Waiters for Drainers {

@@ -11,10 +11,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use rt::sim::{Event, Policy, Sim};
-use rt::sync::oneshot;
 
-/// A small world: tasks that sleep random amounts, hand values over
-/// oneshots and record the order they finish in.
+/// A small world: tasks that sleep random amounts, wait for each
+/// other and record the order they finish in.
 fn world(seed: u64, policy: Policy) -> (Vec<u32>, u64, Duration) {
     let sim = Sim::new(seed).policy(policy);
     let order = Arc::new(Mutex::new(Vec::new()));
@@ -24,13 +23,11 @@ fn world(seed: u64, policy: Policy) -> (Vec<u32>, u64, Duration) {
         for i in 0..8u32 {
             let o = Arc::clone(&o);
             hs.push(rt::spawn(async move {
-                let (tx, rx) = oneshot::channel();
                 let child = rt::spawn(async move {
                     rt::sleep(Duration::from_millis(rt::random_u64() % 5)).await;
-                    tx.complete(i).unwrap();
+                    i
                 });
-                let v = rx.await.unwrap();
-                child.await;
+                let v = child.await;
                 o.lock().unwrap().push(v);
             }));
         }
@@ -159,9 +156,8 @@ fn sleep_reset_later_fires_at_the_new_deadline() {
 fn deadlock_is_detected() {
     let sim = Sim::new(0);
     sim.block_on(async {
-        let (_tx, rx) = oneshot::channel::<()>();
         let _keep = rt::spawn(async { std::future::pending::<()>().await });
-        let _ = rx.await; // never completed, never dropped
+        std::future::pending::<()>().await;
     });
 }
 

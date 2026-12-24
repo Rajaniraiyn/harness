@@ -15,7 +15,7 @@
 //! whichever of completion / handle drop happens second drops the output.
 //!
 //! Worker turns: a backend runs each async-lane job with [`run_turn`]. While
-//! a turn is active, a task woken or spawned onto the same runtime goes into
+//! a turn is active, a task woken or spawned goes into
 //! the thread's LIFO slot ([`offer`]) and runs right after the current poll,
 //! with no OS queue round trip for spawn→join or ping-pong handoffs. The
 //! slot holds one task (a newer offer pushes the older one to the OS queue,
@@ -45,7 +45,6 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use crate::loom::{AtomicU32, UnsafeCell, update_u32};
-use crate::runtime::Handle;
 use crate::waker::AtomicWaker;
 
 pub(crate) type Panic = Box<dyn Any + Send + 'static>;
@@ -179,17 +178,6 @@ pub(crate) trait Schedule: Send + Sync + 'static {
     fn budget(&self) -> u32 {
         1
     }
-
-    /// Runtime entered while polling: the target of nested spawns.
-    fn handle(&self) -> Option<&Handle> {
-        None
-    }
-
-    /// Shut down: queued tasks are cancelled instead of polled (covers OS
-    /// queues that cannot withdraw work, e.g. GCD).
-    fn is_closed(&self) -> bool {
-        false
-    }
 }
 
 /// Type-erased operations on a task allocation.
@@ -320,17 +308,12 @@ where
     unsafe fn run(ptr: NonNull<Header>) {
         // SAFETY: the Runnable's reference moves into `this`.
         let this = unsafe { Self::from_raw(ptr) };
-        if this.sched.is_closed() {
-            // SAFETY: we hold a reference (`this`).
-            return unsafe { Self::cancel(ptr) };
-        }
         match this.update(state::claim) {
             Err(_) => return,
             // SAFETY: we own RUNNING.
             Ok(prev) if prev & ABORT != 0 => return unsafe { this.complete(Err(None)) },
             Ok(_) => {}
         }
-        let _enter = this.sched.handle().map(Handle::enter_guard);
         // Borrow our reference as the waker; never dropped.
         // SAFETY: `this` keeps the allocation alive for the waker's whole use.
         let waker = ManuallyDrop::new(Waker::from(unsafe { Self::from_raw(ptr) }));
@@ -497,7 +480,7 @@ impl fmt::Debug for Runnable {
 ///
 /// `.await` yields the task's output. If the task panicked (in a poll, or
 /// else in its future's destructor), the panic is resumed in the awaiting
-/// task; if it was cancelled (aborted, or its runtime shut down), awaiting
+/// task; if it was cancelled (aborted), awaiting
 /// panics. Polling again after `Ready` panics.
 ///
 /// Panics only reach the handle in unwinding builds; with `panic = "abort"`
@@ -523,8 +506,7 @@ impl<T> JoinHandle<T> {
 
     /// Cancel the task: it completes as cancelled (awaiting this handle then
     /// panics) unless it already finished. Its future is dropped by its own
-    /// scheduler, after any poll in progress returns; for a task of a
-    /// dropped runtime, right here.
+    /// scheduler, after any poll in progress returns.
     pub fn abort(&self) {
         let prev = self.header().state.fetch_or(ABORT, Ordering::AcqRel);
         if phase(prev) != COMPLETE {
@@ -619,13 +601,13 @@ where
 // ---------------------------------------------------------------------------
 
 /// The pool whose worker runs a turn. Told when that worker blocks inside it
-/// (a task calling [`crate::run`] or `block_on`) and when it resumes, so the
+/// (a task calling [`crate::run`]) and when it resumes, so the
 /// pool can let a stand-in consumer past its ceiling meanwhile.
 pub(crate) trait WorkerPool {
     /// The worker running this turn is about to block.
-    fn block(&self);
+    fn block(&'static self);
     /// It runs again.
-    fn unblock(&self);
+    fn unblock(&'static self);
 }
 
 /// Slot tasks one turn runs before handing the rest back to the OS queue.
@@ -636,28 +618,26 @@ enum Slot {
     /// Not inside a worker turn.
     Off,
     Empty,
-    /// Owns one task reference, offered by `owner`'s scheduler.
-    Full(NonNull<Header>, *const ()),
+    /// Owns one task reference.
+    Full(NonNull<Header>),
 }
 
 thread_local! {
     static SLOT: cell::Cell<Slot> = const { cell::Cell::new(Slot::Off) };
     /// The pool running this thread's turn.
-    static POOL: cell::Cell<Option<NonNull<dyn WorkerPool>>> = const { cell::Cell::new(None) };
+    static POOL: cell::Cell<Option<&'static dyn WorkerPool>> = const { cell::Cell::new(None) };
 }
 
-/// Offer `task` from scheduler `owner` to this thread's worker turn. Returns
-/// what the caller must queue on `owner` instead: `task` itself outside a
-/// turn (or while the slot holds another scheduler's task), else the older
-/// task it displaced (also `owner`'s).
-pub(crate) fn offer(task: Runnable, owner: *const ()) -> Option<Runnable> {
+/// Offer `task` to this thread's worker turn. Returns what the caller must
+/// queue instead: `task` itself outside a turn, else the older task it
+/// displaced.
+pub(crate) fn offer(task: Runnable) -> Option<Runnable> {
     SLOT.with(|slot| match slot.get() {
         Slot::Off => Some(task),
-        Slot::Full(_, o) if o != owner => Some(task),
         prev => {
-            slot.set(Slot::Full(ManuallyDrop::new(task).0, owner));
+            slot.set(Slot::Full(ManuallyDrop::new(task).0));
             match prev {
-                Slot::Full(p, _) => Some(Runnable(p)),
+                Slot::Full(p) => Some(Runnable(p)),
                 _ => None,
             }
         }
@@ -667,7 +647,7 @@ pub(crate) fn offer(task: Runnable, owner: *const ()) -> Option<Runnable> {
 /// Take the slot's task, keeping the turn open.
 fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
     match slot.get() {
-        Slot::Full(p, _) => {
+        Slot::Full(p) => {
             slot.set(Slot::Empty);
             Some(Runnable(p))
         }
@@ -678,13 +658,10 @@ fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
 /// Run `task` as one worker turn of an async lane of `pool`, then the tasks
 /// it hands over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover
 /// is re-queued on its own scheduler. Never nests (OS callbacks don't).
-pub(crate) fn run_turn(task: Runnable, pool: &dyn WorkerPool) {
-    // SAFETY: only the lifetime changes; the TLS copy is cleared (by
-    // `EndTurn`, even on unwind) before `pool`'s borrow ends.
-    let pool = unsafe { mem::transmute::<&dyn WorkerPool, &'static dyn WorkerPool>(pool) };
+pub(crate) fn run_turn(task: Runnable, pool: &'static dyn WorkerPool) {
     SLOT.with(|slot| {
         slot.set(Slot::Empty);
-        POOL.set(Some(NonNull::from(pool)));
+        POOL.set(Some(pool));
         let end = EndTurn(slot);
         // Each run hands over the slot's task, if any; one still there
         // after the budget is the rest.
@@ -699,28 +676,26 @@ pub(crate) fn run_turn(task: Runnable, pool: &dyn WorkerPool) {
     });
 }
 
-/// Closes a worker turn, also on unwind: clears [`POOL`] (whose `'static`
-/// pointer must not outlive the turn's borrow) and turns the slot off,
+/// Closes a worker turn, also on unwind: clears [`POOL`] and turns the slot off,
 /// returning a task still in it (only after a panic) to its scheduler.
 struct EndTurn<'a>(&'a cell::Cell<Slot>);
 
 impl Drop for EndTurn<'_> {
     fn drop(&mut self) {
         POOL.set(None);
-        if let Slot::Full(p, _) = self.0.replace(Slot::Off) {
+        if let Slot::Full(p) = self.0.replace(Slot::Off) {
             Runnable(p).requeue();
         }
     }
 }
 
 /// Reports the end of a [`block_turn`] to the turn's pool.
-struct Unblock(Option<NonNull<dyn WorkerPool>>);
+struct Unblock(Option<&'static dyn WorkerPool>);
 
 impl Drop for Unblock {
     fn drop(&mut self) {
-        if let Some(p) = self.0 {
-            // SAFETY: the turn that set `POOL` is still running (we are inside it).
-            unsafe { p.as_ref() }.unblock();
+        if let Some(pool) = self.0 {
+            pool.unblock();
         }
     }
 }
@@ -729,17 +704,16 @@ impl Drop for Unblock {
 /// inside a turn, tell the pool until the guard drops.
 fn block_turn() -> Unblock {
     let pool = POOL.get();
-    if let Some(p) = pool {
-        // SAFETY: as in `Unblock::drop`.
-        unsafe { p.as_ref() }.block();
+    if let Some(pool) = pool {
+        pool.block();
     }
     Unblock(pool)
 }
 
 /// Run `f`, a blocking [`crate::run`] loop, outside this thread's worker
 /// turn: the slot is off meanwhile (a task in it goes back to its scheduler
-/// first), so what `f`'s future spawns or wakes goes to its own runtime's
-/// queue, never into the interrupted turn. [`POOL`] stays, so parking still
+/// first), so what `f`'s future spawns or wakes goes to the queue, never into
+/// the interrupted turn. [`POOL`] stays, so parking still
 /// lends a stand-in.
 pub(crate) fn off_turn<R>(f: impl FnOnce() -> R) -> R {
     /// Reopens the turn's slot, empty, also on unwind.

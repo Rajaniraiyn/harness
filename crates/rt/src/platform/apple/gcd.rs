@@ -6,112 +6,66 @@
 //!   instead of paying a libdispatch continuation + root-queue push per wake.
 //! - Woken tasks run before newly spawned ones (`RunQueue`), and a wake burst
 //!   is queued under one lock.
-//! - Concurrency is bounded to `worker_ceiling` (default `available_parallelism`,
-//!   excluding callbacks blocked inside `rt::run`, which hand off to a stand-in),
+//! - Concurrency is bounded to the CPUs there are (not counting
+//!   callbacks blocked inside `rt::run`, which hand off to a stand-in),
 //!   preventing GCD's 64-thread fan-out spikes on bursty spawns.
 
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ptr;
 
 use dispatch2::{DispatchQueue, DispatchRetained};
 
-use super::{arc_from_ctx, arc_into_ctx, global_queue};
-use crate::platform::{Builder, Runnable, Scheduler};
+use super::global_queue;
+use crate::platform::{Runnable, Scheduler};
 use crate::queue::Kind;
 use crate::queue::lane::{LaneState, Submit};
 
-/// Async batched lane + direct blocking lane.
+/// The global queue, and the async lane batched over it. GCD grows its pool
+/// when workers block, so blocking work goes there directly.
 #[derive(Debug)]
 pub(crate) struct OsScheduler {
-    work: Arc<Lane>,
-    blocking: DispatchRetained<DispatchQueue>,
-    closed: AtomicBool,
-}
-
-impl Scheduler for OsScheduler {
-    type Work = Lane;
-
-    fn new(b: &Builder) -> Self {
-        Self {
-            work: Lane::new(b.workers()),
-            blocking: global_queue(),
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    fn work(&self) -> &Arc<Lane> {
-        &self.work
-    }
-
-    /// GCD grows its global pool when workers block, so blocking work shares it.
-    fn schedule_blocking(&self, task: Runnable) {
-        if self.closed.load(Ordering::Acquire) {
-            drop(task);
-            return;
-        }
-        // SAFETY: `run_blocking` reclaims the pointer exactly once; GCD retains
-        // the queue until the function returns.
-        unsafe { self.blocking.exec_async_f(task.into_raw(), run_blocking) };
-    }
-
-    fn shutdown(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.work.state.close();
-    }
-}
-
-/// Private concurrent GCD queue + shared lane state for the async lane.
-#[derive(Debug)]
-pub(crate) struct Lane {
-    queue_obj: DispatchRetained<DispatchQueue>,
+    queue: DispatchRetained<DispatchQueue>,
     state: LaneState,
 }
 
-impl Lane {
-    fn new(parallel: usize) -> Arc<Self> {
-        Arc::new(Self {
-            queue_obj: global_queue(),
-            state: LaneState::new(Kind::Async, parallel),
-        })
+impl Scheduler for OsScheduler {
+    type Work = Self;
+
+    fn new(workers: usize) -> Self {
+        Self {
+            queue: global_queue(),
+            state: LaneState::new(Kind::Async, workers),
+        }
+    }
+
+    fn work(&'static self) -> &'static Self {
+        self
+    }
+
+    fn schedule_blocking(&'static self, task: Runnable) {
+        // SAFETY: `run_blocking` reclaims the pointer exactly once; GCD retains
+        // the queue until the function returns.
+        unsafe { self.queue.exec_async_f(task.into_raw(), run_blocking) };
     }
 }
 
-impl Submit for Lane {
+impl Submit for OsScheduler {
     fn state(&self) -> &LaneState {
         &self.state
     }
 
-    fn submit(self: &Arc<Self>) {
-        // SAFETY: `run_lane` reclaims the `Arc<Lane>` strong count exactly once.
-        unsafe { exec_arc(&self.queue_obj, Arc::clone(self), run_lane) };
-    }
-
-    fn resubmit(self: Arc<Self>) {
-        let queue_obj = self.queue_obj.clone();
-        // SAFETY: moves our `Arc<Lane>` strong count to the resubmitted callback.
-        unsafe { exec_arc(&queue_obj, self, run_lane) };
+    fn submit(&'static self) {
+        // SAFETY: `run_lane` takes no context.
+        unsafe { self.queue.exec_async_f(ptr::null_mut(), run_lane) };
     }
 }
 
-extern "C" fn run_lane(ctx: *mut c_void) {
-    // SAFETY: `ctx` came from `arc_into_ctx` in `Lane::submit`; GCD calls this once.
-    let lane = unsafe { arc_from_ctx::<Lane>(ctx) };
-    crate::task::contain(|| LaneState::drain(lane));
+extern "C" fn run_lane(_: *mut c_void) {
+    crate::task::contain(|| LaneState::drain(crate::runtime::sched()));
 }
 
 extern "C" fn run_blocking(ctx: *mut c_void) {
     // SAFETY: `ctx` came from `Runnable::into_raw` in `schedule_blocking`; GCD calls this once.
     let task = unsafe { Runnable::from_raw(ctx) };
     crate::task::contain(|| task.run());
-}
-
-/// Hand an `Arc<T>` to GCD; the trampoline rebuilds it and `Drop`s when done.
-///
-/// # Safety
-/// `f` must call [`arc_from_ctx`] on `ctx` exactly once.
-unsafe fn exec_arc<T>(queue: &DispatchQueue, arc: Arc<T>, f: extern "C" fn(*mut c_void)) {
-    let ctx = arc_into_ctx(arc);
-    // SAFETY: caller guarantees `f` reclaims `ctx` once; queue retains until then.
-    unsafe { queue.exec_async_f(ctx, f) };
 }

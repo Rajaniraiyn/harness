@@ -288,13 +288,13 @@ fn budget_yields_self_waking_task() {
     assert_eq!(poll_now(&mut h), Poll::Ready(()), "ready");
 }
 
-/// Hands off through the LIFO slot like a runtime `Handle`.
+/// Hands off through the LIFO slot like the runtime's tasks.
 #[derive(Clone)]
 struct Lifo(Queue);
 
 impl Schedule for Lifo {
     fn schedule(&self, task: Runnable) {
-        if let Some(t) = offer(task, Arc::as_ptr(&self.0.0).cast()) {
+        if let Some(t) = offer(task) {
             self.0.schedule(t);
         }
     }
@@ -306,8 +306,8 @@ impl Schedule for Lifo {
 /// A pool that lends no stand-ins.
 struct Pool;
 impl WorkerPool for Pool {
-    fn block(&self) {}
-    fn unblock(&self) {}
+    fn block(&'static self) {}
+    fn unblock(&'static self) {}
 }
 
 type Link = Pin<Box<dyn Future<Output = ()> + Send>>;

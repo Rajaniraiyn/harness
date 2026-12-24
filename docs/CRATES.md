@@ -58,12 +58,11 @@ pub fn run<F: Future>(f: F) -> F::Output;
 pub fn spawn<F: Future + Send + 'static>(f: F) -> JoinHandle<F::Output>;
 pub fn spawn_blocking<F: FnOnce() -> R + Send + 'static, R: Send + 'static>(f: F) -> JoinHandle<R>;
 pub fn os_callback<R>(f: impl FnOnce() -> R) -> Option<R>;
-pub struct Runtime; pub struct Builder;            // worker_ceiling, blocking_concurrency
 pub struct JoinHandle<T>;                          // Future + Unpin + Send + Sync; abort(), is_finished()
 // io (readiness, sticky) — Unix fds, Windows sockets; Windows HandleWait for kernel objects
 pub struct Interest; pub struct ReadyEvent; pub struct Registration;
 // sync
-pub mod sync { pub mod oneshot; }
+pub mod sync { pub struct AtomicWaker; }
 // entropy
 pub fn random_u64() -> u64;                        // OS entropy; seeded under sim
 // simulation (cargo feature "sim")
@@ -84,8 +83,8 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
   `Registration` / `HandleWait` return `Unsupported` under sim (the world uses
   channels, not fds). `os_callback` just calls `f`.
 * `rt::now()`, `sleep`, `timeout`, `spawn`, `random_u64` dispatch to the sim
-  when called inside `Sim::block_on` (thread-local current runtime), otherwise
-  to the real runtime. Without the feature there is no dispatch cost.
+  when called inside `Sim::block_on` (thread-local), otherwise to the
+  process's one runtime. Without the feature there is no dispatch cost.
 * `sim::rng()` gives the world access to the same seeded stream; `sim::trace()`
   records (time, task id, event) for determinism checks.
 * Waking a sim task from another thread is a bug → panic.

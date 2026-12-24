@@ -1,245 +1,154 @@
-//! [`Runtime`] / [`Builder`], and the shared [`Handle`] that tasks, timers
-//! and wake batches use to reach their runtime.
+//! The process's runtime: one [`OsScheduler`], what a task of it carries
+//! ([`Global`]), and the wake batches of OS callbacks.
 
 use std::cell::Cell;
-use std::fmt;
 use std::future::Future;
-use std::marker::PhantomData;
-use std::num::NonZeroUsize;
-use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
-use crate::platform::{self, Scheduler};
+use crate::platform::{OsScheduler, Scheduler};
 #[cfg(windows)]
 use crate::task::WorkerPool;
 use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule};
 
 /// Polls in a row a self-waking task gets before yielding its worker.
 const POLL_BUDGET: u32 = 64;
-/// Wakes one [`batch_wakes`] batch holds before queueing them under one lock.
-pub(crate) const WAKE_BATCH: usize = 64;
 
-/// An owned runtime on the OS scheduler. Dropping it closes the runtime:
-/// queued tasks are cancelled, and so is every other task the next time it
-/// is woken (its future drops, its [`JoinHandle`] resolves as cancelled). A
-/// task of a closed runtime that spawns gets a cancelled task back.
-///
-/// A task pending with no wake to come keeps its future until its wakers
-/// drop, and its `JoinHandle` stays pending: cancel such tasks with
-/// [`JoinHandle::abort`]. (Tracking every task so shutdown could reach it
-/// would cost a shared lock per task.)
-pub struct Runtime {
-    handle: Handle,
+/// The process's scheduler: built on first use, its workers start with work,
+/// and it is never closed (the process ends instead).
+pub(crate) fn sched() -> &'static OsScheduler {
+    static SCHED: OnceLock<OsScheduler> = OnceLock::new();
+    SCHED.get_or_init(|| OsScheduler::new(cpus().unwrap_or(4)))
 }
 
-/// Cheap cloneable reference to a runtime: what each task carries, so a
-/// spawn from inside a task stays on the task's runtime.
-#[derive(Clone)]
-pub(crate) struct Handle {
-    pub(crate) inner: Arc<RuntimeInner>,
-}
-
-pub(crate) struct RuntimeInner {
-    closed: AtomicBool,
-    pub(crate) sched: platform::OsScheduler,
-}
-
-impl Runtime {
-    /// Build with the OS defaults ([`Builder::new`]).
-    pub fn new() -> Self {
-        Builder::new().build()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn handle(&self) -> &Handle {
-        &self.handle
-    }
-
-    /// Drive `future` on this thread; [`crate::spawn`] and
-    /// [`crate::spawn_blocking`] called from it target this runtime.
-    ///
-    /// # Panics
-    /// Inside a simulation ([`crate::sim`]): parking would stall it.
-    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        #[cfg(feature = "sim")]
-        crate::sim::forbid_blocking("Runtime::block_on");
-        let _enter = self.handle.enter_guard();
-        crate::park_on(future)
-    }
-
-    /// Spawn `future` onto this runtime's async lane.
-    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
+/// The CPUs this process may run on: the most async workers there are, not
+/// counting those blocked inside a task ([`crate::run`]), so that a stand-in
+/// can run what they wait for. On Linux one syscall (a cgroup quota does not
+/// count): std's `available_parallelism` also reads and parses the cgroup
+/// files, which is work (and code) before the first frame.
+fn cpus() -> Option<usize> {
+    #[cfg(target_os = "linux")]
     {
-        self.handle.spawn(future)
+        let set = rustix::thread::sched_getaffinity(None).ok()?;
+        usize::try_from(set.count()).ok().filter(|&n| n > 0)
     }
-
-    /// Run blocking `f` on this runtime's blocking lane.
-    pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
+    #[cfg(not(target_os = "linux"))]
     {
-        self.handle.spawn_blocking(f)
+        std::thread::available_parallelism()
+            .ok()
+            .map(std::num::NonZeroUsize::get)
     }
 }
 
-impl Default for Runtime {
-    fn default() -> Self {
-        Self::new()
+/// The scheduler of every task outside a simulation.
+struct Global;
+
+impl Schedule for Global {
+    fn schedule(&self, task: Runnable) {
+        if let Some(task) = task::offer(task).and_then(defer) {
+            sched().schedule(task);
+        }
+    }
+
+    fn requeue(&self, task: Runnable) {
+        sched().schedule(task);
+    }
+
+    fn budget(&self) -> u32 {
+        POLL_BUDGET
     }
 }
 
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        self.handle.inner.closed.store(true, Ordering::Release);
-        self.handle.inner.sched.shutdown();
+/// Spawn `future` onto the async lane.
+pub(crate) fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (task, join) = task::new(future, Global);
+    if let Some(task) = task::offer(task) {
+        sched().spawn(task);
     }
+    join
 }
 
-impl fmt::Debug for Runtime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Runtime").finish_non_exhaustive()
-    }
-}
-
-thread_local! {
-    /// Borrowed pointer to the entered handle; owned by a live [`EnterGuard`].
-    static CURRENT: Cell<*const Handle> = const { Cell::new(ptr::null()) };
-}
-
-/// Restores the previous current handle on drop (panic-safe, `!Send`).
-pub(crate) struct EnterGuard<'a> {
-    prev: *const Handle,
-    _handle: PhantomData<&'a Handle>,
-}
-
-impl Drop for EnterGuard<'_> {
-    fn drop(&mut self) {
-        CURRENT.set(self.prev);
-    }
-}
-
-/// The entered handle, if any.
-fn entered<'a>() -> Option<&'a Handle> {
-    // SAFETY: a non-null pointer is borrowed from a live `EnterGuard` on this
-    // thread, which outlives every caller's use (callers never hold it across
-    // a guard drop).
-    unsafe { CURRENT.get().as_ref() }
-}
-
-/// Run `f` with the entered handle, or the process default runtime.
-pub(crate) fn with_current<R>(f: impl FnOnce(&Handle) -> R) -> R {
-    f(entered().unwrap_or_else(default_handle))
-}
-
-/// Process-wide default runtime: built once on first use, workers start lazily.
-fn default_handle() -> &'static Handle {
-    static DEFAULT: OnceLock<Handle> = OnceLock::new();
-    DEFAULT.get_or_init(|| Builder::new().build_handle())
+/// Run blocking `f` on the blocking lane.
+pub(crate) fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (task, join) = task::new(Blocking::new(f), Global);
+    sched().schedule_blocking(task);
+    join
 }
 
 // ---------------------------------------------------------------------------
 // Wake batches
 // ---------------------------------------------------------------------------
 
-/// Wakes deferred by [`batch_wakes`] on this thread, all for one runtime.
-struct WakeBatch {
-    handle: Option<Handle>,
-    tasks: [Option<Runnable>; WAKE_BATCH],
-    len: usize,
-}
-
-impl WakeBatch {
-    const fn new() -> Self {
-        Self {
-            handle: None,
-            tasks: [const { None }; WAKE_BATCH],
-            len: 0,
-        }
-    }
+/// The tasks one OS callback woke. (Most wake one: that costs no allocation.)
+#[derive(Default)]
+struct Batch {
+    first: Option<Runnable>,
+    rest: Vec<Runnable>,
 }
 
 thread_local! {
-    /// The open batch of this thread's [`batch_wakes`] call, if any.
-    static BATCH: Cell<*mut WakeBatch> = const { Cell::new(ptr::null_mut()) };
+    /// The open batch of this thread's [`batch_wakes`] call, if any. It never
+    /// outlives that call, so a thread's end has nothing to drop.
+    static BATCH: Cell<Option<ManuallyDrop<Batch>>> = const { Cell::new(None) };
+}
+
+/// Take this thread's open batch, closing it.
+fn close() -> Option<Batch> {
+    BATCH.take().map(ManuallyDrop::into_inner)
+}
+
+/// Queues the open batch when dropped (also on unwind). Wakes the scheduler
+/// triggers meanwhile (a cancelled task's drop waking another) bypass it.
+struct Flush;
+
+impl Drop for Flush {
+    fn drop(&mut self) {
+        if let Some(Batch { first, rest }) = close()
+            && first.is_some()
+        {
+            sched().schedule_batch(first, rest);
+        }
+    }
+}
+
+/// Open a batch until the guard drops; `None` if one is open already.
+fn open() -> Option<Flush> {
+    let open = BATCH.take();
+    let nested = open.is_some();
+    BATCH.set(open.or_else(|| Some(ManuallyDrop::default())));
+    // (Not `then_some`: a `Flush` made for nothing would flush.)
+    if nested { None } else { Some(Flush) }
 }
 
 /// Run `f`, an OS callback that may wake many tasks at once (a timer expiry,
-/// an I/O event batch), queueing its wakes onto each runtime in batches of
-/// up to [`WAKE_BATCH`] under one lane lock instead of one lock per wake. A
-/// lone wake is queued when `f` returns; a burst of thousands costs one lock
-/// per 64. Wakes from inside a worker turn keep using the LIFO slot. A
-/// nested call joins the open batch. Flushed on unwind too.
+/// an I/O event batch), queueing what it woke under one lane lock when it
+/// returns instead of one lock per wake. Wakes from inside a worker turn keep
+/// using the LIFO slot. A nested call joins the open batch.
 pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
-    if !BATCH.get().is_null() {
-        return f();
-    }
-    let mut batch = WakeBatch::new();
-    // Every access goes through this one pointer (the TLS copy included).
-    let b = &raw mut batch;
-    let _close = Close(b, BATCH.replace(b));
+    let _flush = open();
     f()
 }
 
-/// Flushes the open batch (also on unwind) and restores the previous pointer.
-struct Close(*mut WakeBatch, *mut WakeBatch);
-
-impl Drop for Close {
-    fn drop(&mut self) {
-        // SAFETY: the batch outlives this guard (declared before it).
-        unsafe { flush(self.0) };
-        BATCH.set(self.1);
-    }
-}
-
-/// Queue `b`'s tasks on their runtime, leaving `b` empty. Wakes the
-/// scheduler triggers meanwhile (a cancelled task's drop waking another)
-/// bypass the batch.
-///
-/// # Safety
-/// `b` is this thread's open batch.
-unsafe fn flush(b: *mut WakeBatch) {
-    let open = BATCH.replace(ptr::null_mut());
-    // SAFETY: per the contract; with `BATCH` cleared nothing else reaches `b`.
-    let b = unsafe { &mut *b };
-    if let Some(h) = b.handle.take() {
-        let len = std::mem::take(&mut b.len);
-        h.inner
-            .sched
-            .schedule_batch(b.tasks[..len].iter_mut().filter_map(Option::take));
-    }
-    BATCH.set(open);
-}
-
-/// Queue `task` in this thread's open wake batch; returns it if there is none.
-fn defer(handle: &Handle, task: Runnable) -> Option<Runnable> {
-    let b = BATCH.get();
-    if b.is_null() {
+/// Put `task` in this thread's open wake batch; returns it if there is none.
+fn defer(task: Runnable) -> Option<Runnable> {
+    let Some(mut batch) = BATCH.take() else {
         return Some(task);
+    };
+    if batch.first.is_none() {
+        batch.first = Some(task);
+    } else {
+        batch.rest.push(task);
     }
-    loop {
-        {
-            // SAFETY: `b` is this thread's open batch; the borrow ends before `flush`.
-            let batch = unsafe { &mut *b };
-            let other = batch
-                .handle
-                .as_ref()
-                .is_some_and(|h| !Arc::ptr_eq(&h.inner, &handle.inner));
-            if !other && batch.len < WAKE_BATCH {
-                batch.handle.get_or_insert_with(|| handle.clone());
-                batch.tasks[batch.len] = Some(task);
-                batch.len += 1;
-                return None;
-            }
-        }
-        // Full, or another runtime's: make room.
-        // SAFETY: as above.
-        unsafe { flush(b) };
-    }
+    BATCH.set(Some(batch));
+    None
 }
 
 /// The threads waiting on an OS queue (an I/O completion port) that may run
@@ -260,38 +169,7 @@ pub(crate) trait Waiters: WorkerPool + Sync {
 /// still fans out to the async lane. If `f` unwinds, every task is queued
 /// and none runs here.
 #[cfg(windows)]
-pub(crate) fn run_first<R>(waiters: &'static dyn Waiters, f: impl FnOnce() -> R) -> R {
-    if !BATCH.get().is_null() {
-        return f();
-    }
-    let mut batch = WakeBatch::new();
-    let b = &raw mut batch;
-    let close = Close(b, BATCH.replace(b));
-    let out = f();
-    let first = {
-        // SAFETY: the open batch; no other reference to it is live here.
-        let b = unsafe { &mut *b };
-        let task = b.tasks[0].take();
-        // A lone wake moves the batch's handle out: no lane lock, no count.
-        let handle = if b.len == 1 {
-            b.len = 0;
-            b.handle.take()
-        } else {
-            b.handle.clone()
-        };
-        handle.zip(task)
-    };
-    drop(close);
-    if let Some((handle, task)) = first {
-        run_here(waiters, &handle, task);
-    }
-    out
-}
-
-/// Run `task` (of `handle`'s runtime) as a worker turn of `waiters` on this
-/// thread if they admit it; else queue it on its lane.
-#[cfg(windows)]
-fn run_here(waiters: &'static dyn Waiters, handle: &Handle, task: Runnable) {
+pub(crate) fn run_first(waiters: &'static dyn Waiters, f: impl FnOnce()) {
     /// Releases the admission, also on unwind.
     struct Release(&'static dyn Waiters);
     impl Drop for Release {
@@ -299,169 +177,22 @@ fn run_here(waiters: &'static dyn Waiters, handle: &Handle, task: Runnable) {
             self.0.release();
         }
     }
+    let flush = open();
+    f();
+    let batch = flush.as_ref().and_then(|_| close());
+    drop(flush);
+    let Some(Batch { first, rest }) = batch else {
+        return;
+    };
+    if !rest.is_empty() {
+        sched().schedule_batch(None, rest);
+    }
+    let Some(task) = first else { return };
     if !waiters.admit() {
-        return handle.inner.sched.schedule(task);
+        return sched().schedule(task);
     }
     let _release = Release(waiters);
     task::run_turn(task, waiters);
-}
-
-impl Handle {
-    /// Spawn `future` onto this runtime's async lane.
-    pub(crate) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let (task, join) = task::new(future, self.clone());
-        if let Some(task) = self.offer(task) {
-            self.inner.sched.spawn(task);
-        }
-        join
-    }
-
-    /// Run blocking `f` on this runtime's blocking lane.
-    pub(crate) fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        let (task, join) = task::new(Blocking::new(f), self.clone());
-        self.inner.sched.schedule_blocking(task);
-        join
-    }
-
-    /// From a task of this runtime inside a worker turn: the LIFO slot.
-    /// Returns what still needs queueing.
-    fn offer(&self, task: Runnable) -> Option<Runnable> {
-        if entered().is_some_and(|h| Arc::ptr_eq(&h.inner, &self.inner)) {
-            task::offer(task, Arc::as_ptr(&self.inner).cast())
-        } else {
-            Some(task)
-        }
-    }
-
-    pub(crate) fn enter_guard(&self) -> EnterGuard<'_> {
-        EnterGuard {
-            prev: CURRENT.replace(self),
-            _handle: PhantomData,
-        }
-    }
-}
-
-impl Schedule for Handle {
-    fn schedule(&self, task: Runnable) {
-        if let Some(task) = self.offer(task).and_then(|t| defer(self, t)) {
-            self.inner.sched.schedule(task);
-        }
-    }
-
-    fn requeue(&self, task: Runnable) {
-        self.inner.sched.schedule(task);
-    }
-
-    fn budget(&self) -> u32 {
-        POLL_BUDGET
-    }
-
-    fn handle(&self) -> Option<&Handle> {
-        Some(self)
-    }
-
-    fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire)
-    }
-}
-
-impl fmt::Debug for Handle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Handle").finish_non_exhaustive()
-    }
-}
-
-/// Runtime builder. Each knob names the OSes that honour it; OS-only knobs
-/// are `cfg`-gated (GCD sizes its own blocking pool, so Apple targets omit
-/// `blocking_concurrency`).
-#[derive(Debug, Clone)]
-pub struct Builder {
-    #[cfg(not(target_vendor = "apple"))]
-    pub(crate) blocking_concurrency: Option<NonZeroUsize>,
-    pub(crate) worker_ceiling: Option<NonZeroUsize>,
-}
-
-impl Builder {
-    /// OS defaults, lazily started workers.
-    pub fn new() -> Self {
-        Self {
-            #[cfg(not(target_vendor = "apple"))]
-            blocking_concurrency: None,
-            worker_ceiling: None,
-        }
-    }
-
-    /// Max concurrent blocking jobs (Windows, Linux; GCD autoscales).
-    /// Default: 512 on Linux, the OS pool's own limit on Windows.
-    #[cfg(not(target_vendor = "apple"))]
-    #[must_use]
-    pub fn blocking_concurrency(mut self, n: NonZeroUsize) -> Self {
-        self.blocking_concurrency = Some(n);
-        self
-    }
-
-    /// Max async workers (all OSes). Default: the CPUs this process may run
-    /// on (on Linux its affinity mask; a cgroup quota does not lower it). A worker
-    /// blocked inside a task ([`crate::run`], [`Runtime::block_on`]) does not
-    /// count while it waits, so a stand-in can run the tasks it waits for.
-    #[must_use]
-    pub fn worker_ceiling(mut self, n: NonZeroUsize) -> Self {
-        self.worker_ceiling = Some(n);
-        self
-    }
-
-    /// The async lane's worker cap.
-    pub(crate) fn workers(&self) -> usize {
-        self.worker_ceiling
-            .map_or_else(|| cpus().unwrap_or(4), NonZeroUsize::get)
-    }
-
-    /// Start the runtime (no threads start until work arrives).
-    pub fn build(self) -> Runtime {
-        Runtime {
-            handle: self.build_handle(),
-        }
-    }
-
-    fn build_handle(self) -> Handle {
-        Handle {
-            inner: Arc::new(RuntimeInner {
-                closed: AtomicBool::new(false),
-                sched: platform::OsScheduler::new(&self),
-            }),
-        }
-    }
-}
-
-/// The CPUs this process may run on. On Linux one syscall: std's
-/// `available_parallelism` also reads and parses the cgroup files, which is
-/// work (and code) before the first frame.
-fn cpus() -> Option<usize> {
-    #[cfg(target_os = "linux")]
-    {
-        let set = rustix::thread::sched_getaffinity(None).ok()?;
-        usize::try_from(set.count()).ok().filter(|&n| n > 0)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::thread::available_parallelism()
-            .ok()
-            .map(NonZeroUsize::get)
-    }
-}
-
-impl Default for Builder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(all(test, not(loom)))]

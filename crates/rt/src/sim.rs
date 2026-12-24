@@ -300,10 +300,6 @@ impl Schedule for SimSched {
         }
         self.sim.lock().ready.push_back(Ready::Task(task));
     }
-
-    fn is_closed(&self) -> bool {
-        self.sim.closed.load(Ordering::Acquire)
-    }
 }
 
 /// A simulated task's future: traces its polls and leaves the live set when
