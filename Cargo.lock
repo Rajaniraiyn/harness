@@ -762,6 +762,7 @@ dependencies = [
  "libc",
  "llm",
  "memchr",
+ "os",
  "rustix",
 ]
 

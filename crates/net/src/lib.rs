@@ -94,13 +94,12 @@ impl Client {
     }
 
     fn with_options(options: ClientOptions) -> Result<Self, NetError> {
-        let user_agent =
-            match options.user_agent.as_deref() {
-                Some(ua) => Some(HeaderValue::try_from(ua).map_err(|_| {
-                    NetError::Invalid(format!("user agent {}", ua.escape_default()))
-                })?),
-                None => None,
-            };
+        let user_agent = match options.user_agent.as_deref() {
+            Some(ua) => Some(HeaderValue::try_from(ua).map_err(|_| {
+                NetError::Invalid(format!("user agent {}", crate::util::Plain(ua)))
+            })?),
+            None => None,
+        };
         let transport = options
             .transport
             .map_or_else(platform::open, |custom| custom.0);

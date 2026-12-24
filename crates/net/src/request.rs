@@ -64,7 +64,7 @@ impl Request {
     {
         let name = name.as_ref();
         let name = HeaderName::try_from(name)
-            .map_err(|_| NetError::Invalid(format!("header name {}", name.escape_default())))?;
+            .map_err(|_| NetError::Invalid(format!("header name {}", crate::util::Plain(name))))?;
         let mut value = HeaderValue::try_from(value)
             .map_err(|_| NetError::Invalid(format!("header value for {name}")))?;
         if crate::policy::CREDENTIAL_HEADERS.contains(&name) {

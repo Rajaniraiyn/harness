@@ -28,7 +28,7 @@ fn list(dir: &Path) -> io::Result<impl Iterator<Item = (String, fs::DirEntry)> +
 }
 
 fn busy() -> io::Error {
-    io::Error::new(ErrorKind::ResourceBusy, "the session is open elsewhere")
+    ::os::error(ErrorKind::ResourceBusy, "the session is open elsewhere")
 }
 
 impl Disk for Os {
@@ -146,7 +146,7 @@ mod sys {
             return Ok(());
         }
         let why = format!("{} is open to others", dir.display());
-        Err(io::Error::new(ErrorKind::PermissionDenied, why))
+        Err(::os::error(ErrorKind::PermissionDenied, why))
     }
 
     pub(super) fn explain(e: io::Error) -> io::Error {

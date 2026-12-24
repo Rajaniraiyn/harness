@@ -261,3 +261,12 @@ mod tests {
         std::fs::remove_dir_all(&top).expect("cleaned up");
     }
 }
+
+/// What Microsoft's runtime calls at the end to free the names of C++ types
+/// that somebody asked for. Nobody can in here, but its own version would
+/// come with all that spells such names: 4 KB.
+#[cfg(all(windows, target_feature = "crt-static"))]
+// SAFETY: the runtime's name and signature (a list it owns; empty, for only
+// `type_info::name` adds to it).
+#[unsafe(no_mangle)]
+extern "C" fn __std_type_info_destroy_list(_names: *mut std::ffi::c_void) {}

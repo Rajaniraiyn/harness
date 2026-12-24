@@ -59,7 +59,9 @@ impl Core {
         core.ask(&Ask::Open { open });
         loop {
             match core.next().await? {
-                Tell::Note { text, failed: true } => return Err(io::Error::other(text)),
+                Tell::Note { text, failed: true } => {
+                    return Err(os::error(io::ErrorKind::Other, text));
+                }
                 Tell::Opened { note, .. } => core.note = note,
                 Tell::Model { .. } => return Ok(core),
                 _ => {}
@@ -81,7 +83,8 @@ impl Core {
     /// sends what was asked.
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Tell>> {
         let lost = || {
-            io::Error::other(
+            os::error(
+                io::ErrorKind::Other,
                 "the background process is gone: /resume in a new one goes on with the session",
             )
         };
