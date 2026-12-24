@@ -68,7 +68,7 @@ target without an OS, where no dependency could bring them back.
 | a provider with a known protocol | a `llm::Provider` value (URL, key) | |
 | a vendor users have a key for | a row in `VENDORS` (`src/config.rs`), and its name in `fnox.toml` | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
-| a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs, and later what the model has to hear (`poll_news`) |
+| a tool, an MCP server | an `agent::Tool` in `hub::Setup::tools`: a type for its input, which derives its schema, and a function (`agent::begin`) | it shows output while it runs, and with its answer; the model gets the answer, and later what else it has to hear (`poll_news`) |
 | a `/` command | a row in `hub::command::COMMANDS` and its arm in `session::command` | every front end has it, in its menu and its help |
 | a new model | `mise run models` | window, efforts and prices follow; the provider's own list needs nothing |
 | a server with prices of its own | its host in `llm`'s `catalog::HOSTS`, its name in `compile::SERVERS`, then the same | |
@@ -90,7 +90,8 @@ to 1 MB more for people to look at. In debug builds and the simulator the file
 is read again after every write and must be what the model sees. Should the
 disk fail, the conversation goes on unsaved and says so.
 
-**An agent is a conversation inside a tool call** (`hub::sub`): a `Chat` like
+**An agent is a conversation inside a tool call** (`hub::sub`, a tool like
+any other: each is told which agent calls it): a `Chat` like
 any other, fresh or a fork of the one that asked, whose events are the call's
 output and whose last reply is its result. It has no agents of its own, and
 dropping the call ends it.
@@ -225,7 +226,8 @@ on as many threads as there is work for, and what blocks has threads of its own.
   more, all of it is in a file from then on (up to 64 MB), which the answer
   names. Files older than a week go when a new one is made.
 * A command that outlasts its timeout is answered with what there is so far and
-  goes on in the background: at most 8 of a session, each with two sleeping
+  goes on in the background, which is one step, so the model knows of every
+  one there: at most 8 of a session, each with two sleeping
   threads and 32 KB. Its output is always read, so it never blocks on a full
   pipe. How it ended comes from `Tool::poll_news`.
 * It belongs to the `Shell` value, so to the session. On Unix a small `sh` waits

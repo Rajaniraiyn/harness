@@ -6,19 +6,17 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 
-use agent::{Agent, Progress, Ready, Running, Tool};
+use agent::{Agent, Progress, Running, Tool};
 use json::{Decode, Schema};
 use llm::ToolResult;
 use proto::{Event, Usage};
 
 use crate::chat::{Chat, sum};
 
-/// What the model calls it.
-pub(crate) const NAME: &str = "agent";
 /// How many may be at work for one conversation.
 const MOST: usize = 8;
 /// What one hears that wants some of its own.
-pub(crate) const NONE: &str = "an agent has none of its own: do it yourself";
+const NONE: &str = "an agent has none of its own: do it yourself";
 /// What a fork reads as the result of the call that made it.
 const FORKED: &str = "(This went to a copy of you.)";
 /// Ahead of a fork's task.
@@ -39,55 +37,54 @@ struct Input {
     fork: Option<bool>,
 }
 
-/// What the model is told of it.
-pub(crate) fn spec() -> llm::Tool {
-    llm::Tool {
-        name: Cow::Borrowed(NAME),
-        description: Cow::Borrowed(
-            "Have another agent do a task and report. Its steps stay out of this conversation: \
-             good for wide searches, reviews with a fresh eye, and separate tasks side by side \
-             (in one reply). All work in the same directory: never let two change the same files.",
-        ),
-        schema: Cow::Borrowed(Input::SCHEMA),
-    }
+/// The tool. A conversation has one, and so do its subagents (whose
+/// instructions are its own), for whom it does nothing.
+pub(crate) struct Agents {
+    pub(crate) client: net::Client,
+    pub(crate) tools: Option<Tools>,
+    /// What they took in this turn. (Each has a copy, and so have the tool
+    /// and the conversation.)
+    pub(crate) spent: Arc<Mutex<Usage>>,
 }
 
-/// What a call asks for, for the user.
-pub(crate) fn title(input: &str) -> String {
-    let task = json::decode::<Input>(input).map_or_else(|_| input.to_owned(), |i| i.task);
-    let line = task.trim().lines().next().unwrap_or_default();
-    format!("agent: {line}")
-}
-
-/// Start one for `parent`, which pays into `spent`.
-pub(crate) fn start(
-    input: &str,
-    parent: &Agent,
-    client: &net::Client,
-    tools: &Tools,
-    spent: &Arc<Mutex<Usage>>,
-) -> Box<dyn Running + Send> {
-    let begun = || {
-        let input = json::decode::<Input>(input).map_err(|e| format!("bad input: {e}"))?;
-        // (Each has a copy, and so has the conversation.)
-        if Arc::strong_count(spent) > MOST {
-            return Err(format!("{MOST} agents are at work already"));
-        }
-        let (agent, task) = if input.fork == Some(true) {
-            (parent.fork(FORKED), format!("{COPY} {}", input.task))
-        } else {
-            (parent.anew(), input.task)
+impl Tool for Agents {
+    fn spec(&self) -> &llm::Tool {
+        const SPEC: &llm::Tool = &llm::Tool {
+            name: Cow::Borrowed("agent"),
+            description: Cow::Borrowed(
+                "Have another agent do a task and report. Its steps stay out of this conversation: \
+                 good for wide searches, reviews with a fresh eye, and separate tasks side by side \
+                 (in one reply). All work in the same directory: never let two change the same files.",
+            ),
+            schema: Cow::Borrowed(Input::SCHEMA),
         };
-        let mut chat = Chat::sub(agent, client.clone(), tools()?);
-        chat.start([&*task, REPORT].into_iter(), true);
-        Ok(Sub {
-            chat,
-            spent: Arc::clone(spent),
+        SPEC
+    }
+
+    fn title(&self, input: &str) -> String {
+        let task = agent::about(input, |i: Input| i.task);
+        let line = task.trim().lines().next().unwrap_or_default();
+        format!("agent: {line}")
+    }
+
+    fn start(&self, input: &str, parent: &Agent) -> Box<dyn Running + Send> {
+        agent::begin(input, |input: Input| {
+            let tools = self.tools.as_ref().ok_or(NONE)?;
+            if Arc::strong_count(&self.spent) >= MOST + 2 {
+                return Err(format!("{MOST} agents are at work already"));
+            }
+            let (agent, task) = if input.fork == Some(true) {
+                (parent.fork(FORKED), format!("{COPY} {}", input.task))
+            } else {
+                (parent.anew(), input.task)
+            };
+            let mut chat = Chat::sub(agent, self.client.clone(), tools()?);
+            chat.start([&*task, REPORT].into_iter(), true);
+            Ok(Sub {
+                chat,
+                spent: Arc::clone(&self.spent),
+            })
         })
-    };
-    match begun() {
-        Ok(sub) => Box::new(sub),
-        Err(why) => Box::new(Ready::new(ToolResult::error(why))),
     }
 }
 
@@ -117,7 +114,7 @@ impl Running for Sub {
                             ToolResult::error(format!("[{why}]\n{report}"))
                         }
                     };
-                    return Poll::Ready(Progress::Done(result));
+                    return Poll::Ready(Progress::Done(result, String::new()));
                 }
                 _ => continue,
             };

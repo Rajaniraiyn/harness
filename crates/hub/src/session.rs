@@ -682,7 +682,9 @@ impl Session {
                 let past = Past {
                     open: Arc::clone(&self.open),
                     title: self.shared.title(self.id),
-                    chat: self.chat.fork(setup.tools),
+                    chat: self
+                        .chat
+                        .fork(crate::converse(&self.shared, &self.open, setup)),
                     log: self.log.clone(),
                     from: Some(self.id),
                 };

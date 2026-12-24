@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use agent::{Progress, Ready, Running, Tool};
+use agent::{Agent, Progress, Running, Tool};
 use llm::ToolResult;
 
 use crate::rng::Rng;
@@ -142,20 +142,17 @@ impl Tool for SimTool {
         SPEC
     }
 
-    fn start(&self, input: &str) -> Box<dyn Running + Send> {
-        match json::decode::<Input>(input) {
-            Ok(input) => {
-                self.log.tool_started(&input.id);
-                Box::new(Run {
-                    out: input.output(),
-                    input,
-                    at: 0,
-                    sleep: None,
-                    log: self.log.clone(),
-                })
-            }
-            Err(e) => Box::new(Ready::new(ToolResult::error(format!("{e:?}")))),
-        }
+    fn start(&self, input: &str, _: &Agent) -> Box<dyn Running + Send> {
+        agent::begin(input, |input: Input| {
+            self.log.tool_started(&input.id);
+            Ok(Run {
+                out: input.output(),
+                input,
+                at: 0,
+                sleep: None,
+                log: self.log.clone(),
+            })
+        })
     }
 
     fn title(&self, input: &str) -> String {
@@ -183,7 +180,7 @@ impl Running for Run {
             } else {
                 ToolResult::ok
             };
-            Progress::Done(result(self.input.answer()))
+            Progress::Done(result(self.input.answer()), String::new())
         } else {
             let to = (self.at + self.input.piece as usize).min(self.out.len());
             let piece = self.out[self.at..to].to_owned();

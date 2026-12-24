@@ -8,15 +8,11 @@ use std::time::Duration;
 use agent::{Agent, Host, Response, Running, Tool};
 use llm::{Call, Error, Request, ToolResult};
 
-use crate::sub;
-
 /// The network and the tools, as an agent sees them.
 pub(crate) struct World {
     pub(crate) client: net::Client,
     pub(crate) tools: Vec<Box<dyn Tool>>,
-    /// What a subagent has; it has none of its own.
-    pub(crate) subs: Option<sub::Tools>,
-    /// What those took in this turn.
+    /// What subagents took in this turn.
     pub(crate) spent: Arc<Mutex<proto::Usage>>,
     /// When the last request went out that the provider still has in its
     /// cache.
@@ -74,14 +70,8 @@ impl Host for World {
     }
 
     fn call(&mut self, call: Call<'_>, parent: &Agent) -> Self::Tool {
-        if call.name == sub::NAME {
-            let Some(tools) = &self.subs else {
-                return Box::new(agent::Ready::new(ToolResult::error(sub::NONE)));
-            };
-            return sub::start(call.input, parent, &self.client, tools, &self.spent);
-        }
         match self.tool(call.name) {
-            Some(tool) => tool.start(call.input),
+            Some(tool) => tool.start(call.input, parent),
             None => Box::new(agent::Ready::new(ToolResult::error("no such tool"))),
         }
     }

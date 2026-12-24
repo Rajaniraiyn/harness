@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use agent::{Progress, Running, Tool};
+use agent::{Agent, Progress, Running, Tool};
 use llm::testing::{self, Asked, Script};
 use llm::{Provider, ToolResult};
 use net::transport::{ChunkSender, Head, Prepared, Transport};
@@ -151,7 +151,7 @@ impl Tool for Count {
         SPEC
     }
 
-    fn start(&self, input: &str) -> Box<dyn Running + Send> {
+    fn start(&self, input: &str, _: &Agent) -> Box<dyn Running + Send> {
         #[derive(json::Decode)]
         struct Input {
             to: u64,
@@ -181,11 +181,12 @@ impl Tool for Count {
 impl Running for Counting {
     fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Progress> {
         if self.0 == self.1 {
-            return Poll::Ready(Progress::Done(if self.1 == 0 {
+            let result = if self.1 == 0 {
                 ToolResult::error("nothing to count")
             } else {
                 ToolResult::ok(format!("counted to {}", self.1))
-            }));
+            };
+            return Poll::Ready(Progress::Done(result, String::new()));
         }
         let sleep = self.2.get_or_insert_with(|| rt::sleep(10 * MS));
         std::task::ready!(std::pin::Pin::new(sleep).poll(cx));

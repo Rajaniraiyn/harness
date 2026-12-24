@@ -16,7 +16,7 @@ pure (no OS, no clock, #![forbid(unsafe_code)]; `no_std`, but for os and proto)
   json ── codecs and schemas by `json-derive`                       (dep: json-derive)
   sse ─── bytes → events                                            (dep: memchr)
   llm ─── universal messages ⇄ each provider's protocol            (dep: json, sse)
-  agent ─ conversation, retries, tools; `Turn` drives it on a `Host`  (dep: llm)
+  agent ─ conversation, retries, tools; `Turn` drives it on a `Host`  (dep: llm, json)
   os ──── capability traits: Terminal, Fs, Env, Conn, Listener     (dep: vt)
   proto ─ front end ⇄ hub: `Ask`, `Tell`, `Event`, `Link`          (dep: os)
 async glue (no OS calls of its own; time and tasks via rt)
@@ -30,7 +30,7 @@ OS shell (may use unsafe + OS APIs; own clippy.toml)
   store ─ sessions on disk, append-only JSON lines               (dep: json)
   sim ─── deterministic world + `dst` seed runner                  (dep: everything)
 bin
-  harness (src/) ─ environment → Config, the shell tool, real capabilities
+  harness (src/) ─ environment → Config, the tools, real capabilities
 ```
 
 Time in pure crates is `core::time::Duration` since a caller-chosen epoch.

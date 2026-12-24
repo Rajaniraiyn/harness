@@ -94,7 +94,7 @@ struct Work(u8, String);
 impl Running for Work {
     fn poll_progress(&mut self, _: &mut Context<'_>) -> Poll<Progress> {
         if self.0 == 0 {
-            return Poll::Ready(Progress::Done(ToolResult::ok(&*self.1)));
+            return Poll::Ready(Progress::Done(ToolResult::ok(&*self.1), String::new()));
         }
         self.0 -= 1;
         if self.0.is_multiple_of(2) {
