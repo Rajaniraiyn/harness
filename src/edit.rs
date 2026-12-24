@@ -71,6 +71,11 @@ impl Tool for Edit {
     /// order, and a file takes a few milliseconds.
     fn start(&self, input: &str, _: &Agent) -> Box<dyn Running + Send> {
         agent::begin(input, |input: Input| {
+            // (Else there would be a directory of that name, and somebody who
+            // removes it with a shell.)
+            if Path::new(&input.path).starts_with("~") {
+                return Err("`~` is for the shell only: give the whole path".to_owned());
+            }
             let place = self.0.as_ref().map_or(Path::new(""), |p| Path::new(&p.cwd));
             let (said, diff) = edit(&place.join(&input.path), &input.edits)?;
             Ok(Ready::shown(ToolResult::ok(said), diff))
@@ -100,7 +105,7 @@ fn edit(path: &Path, changes: &[Change]) -> Result<(String, String), String> {
     let changes = find(&flat, changes)?;
     let like = there.as_ref().map(|(meta, _)| meta);
     let written = write(&path, &made(text, &changes), like);
-    written.map_err(|e| format!("could not write it, nothing changed: {e}"))?;
+    written.map_err(|e| format!("could not write it: {e}"))?;
     let said = match changes.len() {
         _ if there.is_none() => "created".to_owned(),
         1 => "done".to_owned(),
@@ -418,7 +423,8 @@ fn write(path: &Path, text: &str, like: Option<&Metadata>) -> io::Result<()> {
         }
         std::fs::rename(&next, path)
     })();
-    if written.is_err() {
+    // (It is the only copy if the other is gone: see `replace`.)
+    if written.is_err() && (like.is_none() || path.exists()) {
         let _ = std::fs::remove_file(&next);
     }
     written
@@ -429,14 +435,15 @@ fn write(path: &Path, text: &str, like: Option<&Metadata>) -> io::Result<()> {
 #[cfg(windows)]
 fn replace(path: &Path, next: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2;
     use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
     let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let (path, next, nothing) = (wide(path), wide(next), std::ptr::null());
+    let (old, new, nothing) = (wide(path), wide(next), std::ptr::null());
     // SAFETY: both end with a zero.
     let done = unsafe {
         ReplaceFileW(
-            path.as_ptr(),
-            next.as_ptr(),
+            old.as_ptr(),
+            new.as_ptr(),
             nothing,
             REPLACEFILE_IGNORE_MERGE_ERRORS,
             nothing.cast(),
@@ -444,7 +451,15 @@ fn replace(path: &Path, next: &Path) -> io::Result<()> {
         )
     };
     if done == 0 {
-        return Err(io::Error::last_os_error());
+        let why = io::Error::last_os_error();
+        // It can fail halfway: the old file is gone, the new one has yet to
+        // get its name.
+        if why.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.cast_signed()) {
+            return std::fs::rename(next, path).map_err(|e| {
+                io::Error::other(format!("{e}; all of the new text is in {}", next.display()))
+            });
+        }
+        return Err(why);
     }
     Ok(())
 }

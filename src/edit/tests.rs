@@ -212,6 +212,10 @@ fn a_file_is_changed_or_made() {
     assert_eq!(read(&dir.0.join("b/empty")), "");
     let (_, none) = run(&make.replace("\"\"", "\"a\"").replace("d.txt", "e.txt"));
     assert!(none.is_error && !dir.0.join("b/c/e.txt").exists());
+    // No directory called `~`.
+    let home = r#"{"path":"~/x.txt","edits":[{"old":"","new":"x"}]}"#;
+    assert!(run(home).1.is_error);
+    dir.has(&["a.txt", "b"]);
     // Out of the directory, as in the shell.
     let up = r#"{"path":"../a.txt","edits":[{"old":"one","new":"1"}]}"#;
     let inner = Edit(Some(Arc::new(proto::Open {
