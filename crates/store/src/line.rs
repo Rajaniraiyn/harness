@@ -197,42 +197,43 @@ pub(crate) fn write(
     w.finish()
 }
 
-/// Members of every kind.
-#[derive(Decode)]
-struct Line<'a> {
-    #[json(name = "type")]
-    kind: Cow<'a, str>,
-    id: u64,
-    parent: Option<u64>,
-    #[json(default)]
-    at: u64,
-    message: Option<Raw<'a>>,
-    setup: Option<Raw<'a>>,
-    title: Option<Cow<'a, str>>,
-    model: Option<Cow<'a, str>>,
-    effort: Option<Cow<'a, str>>,
-}
-
 /// The entry in `line`, if it is whole.
 pub(crate) fn read(line: &[u8]) -> Option<Entry<'_>> {
-    let line: Line<'_> = json::decode(str::from_utf8(line).ok()?).ok()?;
-    let body = match &*line.kind {
-        "message" => line.message.map(Body::Message),
-        "summary" => line.message.map(Body::Summary),
-        "setup" => line.setup.map(Body::Setup),
+    // (Not derived: that would pass over a message, which is nearly all there
+    // is, once more.)
+    const NAMES: [&str; 9] = [
+        "type", "id", "parent", "at", "effort", "message", "setup", "title", "model",
+    ];
+    let mut r = Reader::new(str::from_utf8(line).ok()?);
+    let (mut kind, mut id, mut parent, mut at) = (None, None, None, None);
+    let (mut raw, mut text, mut effort) = (None::<Raw<'_>>, None, None);
+    r.open(b'{').ok()?;
+    while let Some(name) = r.field(&NAMES).ok()? {
+        match name {
+            0 => kind = Some(r.string().ok()?),
+            1 => id = Some(u64::decode(&mut r).ok()?),
+            2 => parent = Option::decode(&mut r).ok()?,
+            3 => at = Option::decode(&mut r).ok()?,
+            4 => effort = Option::decode(&mut r).ok()?,
+            5 | 6 => raw = Option::decode(&mut r).ok()?,
+            _ => text = Option::decode(&mut r).ok()?,
+        }
+    }
+    r.end().ok()?;
+    let body = match &*kind? {
+        "message" => raw.map(Body::Message),
+        "summary" => raw.map(Body::Summary),
+        "setup" => raw.map(Body::Setup),
         "turn" => Some(Body::Turn),
         "head" => Some(Body::Head),
-        "title" => line.title.map(Body::Title),
-        "model" => line.model.map(|model| Body::Model {
-            model,
-            effort: line.effort,
-        }),
+        "title" => text.map(Body::Title),
+        "model" => text.map(|model| Body::Model { model, effort }),
         _ => None,
     };
     Some(Entry {
-        id: line.id,
-        parent: line.parent,
-        at: Duration::from_millis(line.at),
+        id: id?,
+        parent,
+        at: Duration::from_millis(at.unwrap_or(0)),
         body,
     })
 }
