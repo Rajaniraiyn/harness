@@ -49,11 +49,6 @@ pub(crate) fn pack(body: &[u8], encoding: &str) -> Option<Vec<u8>> {
 #[path = "apple/map.rs"]
 mod apple_map;
 
-/// The WinHTTP backend's pure logic, tested on every host.
-#[cfg(all(test, not(windows)))]
-#[path = "windows/logic.rs"]
-mod winlogic;
-
 /// The platform transport (lazy: no thread, session or handle until the
 /// first request, which also reports a missing stack).
 pub(crate) fn open() -> Arc<dyn Transport> {

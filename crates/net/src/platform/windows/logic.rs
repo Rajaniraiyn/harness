@@ -1,104 +1,56 @@
 //! The `WinHTTP` backend's pure decisions: error mapping, TLS failure
 //! reasons, the QUIC handshake budget, the data-cost
 //! reading of a connectivity hint, read sizing, the close gate's state word
-//! and the HTTP/3 dial gate. No OS calls and no `windows-sys` here, so the
-//! file compiles (and its tests run) on every target: the platform module
-//! includes it as `#[cfg(all(test, not(windows)))] #[path = "windows/logic.rs"]`.
-//! The `WinHTTP` numbers below are `winhttp.h`'s; `ffi.rs` asserts them
-//! against `windows-sys` at compile time.
+//! and the HTTP/3 dial gate. No OS calls here.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::url::Url;
+use windows_sys::Win32::Networking::WinHttp as wh;
 
 use crate::error::{NetError, TimeoutPhase};
 use crate::policy;
-
-// —— winhttp.h numbers ——
-
-/// `ERROR_WINHTTP_TIMEOUT`.
-pub(super) const E_TIMEOUT: u32 = 12_002;
-/// `ERROR_WINHTTP_INVALID_URL`.
-pub(super) const E_INVALID_URL: u32 = 12_005;
-/// `ERROR_WINHTTP_UNRECOGNIZED_SCHEME`.
-pub(super) const E_UNRECOGNIZED_SCHEME: u32 = 12_006;
-/// `ERROR_WINHTTP_NAME_NOT_RESOLVED`.
-pub(super) const E_NAME_NOT_RESOLVED: u32 = 12_007;
-/// `ERROR_WINHTTP_OPERATION_CANCELLED`.
-pub(super) const E_OPERATION_CANCELLED: u32 = 12_017;
-/// `ERROR_WINHTTP_CANNOT_CONNECT`.
-pub(super) const E_CANNOT_CONNECT: u32 = 12_029;
-/// `ERROR_WINHTTP_CONNECTION_ERROR`.
-pub(super) const E_CONNECTION_ERROR: u32 = 12_030;
-/// `ERROR_WINHTTP_SECURE_CERT_DATE_INVALID`.
-pub(super) const E_SECURE_CERT_DATE_INVALID: u32 = 12_037;
-/// `ERROR_WINHTTP_SECURE_CERT_CN_INVALID`.
-pub(super) const E_SECURE_CERT_CN_INVALID: u32 = 12_038;
-/// `ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED`.
-pub(super) const E_CLIENT_AUTH_CERT_NEEDED: u32 = 12_044;
-/// `ERROR_WINHTTP_SECURE_INVALID_CA`.
-pub(super) const E_SECURE_INVALID_CA: u32 = 12_045;
-/// `ERROR_WINHTTP_SECURE_CERT_REV_FAILED`.
-pub(super) const E_SECURE_CERT_REV_FAILED: u32 = 12_057;
-/// `ERROR_WINHTTP_INVALID_SERVER_RESPONSE`.
-pub(super) const E_INVALID_SERVER_RESPONSE: u32 = 12_152;
-/// `ERROR_WINHTTP_REDIRECT_FAILED`.
-pub(super) const E_REDIRECT_FAILED: u32 = 12_156;
-/// `ERROR_WINHTTP_SECURE_CHANNEL_ERROR`.
-pub(super) const E_SECURE_CHANNEL_ERROR: u32 = 12_157;
-/// `ERROR_WINHTTP_SECURE_INVALID_CERT`.
-pub(super) const E_SECURE_INVALID_CERT: u32 = 12_169;
-/// `ERROR_WINHTTP_SECURE_CERT_REVOKED`.
-pub(super) const E_SECURE_CERT_REVOKED: u32 = 12_170;
-/// `ERROR_WINHTTP_SECURE_FAILURE`.
-pub(super) const E_SECURE_FAILURE: u32 = 12_175;
-/// `ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE`.
-pub(super) const E_SECURE_CERT_WRONG_USAGE: u32 = 12_179;
-/// `ERROR_WINHTTP_HEADER_COUNT_EXCEEDED`.
-pub(super) const E_HEADER_COUNT_EXCEEDED: u32 = 12_181;
-/// `ERROR_WINHTTP_HEADER_SIZE_OVERFLOW`.
-pub(super) const E_HEADER_SIZE_OVERFLOW: u32 = 12_182;
-/// `ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW`.
-pub(super) const E_CHUNKED_HEADER_SIZE_OVERFLOW: u32 = 12_183;
-/// `ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW`.
-pub(super) const E_RESPONSE_DRAIN_OVERFLOW: u32 = 12_184;
-/// `ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED_PROXY`.
-pub(super) const E_CLIENT_AUTH_CERT_NEEDED_PROXY: u32 = 12_187;
-/// `ERROR_WINHTTP_SECURE_FAILURE_PROXY`.
-pub(super) const E_SECURE_FAILURE_PROXY: u32 = 12_188;
+use crate::url::Url;
 
 /// `WinHTTP`'s own error range (`WINHTTP_ERROR_BASE` … `WINHTTP_ERROR_LAST`).
 const WINHTTP_ERRORS: std::ops::RangeInclusive<u32> = 12_000..=12_200;
 
-/// `API_RECEIVE_RESPONSE` … `API_SEND_REQUEST` (`WINHTTP_ASYNC_RESULT::dwResult`).
-pub(super) const API_RECEIVE_RESPONSE: u32 = 1;
-/// `API_QUERY_DATA_AVAILABLE`.
-pub(super) const API_QUERY_DATA_AVAILABLE: u32 = 2;
-/// `API_READ_DATA`.
-pub(super) const API_READ_DATA: u32 = 3;
-/// `API_WRITE_DATA`.
-pub(super) const API_WRITE_DATA: u32 = 4;
-/// `API_SEND_REQUEST`.
-pub(super) const API_SEND_REQUEST: u32 = 5;
-
-/// `WINHTTP_PROTOCOL_FLAG_HTTP2`.
-pub(super) const PROTOCOL_HTTP2: u32 = 0x1;
-/// `WINHTTP_PROTOCOL_FLAG_HTTP3`.
-pub(super) const PROTOCOL_HTTP3: u32 = 0x2;
-
 /// `WINHTTP_CALLBACK_STATUS_FLAG_*` of a `SECURE_FAILURE`, with the reason
 /// each one reports (in this order).
 pub(super) const SECURE_FAILURE_REASONS: [(u32, &str); 8] = [
-    (0x1, "revocation check failed"),
-    (0x2, "invalid certificate"),
-    (0x4, "certificate revoked"),
-    (0x8, "untrusted certificate authority"),
-    (0x10, "certificate name mismatch"),
-    (0x20, "certificate expired or not yet valid"),
-    (0x40, "certificate not valid for server auth"),
-    (0x8000_0000, "secure channel error"),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED,
+        "revocation check failed",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT,
+        "invalid certificate",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED,
+        "certificate revoked",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA,
+        "untrusted certificate authority",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID,
+        "certificate name mismatch",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID,
+        "certificate expired or not yet valid",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE,
+        "certificate not valid for server auth",
+    ),
+    (
+        wh::WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR,
+        "secure channel error",
+    ),
 ];
 
 // —— errors ——
@@ -107,37 +59,40 @@ pub(super) const SECURE_FAILURE_REASONS: [(u32, &str); 8] = [
 /// (and decides the timeout phase: see [`timeout_phase`]).
 pub(super) fn map_error(api: &'static str, code: u32) -> NetError {
     match code {
-        E_TIMEOUT => NetError::timeout(timeout_phase(api)),
-        E_OPERATION_CANCELLED => NetError::Cancelled,
-        E_NAME_NOT_RESOLVED => NetError::Dns(format!("{api}: host name not resolved")),
-        E_CANNOT_CONNECT | E_CONNECTION_ERROR => {
+        wh::ERROR_WINHTTP_TIMEOUT => NetError::timeout(timeout_phase(api)),
+        wh::ERROR_WINHTTP_OPERATION_CANCELLED => NetError::Cancelled,
+        wh::ERROR_WINHTTP_NAME_NOT_RESOLVED => {
+            NetError::Dns(format!("{api}: host name not resolved"))
+        }
+        wh::ERROR_WINHTTP_CANNOT_CONNECT | wh::ERROR_WINHTTP_CONNECTION_ERROR => {
             NetError::Connect(format!("{api}: connection failed (WinHTTP {code})"))
         }
-        E_SECURE_FAILURE
-        | E_SECURE_FAILURE_PROXY
-        | E_SECURE_CHANNEL_ERROR
-        | E_SECURE_INVALID_CA
-        | E_SECURE_INVALID_CERT
-        | E_SECURE_CERT_CN_INVALID
-        | E_SECURE_CERT_DATE_INVALID
-        | E_SECURE_CERT_REVOKED
-        | E_SECURE_CERT_REV_FAILED
-        | E_SECURE_CERT_WRONG_USAGE => {
+        wh::ERROR_WINHTTP_SECURE_FAILURE
+        | wh::ERROR_WINHTTP_SECURE_FAILURE_PROXY
+        | wh::ERROR_WINHTTP_SECURE_CHANNEL_ERROR
+        | wh::ERROR_WINHTTP_SECURE_INVALID_CA
+        | wh::ERROR_WINHTTP_SECURE_INVALID_CERT
+        | wh::ERROR_WINHTTP_SECURE_CERT_CN_INVALID
+        | wh::ERROR_WINHTTP_SECURE_CERT_DATE_INVALID
+        | wh::ERROR_WINHTTP_SECURE_CERT_REVOKED
+        | wh::ERROR_WINHTTP_SECURE_CERT_REV_FAILED
+        | wh::ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE => {
             NetError::Tls(format!("{api}: TLS failure (WinHTTP {code})"))
         }
-        E_CLIENT_AUTH_CERT_NEEDED | E_CLIENT_AUTH_CERT_NEEDED_PROXY => {
+        wh::ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED
+        | wh::ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED_PROXY => {
             NetError::Tls(format!("{api}: server requires a client certificate"))
         }
-        E_INVALID_URL | E_UNRECOGNIZED_SCHEME => {
+        wh::ERROR_WINHTTP_INVALID_URL | wh::ERROR_WINHTTP_UNRECOGNIZED_SCHEME => {
             NetError::Invalid(format!("{api}: invalid URL (WinHTTP {code})"))
         }
         // The automatic redirect limit ran out (or a hop broke the policy).
-        E_REDIRECT_FAILED => NetError::TooManyRedirects,
-        E_INVALID_SERVER_RESPONSE
-        | E_HEADER_SIZE_OVERFLOW
-        | E_HEADER_COUNT_EXCEEDED
-        | E_CHUNKED_HEADER_SIZE_OVERFLOW
-        | E_RESPONSE_DRAIN_OVERFLOW => {
+        wh::ERROR_WINHTTP_REDIRECT_FAILED => NetError::TooManyRedirects,
+        wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+        | wh::ERROR_WINHTTP_HEADER_SIZE_OVERFLOW
+        | wh::ERROR_WINHTTP_HEADER_COUNT_EXCEEDED
+        | wh::ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW
+        | wh::ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW => {
             NetError::Protocol(format!("{api}: bad server response (WinHTTP {code})"))
         }
         c if WINHTTP_ERRORS.contains(&c) => NetError::backend("WinHTTP", i64::from(c), api),
@@ -160,31 +115,24 @@ fn timeout_phase(api: &str) -> TimeoutPhase {
 /// The API an async failure names (`WINHTTP_ASYNC_RESULT::dwResult`).
 pub(super) fn api_name(id: u32) -> &'static str {
     match id {
-        API_RECEIVE_RESPONSE => "WinHttpReceiveResponse",
-        API_QUERY_DATA_AVAILABLE => "WinHttpQueryDataAvailable",
-        API_READ_DATA => "WinHttpReadData",
-        API_WRITE_DATA => "WinHttpWriteData",
-        API_SEND_REQUEST => "WinHttpSendRequest",
+        wh::API_RECEIVE_RESPONSE => "WinHttpReceiveResponse",
+        wh::API_QUERY_DATA_AVAILABLE => "WinHttpQueryDataAvailable",
+        wh::API_READ_DATA => "WinHttpReadData",
+        wh::API_WRITE_DATA => "WinHttpWriteData",
+        wh::API_SEND_REQUEST => "WinHttpSendRequest",
         _ => "WinHTTP request",
     }
 }
 
 /// A `SECURE_FAILURE`'s flags → [`NetError::Tls`] naming every reason.
 pub(super) fn secure_failure_flags(flags: u32) -> NetError {
-    let mut msg = String::new();
-    for (_, why) in SECURE_FAILURE_REASONS
-        .iter()
-        .filter(|(bit, _)| flags & bit != 0)
-    {
-        if !msg.is_empty() {
-            msg.push_str(", ");
-        }
-        msg.push_str(why);
-    }
-    if msg.is_empty() {
-        msg = format!("secure failure (flags {flags:#x})");
-    }
-    NetError::Tls(msg)
+    let why = SECURE_FAILURE_REASONS.iter();
+    let why: Vec<&str> = why.filter(|r| flags & r.0 != 0).map(|r| r.1).collect();
+    NetError::Tls(if why.is_empty() {
+        format!("secure failure (flags {flags:#x})")
+    } else {
+        why.join(", ")
+    })
 }
 
 /// How a connection closed or reset before the response head shows
@@ -194,7 +142,9 @@ pub(super) fn secure_failure_flags(flags: u32) -> NetError {
 pub(super) const fn lost_before_response(code: u32) -> bool {
     matches!(
         code,
-        E_CONNECTION_ERROR | E_INVALID_SERVER_RESPONSE | E_OPERATION_CANCELLED
+        wh::ERROR_WINHTTP_CONNECTION_ERROR
+            | wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+            | wh::ERROR_WINHTTP_OPERATION_CANCELLED
     )
 }
 
@@ -203,7 +153,6 @@ pub(super) const fn lost_before_response(code: u32) -> bool {
 /// How long one QUIC handshake may take before a request falls back to
 /// TCP (a round trip and a retransmit or two). `WinHTTP` keeps no memory of
 /// a failed one; the Alt-Svc penalty bounds that to once per penalty.
-#[cfg_attr(not(windows), expect(dead_code, reason = "an option of WinHTTP"))]
 pub(super) const QUIC_HANDSHAKE_MS: u32 = 2_000;
 
 /// Millisecond timeout for `WinHttpSetTimeouts`; `None` → `0`, `WinHTTP`'s
@@ -379,7 +328,7 @@ impl<T> Dials<T> {
     /// The pilot to `origin` wrote its head on a connection of `protocol`
     /// (`WINHTTP_PROTOCOL_FLAG_*`, 0 = HTTP/1.x). Returns the waiters to send.
     pub(super) fn opened(&self, origin: u64, protocol: u32) -> Vec<Arc<T>> {
-        let known = if protocol & PROTOCOL_HTTP3 != 0 {
+        let known = if protocol & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
             Some(State::Warm)
         } else {
             (protocol == 0).then_some(State::Serial)
@@ -470,55 +419,61 @@ mod tests {
     #[test]
     fn error_mapping() {
         assert_eq!(
-            map_error("WinHttpSendRequest", E_TIMEOUT),
+            map_error("WinHttpSendRequest", wh::ERROR_WINHTTP_TIMEOUT),
             NetError::timeout(TimeoutPhase::Connect)
         );
         assert_eq!(
-            map_error("WinHttpReadData", E_TIMEOUT),
+            map_error("WinHttpReadData", wh::ERROR_WINHTTP_TIMEOUT),
             NetError::timeout(TimeoutPhase::Idle)
         );
-        assert_eq!(map_error("x", E_OPERATION_CANCELLED), NetError::Cancelled);
         assert_eq!(
-            map_error("x", E_REDIRECT_FAILED),
+            map_error("x", wh::ERROR_WINHTTP_OPERATION_CANCELLED),
+            NetError::Cancelled
+        );
+        assert_eq!(
+            map_error("x", wh::ERROR_WINHTTP_REDIRECT_FAILED),
             NetError::TooManyRedirects
         );
         assert!(matches!(
-            map_error("x", E_NAME_NOT_RESOLVED),
+            map_error("x", wh::ERROR_WINHTTP_NAME_NOT_RESOLVED),
             NetError::Dns(_)
         ));
         assert!(matches!(
-            map_error("x", E_CANNOT_CONNECT),
+            map_error("x", wh::ERROR_WINHTTP_CANNOT_CONNECT),
             NetError::Connect(_)
         ));
         assert!(matches!(
-            map_error("x", E_CONNECTION_ERROR),
+            map_error("x", wh::ERROR_WINHTTP_CONNECTION_ERROR),
             NetError::Connect(_)
         ));
         for tls in [
-            E_SECURE_FAILURE,
-            E_SECURE_FAILURE_PROXY,
-            E_SECURE_CHANNEL_ERROR,
-            E_SECURE_INVALID_CA,
-            E_SECURE_INVALID_CERT,
-            E_SECURE_CERT_CN_INVALID,
-            E_SECURE_CERT_DATE_INVALID,
-            E_SECURE_CERT_REVOKED,
-            E_SECURE_CERT_REV_FAILED,
-            E_SECURE_CERT_WRONG_USAGE,
-            E_CLIENT_AUTH_CERT_NEEDED,
-            E_CLIENT_AUTH_CERT_NEEDED_PROXY,
+            wh::ERROR_WINHTTP_SECURE_FAILURE,
+            wh::ERROR_WINHTTP_SECURE_FAILURE_PROXY,
+            wh::ERROR_WINHTTP_SECURE_CHANNEL_ERROR,
+            wh::ERROR_WINHTTP_SECURE_INVALID_CA,
+            wh::ERROR_WINHTTP_SECURE_INVALID_CERT,
+            wh::ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
+            wh::ERROR_WINHTTP_SECURE_CERT_DATE_INVALID,
+            wh::ERROR_WINHTTP_SECURE_CERT_REVOKED,
+            wh::ERROR_WINHTTP_SECURE_CERT_REV_FAILED,
+            wh::ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE,
+            wh::ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED,
+            wh::ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED_PROXY,
         ] {
             assert!(matches!(map_error("x", tls), NetError::Tls(_)), "{tls}");
         }
-        for bad in [E_INVALID_URL, E_UNRECOGNIZED_SCHEME] {
+        for bad in [
+            wh::ERROR_WINHTTP_INVALID_URL,
+            wh::ERROR_WINHTTP_UNRECOGNIZED_SCHEME,
+        ] {
             assert!(matches!(map_error("x", bad), NetError::Invalid(_)));
         }
         for proto in [
-            E_INVALID_SERVER_RESPONSE,
-            E_HEADER_SIZE_OVERFLOW,
-            E_HEADER_COUNT_EXCEEDED,
-            E_CHUNKED_HEADER_SIZE_OVERFLOW,
-            E_RESPONSE_DRAIN_OVERFLOW,
+            wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+            wh::ERROR_WINHTTP_HEADER_SIZE_OVERFLOW,
+            wh::ERROR_WINHTTP_HEADER_COUNT_EXCEEDED,
+            wh::ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW,
+            wh::ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW,
         ] {
             assert!(matches!(map_error("x", proto), NetError::Protocol(_)));
         }
@@ -539,18 +494,18 @@ mod tests {
 
     #[test]
     fn api_names() {
-        assert_eq!(api_name(API_RECEIVE_RESPONSE), "WinHttpReceiveResponse");
+        assert_eq!(api_name(wh::API_RECEIVE_RESPONSE), "WinHttpReceiveResponse");
         assert_eq!(
-            api_name(API_QUERY_DATA_AVAILABLE),
+            api_name(wh::API_QUERY_DATA_AVAILABLE),
             "WinHttpQueryDataAvailable"
         );
-        assert_eq!(api_name(API_READ_DATA), "WinHttpReadData");
-        assert_eq!(api_name(API_WRITE_DATA), "WinHttpWriteData");
-        assert_eq!(api_name(API_SEND_REQUEST), "WinHttpSendRequest");
+        assert_eq!(api_name(wh::API_READ_DATA), "WinHttpReadData");
+        assert_eq!(api_name(wh::API_WRITE_DATA), "WinHttpWriteData");
+        assert_eq!(api_name(wh::API_SEND_REQUEST), "WinHttpSendRequest");
         assert_eq!(api_name(99), "WinHTTP request");
         // An async send timeout is a connect timeout.
         assert_eq!(
-            map_error(api_name(API_SEND_REQUEST), E_TIMEOUT),
+            map_error(api_name(wh::API_SEND_REQUEST), wh::ERROR_WINHTTP_TIMEOUT),
             NetError::timeout(TimeoutPhase::Connect)
         );
     }
@@ -576,11 +531,13 @@ mod tests {
 
     #[test]
     fn resend_only_for_lost_connections() {
-        assert!(lost_before_response(E_CONNECTION_ERROR));
-        assert!(lost_before_response(E_INVALID_SERVER_RESPONSE));
-        assert!(lost_before_response(E_OPERATION_CANCELLED));
-        assert!(!lost_before_response(E_TIMEOUT));
-        assert!(!lost_before_response(E_CANNOT_CONNECT));
+        assert!(lost_before_response(wh::ERROR_WINHTTP_CONNECTION_ERROR));
+        assert!(lost_before_response(
+            wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+        ));
+        assert!(lost_before_response(wh::ERROR_WINHTTP_OPERATION_CANCELLED));
+        assert!(!lost_before_response(wh::ERROR_WINHTTP_TIMEOUT));
+        assert!(!lost_before_response(wh::ERROR_WINHTTP_CANNOT_CONNECT));
     }
 
     #[test]
@@ -660,7 +617,7 @@ mod tests {
         assert_eq!(gate.enter(7, &two), Admit::Held);
         assert_eq!(gate.enter(7, &three), Admit::Held);
         gate.withdraw(7, &three);
-        let sent = gate.opened(7, PROTOCOL_HTTP3);
+        let sent = gate.opened(7, wh::WINHTTP_PROTOCOL_FLAG_HTTP3);
         assert_eq!(sent.len(), 1);
         assert!(Arc::ptr_eq(&sent[0], &two));
         assert_eq!(gate.enter(7, &three), Admit::Warm);
@@ -668,7 +625,7 @@ mod tests {
         assert_eq!(gate.enter(7, &three), Admit::Pilot, "cold again");
         // TCP answered: waiters go, the origin stays cold.
         assert_eq!(gate.enter(7, &one), Admit::Held);
-        assert_eq!(gate.opened(7, PROTOCOL_HTTP2).len(), 1);
+        assert_eq!(gate.opened(7, wh::WINHTTP_PROTOCOL_FLAG_HTTP2).len(), 1);
         assert_eq!(gate.enter(7, &one), Admit::Pilot);
         // HTTP/1.x: serial, never gated.
         assert_eq!(gate.opened(7, 0).len(), 0);
@@ -700,7 +657,7 @@ mod tests {
         let t = Arc::new(0);
         for o in 0..=KNOWN_MAX as u64 {
             assert_eq!(d.enter(o, &t), Admit::Pilot);
-            assert_eq!(d.opened(o, PROTOCOL_HTTP3).len(), 0);
+            assert_eq!(d.opened(o, wh::WINHTTP_PROTOCOL_FLAG_HTTP3).len(), 0);
         }
         assert_eq!(d.enter(0, &t), Admit::Pilot, "the oldest was forgotten");
         assert_eq!(d.enter(KNOWN_MAX as u64, &t), Admit::Warm);

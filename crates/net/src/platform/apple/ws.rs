@@ -18,8 +18,8 @@ use super::delegate::ns_error;
 use super::map;
 use crate::error::NetError;
 use crate::transport::WsTransport;
-use crate::util::oneshot;
 use crate::ws::{self, WsMessage};
+use rt::sync::oneshot;
 
 /// An open WebSocket. Dropping it cancels the task.
 pub(super) struct WebSocket {
@@ -28,7 +28,7 @@ pub(super) struct WebSocket {
     /// The peer's close was delivered: later calls fail with [`ws::closed`].
     closed: bool,
     /// The task was asked for the next message.
-    receiving: Option<oneshot::Receiver<WsMessage>>,
+    receiving: Option<oneshot::Receiver<Result<WsMessage, NetError>>>,
 }
 
 // SAFETY: `NSURLSessionTask` methods are thread-safe and the completion
@@ -60,7 +60,7 @@ impl WebSocket {
     }
 
     /// Ask the task for the next message.
-    fn start_recv(&self) -> oneshot::Receiver<WsMessage> {
+    fn start_recv(&self) -> oneshot::Receiver<Result<WsMessage, NetError>> {
         let (tx, rx) = oneshot::channel();
         let block = RcBlock::new(
             move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
@@ -71,7 +71,7 @@ impl WebSocket {
                     // SAFETY: as above, the error.
                     let err = unsafe { opt_ref(err) };
                     rt::os_callback(|| {
-                        tx.complete(match (msg, err) {
+                        let _ = tx.complete(match (msg, err) {
                             (_, Some(e)) => Err(ns_error(e, pool)),
                             (Some(m), None) => message_from_ns(m, pool),
                             (None, None) => {
@@ -131,6 +131,7 @@ impl WsTransport for WebSocket {
             self.receiving = Some(receiving);
             return Poll::Pending;
         };
+        let received = received.unwrap_or(Err(NetError::Cancelled));
         Poll::Ready(received.or_else(|e| self.close_after(e)))
     }
 }

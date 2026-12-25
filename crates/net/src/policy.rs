@@ -106,17 +106,15 @@ pub(crate) fn is_credential(name: &HeaderName, value: &HeaderValue) -> bool {
     value.is_sensitive() || CREDENTIAL_HEADERS.contains(name)
 }
 
-/// Remove every credential header (all values of a name one of whose
-/// values is sensitive).
-#[cfg_attr(
-    all(any(windows, target_vendor = "apple"), not(test)),
-    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
-)]
-pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
-    while let Some((name, _)) = headers.iter().find(|(n, v)| is_credential(n, v)) {
-        let name = name.clone();
-        headers.remove(name);
+/// The names of the credentials in `headers`: every one with a value that is.
+pub(crate) fn credentials(headers: &HeaderMap) -> Vec<HeaderName> {
+    let mut names: Vec<HeaderName> = Vec::new();
+    for (name, value) in headers {
+        if is_credential(name, value) && !names.contains(name) {
+            names.push(name.clone());
+        }
     }
+    names
 }
 
 /// Headers describing a request body, dropped with it when a redirect
@@ -195,7 +193,9 @@ impl Hop {
             }
         }
         if self.strip_credentials {
-            strip_credentials(&mut req.headers);
+            for name in credentials(&req.headers) {
+                req.headers.remove(name);
+            }
         }
         req.method = self.method;
         req.url = self.url;

@@ -156,6 +156,12 @@ impl fmt::Display for NetError {
 
 impl Error for NetError {}
 
+impl From<rt::sync::oneshot::Cancelled> for NetError {
+    fn from(_: rt::sync::oneshot::Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
 impl From<io::Error> for NetError {
     fn from(err: io::Error) -> Self {
         if err.kind() == io::ErrorKind::TimedOut {
@@ -208,6 +214,14 @@ mod tests {
             NetError::os(2, "open").to_string(),
             "io error: open (os error 2)"
         );
+    }
+
+    #[test]
+    fn an_unanswered_oneshot_is_a_cancellation() {
+        let (tx, rx) = rt::sync::oneshot::channel::<()>();
+        drop(tx);
+        let err = rt::run(rx).map_err(NetError::from);
+        assert_eq!(err, Err(NetError::Cancelled));
     }
 
     #[test]

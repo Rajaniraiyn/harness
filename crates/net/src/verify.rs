@@ -132,7 +132,9 @@ pub(crate) fn prop_strip_credentials(names: &[u8], sensitive: &[bool]) {
         );
     }
     let before = h.clone();
-    policy::strip_credentials(&mut h);
+    for name in policy::credentials(&h) {
+        h.remove(name);
+    }
     for (n, v) in &h {
         assert!(!policy::is_credential(n, v), "credential {n} survived");
     }

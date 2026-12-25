@@ -29,8 +29,8 @@ use super::map::{self, Domain};
 use crate::error::NetError;
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo, Pushed};
 use crate::policy::{self, Redirect};
-use crate::util::oneshot;
 use crate::util::{self, Table};
+use rt::sync::oneshot;
 
 /// One HTTP exchange the delegate is serving.
 pub(super) struct PendingHttp {
@@ -74,12 +74,16 @@ pub(super) fn sensitive_names(headers: &HeaderMap) -> Vec<HeaderName> {
     names
 }
 
+/// How a WebSocket handshake ends.
+pub(super) type Opened = oneshot::Receiver<Result<(), NetError>>;
+type Opening = Table<oneshot::Sender<Result<(), NetError>>>;
+
 /// The delegate's state.
 pub(super) struct Ivars {
     /// HTTP exchanges by `taskIdentifier`.
     pending: Mutex<Table<Arc<PendingHttp>>>,
     /// WebSocket tasks awaiting `didOpenWithProtocol:` (or failure).
-    opening: Mutex<Table<oneshot::Sender<()>>>,
+    opening: Mutex<Opening>,
 }
 
 impl Ivars {
@@ -89,7 +93,7 @@ impl Ivars {
     }
 
     /// The WebSocket handshake table.
-    pub(super) fn opening(&self) -> MutexGuard<'_, Table<oneshot::Sender<()>>> {
+    pub(super) fn opening(&self) -> MutexGuard<'_, Opening> {
         util::lock(&self.opening)
     }
 
@@ -170,7 +174,7 @@ define_class!(
                 rt::os_callback(|| {
                     let opening = self.ivars().opening().remove(task.taskIdentifier());
                     if let Some(opened) = opening {
-                        opened.complete(Ok(()));
+                        let _ = opened.complete(Ok(()));
                     }
                 });
             });
@@ -265,7 +269,7 @@ impl SessionDelegate {
         // Out of the lock before completing (that wakes a task).
         let opening = self.ivars().opening().remove(id);
         if let Some(opened) = opening {
-            opened.complete(Err(error.map_or_else(
+            let _ = opened.complete(Err(error.map_or_else(
                 || NetError::Protocol("websocket closed before the handshake".into()),
                 |e| ns_error(e, pool),
             )));

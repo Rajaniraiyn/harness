@@ -22,8 +22,9 @@ use super::ffi::{
 use super::reactor::{Cmd, Handle, Multi};
 use crate::error::{NetError, TimeoutPhase};
 use crate::transport::{BoxFuture, CONNECT_TIMEOUT, Prepared, WsTransport};
-use crate::util::{Table, oneshot};
+use crate::util::Table;
 use crate::ws::{Inbox, WsMessage};
+use rt::sync::oneshot;
 
 /// Receive buffer per socket, allocated on the first read.
 const WS_BUF: usize = 16 * 1024;
@@ -49,7 +50,7 @@ pub(super) struct Ws {
 enum WsState {
     Connecting {
         headers: SList,
-        reply: oneshot::Sender<CurlWs>,
+        reply: oneshot::Sender<Result<CurlWs, NetError>>,
         handle: Arc<Handle>,
         max_message: usize,
     },
@@ -165,11 +166,11 @@ impl Sockets {
                 let inbox = Arc::new(Shared::default());
                 let open = WsOpen::new(sock, *max_message, Arc::clone(&inbox));
                 let handle = Arc::clone(handle);
-                reply.complete(Ok(CurlWs { id, handle, inbox }));
+                let _ = reply.complete(Ok(CurlWs { id, handle, inbox }));
                 ws.state = WsState::Open(Box::new(open));
             }
             Err(e) => {
-                reply.complete(Err(e));
+                let _ = reply.complete(Err(e));
                 multi.remove(easy.raw());
                 self.table.remove(id);
             }
@@ -195,7 +196,9 @@ impl WsState {
     fn fail(&mut self, err: NetError) {
         match self {
             Self::Open(o) => o.kill(err),
-            Self::Connecting { reply, .. } => reply.complete(Err(err)),
+            Self::Connecting { reply, .. } => {
+                let _ = reply.complete(Err(err));
+            }
         }
     }
 }
@@ -231,7 +234,11 @@ pub(super) fn connect(
     }
 }
 
-type Pending = (Arc<Handle>, Box<Ws>, oneshot::Receiver<CurlWs>);
+type Pending = (
+    Arc<Handle>,
+    Box<Ws>,
+    oneshot::Receiver<Result<CurlWs, NetError>>,
+);
 
 fn prepare(curl: &Curl, req: &Prepared) -> Result<Pending, NetError> {
     let api = ffi::api()?;
@@ -273,7 +280,7 @@ fn prepare(curl: &Curl, req: &Prepared) -> Result<Pending, NetError> {
 async fn handshake(
     handle: Arc<Handle>,
     ws: Box<Ws>,
-    reply: oneshot::Receiver<CurlWs>,
+    reply: oneshot::Receiver<Result<CurlWs, NetError>>,
 ) -> Result<Box<dyn WsTransport>, NetError> {
     let id = ws.id;
     handle.post(Cmd::Ws(WsCmd::Connect(ws)))?;
@@ -283,7 +290,7 @@ async fn handshake(
         id,
         handle: &handle,
     };
-    let socket = reply.await?;
+    let socket = reply.await??;
     std::mem::forget(pending);
     Ok(Box::new(socket))
 }

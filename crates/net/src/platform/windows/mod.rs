@@ -2,8 +2,7 @@
 //!
 //! `WinHTTP` follows redirects natively (rewriting methods like browsers)
 //! and would forward every caller header across origins: the `REDIRECT`
-//! callback strips credentials ([`Strip`]). Pure decisions live in
-//! [`logic`] (compiled and tested on every target); OS calls in [`ffi`];
+//! callback strips credentials. Pure decisions live in [`logic`]; OS calls in [`ffi`];
 //! the request state machine in [`transfer`]; the WebSocket in [`ws`].
 
 mod ffi;
@@ -14,7 +13,6 @@ mod ws;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use crate::url::Url;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use self::ffi::{Handle, Hinternet};
@@ -162,35 +160,17 @@ fn enable_protocols(h: Hinternet) -> bool {
     h3
 }
 
-/// An opened, fully configured request (callback and context not yet set).
-struct Opened {
-    /// Declared first, so dropped first: a child handle closes before its
-    /// parent.
-    request: Handle,
-    /// Connect handle: must outlive `request`.
-    connect: Handle,
-    /// The credentials a redirect off the origin removes (`None`: none).
-    strip: Option<Strip>,
-}
-
-/// Open + configure a request on a fresh connect handle (`WinHttpConnect`
-/// does no I/O; `WinHTTP` pools connections per session, so back-to-back
-/// requests to one origin skip TCP + TLS).
-fn open_request(session: &Session, req: &Prepared) -> Result<Opened, NetError> {
-    let origin = Origin::of(&req.url);
-    let path = req.url.path_and_query();
-    // Host + NUL + path + NUL in one buffer.
-    let mut target: Vec<u16> = Vec::with_capacity(origin.host.len() + path.len() + 2);
-    target.extend(origin.host.encode_utf16());
-    target.push(0);
-    let path_at = target.len();
-    target.extend(path.encode_utf16());
-    target.push(0);
-
+/// Open + configure a request on a fresh connect handle, which must outlive
+/// it (`WinHttpConnect` does no I/O; `WinHTTP` pools connections per session,
+/// so back-to-back requests to one origin skip TCP + TLS).
+fn open_request(session: &Session, req: &Prepared) -> Result<(Handle, Handle), NetError> {
+    let origin = policy::Origin::of(&req.url);
+    let host = ffi::wide(origin.host);
     // SAFETY: valid session handle; NUL-terminated host.
-    let raw = unsafe { wh::WinHttpConnect(session.handle.raw(), target.as_ptr(), origin.port, 0) };
+    let raw = unsafe { wh::WinHttpConnect(session.handle.raw(), host.as_ptr(), origin.port, 0) };
     let connect = Handle::new(raw, "WinHttpConnect")?;
-    let method = ffi::method_wide(&req.method);
+    let method = ffi::wide(req.method.as_str());
+    let path = ffi::wide(req.url.path_and_query());
     let flags = if origin.secure {
         wh::WINHTTP_FLAG_SECURE
     } else {
@@ -201,7 +181,7 @@ fn open_request(session: &Session, req: &Prepared) -> Result<Opened, NetError> {
         wh::WinHttpOpenRequest(
             connect.raw(),
             method.as_ptr(),
-            target[path_at..].as_ptr(),
+            path.as_ptr(),
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -210,16 +190,17 @@ fn open_request(session: &Session, req: &Prepared) -> Result<Opened, NetError> {
     };
     let request = Handle::new(raw, "WinHttpOpenRequest")?;
     configure(request.raw(), session, req)?;
-    Ok(Opened {
-        request,
-        connect,
-        strip: Strip::of(req, origin),
-    })
+    Ok((connect, request))
 }
 
 /// Per-request policy mapping (before the callback / context exist).
 fn configure(h: Hinternet, session: &Session, req: &Prepared) -> Result<(), NetError> {
     use wh::WINHTTP_OPTION_REDIRECT_POLICY as REDIRECT_POLICY;
+    if matches!(req.url.scheme(), "ws" | "wss") {
+        ffi::set_flag_option(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET)?;
+        // Keep the upgrade off HTTP/2 (best effort; WinHTTP has no RFC 8441).
+        ffi::tune(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 0);
+    }
     if req.h3 && session.h3 {
         let h3 = wh::WINHTTP_PROTOCOL_FLAG_HTTP2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3;
         ffi::require(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, h3)?;
@@ -241,83 +222,6 @@ fn configure(h: Hinternet, session: &Session, req: &Prepared) -> Result<(), NetE
     )?;
     ffi::set_timeouts(h, policy::CONNECT_TIMEOUT, req.idle)?;
     ffi::add_request_headers(h, &req.headers)
-}
-
-/// [`policy::Origin`] owned, with the host lowercased.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    secure: bool,
-    host: String,
-    port: u16,
-}
-
-impl Origin {
-    fn of(url: &Url) -> Self {
-        let policy::Origin { secure, host, port } = policy::Origin::of(url);
-        Self {
-            secure,
-            host: host.to_ascii_lowercase(),
-            port,
-        }
-    }
-}
-
-/// The credential headers of a request `WinHTTP` follows redirects for (it
-/// carries every caller header across hops), and the origin they belong to.
-#[derive(Debug)]
-struct Strip {
-    origin: Origin,
-    /// Bit `i`: [`policy::CREDENTIAL_HEADERS`]`[i]` is present.
-    listed: u8,
-    /// Other names with a value marked sensitive (rare: no allocation
-    /// otherwise).
-    marked: Vec<crate::http::HeaderName>,
-}
-
-impl Strip {
-    fn of(req: &Prepared, origin: Origin) -> Option<Self> {
-        let listed = (policy::CREDENTIAL_HEADERS.iter().enumerate())
-            .filter(|(_, n)| req.headers.contains_key(*n))
-            .fold(0u8, |bits, (i, _)| bits | 1 << i);
-        let mut marked = Vec::new();
-        for (name, value) in &req.headers {
-            if value.is_sensitive()
-                && !policy::CREDENTIAL_HEADERS.contains(name)
-                && !marked.contains(name)
-            {
-                marked.push(name.clone());
-            }
-        }
-        (listed != 0 || !marked.is_empty()).then_some(Self {
-            origin,
-            listed,
-            marked,
-        })
-    }
-
-    /// `REDIRECT` callback: remove the credentials when the next hop
-    /// (`next`; unparsable = foreign) leaves the origin. Once stripped they
-    /// stay stripped, as in fetch.
-    ///
-    /// # Errors
-    /// A header could not be removed: the redirect must not proceed.
-    fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Url>) -> Result<(), NetError> {
-        let this = policy::Origin {
-            secure: self.origin.secure,
-            host: &self.origin.host,
-            port: self.origin.port,
-        };
-        if next.is_some_and(|n| policy::Origin::of(n) == this) {
-            return Ok(());
-        }
-        let listed = (policy::CREDENTIAL_HEADERS.iter().enumerate())
-            .filter(|(i, _)| self.listed & 1 << i != 0)
-            .map(|(_, n)| n);
-        let names = listed.chain(&self.marked);
-        // A closed request sends nothing more.
-        gate.call(|h| ffi::remove_headers(h, names))
-            .unwrap_or(Ok(()))
-    }
 }
 
 const _: () = {

@@ -35,7 +35,7 @@ use crate::error::NetError;
 use crate::exchange::{BodyControl, ChunkSender};
 use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
-use crate::util::oneshot;
+use rt::sync::oneshot;
 
 /// "No limit" for an unset timeout: replaces `NSURLSession`'s 60 s idle and
 /// 7-day resource defaults, so a quiet SSE stream behaves as on `WinHTTP` and
@@ -120,7 +120,7 @@ impl Session {
 
     /// Sync half of [`Transport::connect_ws`]: the resumed task and its
     /// handshake result.
-    fn start_ws(&self, req: &Prepared) -> Result<(WebSocket, oneshot::Receiver<()>), NetError> {
+    fn start_ws(&self, req: &Prepared) -> Result<(WebSocket, delegate::Opened), NetError> {
         let inner = self.inner()?;
         autoreleasepool(|_| {
             let ns_req = Self::url_request(req, None)?;
@@ -178,7 +178,7 @@ impl Transport for Session {
         let started = self.start_ws(&req);
         Box::pin(async move {
             let (socket, opened) = started?;
-            opened.await?;
+            opened.await??;
             Ok(Box::new(socket) as Box<dyn WsTransport>)
         })
     }

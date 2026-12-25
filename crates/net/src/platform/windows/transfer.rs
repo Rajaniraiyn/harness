@@ -2,9 +2,12 @@
 //! resume and cancellation wired to [`BodyControl`].
 //!
 //! Ownership: the request handle's context value is one lent
-//! `Arc<Transfer>`, reclaimed only in `HANDLE_CLOSING`. Everything the OS may
-//! still touch (request body, read buffer) lives in the context, so it
-//! outlives every in-flight operation. The body control holds only a `Weak`.
+//! `Arc<Transfer>`, reclaimed only in `HANDLE_CLOSING`. The read buffer lives
+//! in the context, so it outlives every read; so does the request's body,
+//! until the response head has arrived: from then on `WinHTTP` does not read
+//! it (`WinHttpSendRequest`: "until the request handle is closed or the call
+//! to `WinHttpReceiveResponse` has completed"). The body control holds only a
+//! `Weak`.
 //!
 //! Reads: `WinHttpQueryDataAvailable` completes once bytes have arrived,
 //! then `WinHttpReadData` takes exactly those, bounded by the consumer's
@@ -34,7 +37,7 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Wake, Waker};
 use std::time::Duration;
@@ -43,17 +46,19 @@ use crate::url::Url;
 use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
 
-use super::ffi::{self, Gate, Hinternet};
+use super::ffi::{self, Gate, Pump};
 use super::logic::{self, Admit, Ended, UNKNOWN};
-use super::{Opened, Session, Strip, open_request};
+use super::{Session, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo};
+use crate::http::{Method, StatusCode};
 use crate::policy;
 use crate::transport::Prepared;
 use rt::Sleep;
 
 /// Notifications a transfer handles.
-const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
+const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_REDIRECT
+    | wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     // Half of WINHTTP_CALLBACK_FLAG_SEND_REQUEST (not in windows-sys):
     // notification flags equal their status values.
     | wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT
@@ -62,9 +67,7 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE
     | wh::WINHTTP_CALLBACK_FLAG_DATA_AVAILABLE
     | wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
-    | wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
-    | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
-    | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+    | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE;
 
 /// [`Transfer::flags`]: headers delivered, body reads may be issued.
 const READING: u8 = 1;
@@ -91,12 +94,11 @@ pub(super) struct Transfer {
     gate: Gate,
     /// Connect + session handles, dropped after the request handle is gone.
     session: (ffi::Handle, Arc<Session>),
-    /// Request body: referenced by `WinHTTP` until the send completes.
-    body: Option<Bytes>,
+    /// The request, until its response head arrives: `WinHTTP` reads its body
+    /// till then.
+    sent: Mutex<Option<Sent>>,
     /// An `https` request.
     secure: bool,
-    /// Strip credentials on redirects that leave this origin.
-    strip: Option<Strip>,
     /// The last URL `WinHTTP` redirected to (it follows natively).
     redirected: Mutex<Option<Url>>,
     body_tx: ChunkSender,
@@ -110,10 +112,7 @@ pub(super) struct Transfer {
     /// The head of a small declared body, held until its bytes are read so
     /// the consumer wakes once for the whole response.
     held: Mutex<Option<(Head, HeadInfo)>>,
-    /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
-    pumps: AtomicUsize,
-    /// The request again, until a response byte arrives ([`policy::resend`]).
-    resend: Mutex<Option<Resend>>,
+    pumps: Pump,
     /// The effective idle timeout.
     idle: Option<Duration>,
     deadline: Deadline,
@@ -121,8 +120,9 @@ pub(super) struct Transfer {
     dial: Option<u64>,
 }
 
-/// What a resend needs; `attempt` counts the sends so far.
-struct Resend {
+/// A request, and which time it is sent; past [`policy::MAX_RESENDS`]: the
+/// last, or it was answered (by a redirect).
+struct Sent {
     req: Prepared,
     attempt: u8,
 }
@@ -311,74 +311,55 @@ pub(super) fn start(
     req: Prepared,
     body_tx: ChunkSender,
 ) -> Result<(), NetError> {
-    open(session, req, body_tx, 1, 0)
+    open(session, req, body_tx, 1, 0).map(drop)
 }
 
 /// [`start`] as send number `attempt` ([`policy::resend`]); `role` = the
 /// [`PILOT`] / [`WARM`] flag a resend keeps (the first send asks the gate).
-fn open(
+pub(super) fn open(
     session: &Arc<Session>,
     req: Prepared,
     body_tx: ChunkSender,
     attempt: u8,
     role: u8,
-) -> Result<(), NetError> {
+) -> Result<Arc<Transfer>, NetError> {
     let dial = (req.h3 && session.h3)
         .then(|| logic::origin_key(&req.url))
         .flatten();
-    if req
-        .body
-        .as_ref()
-        .is_some_and(|b| u32::try_from(b.len()).is_err())
-    {
+    let body = req.body.as_ref();
+    if body.is_some_and(|b| u32::try_from(b.len()).is_err()) {
         return Err(NetError::Invalid(
             "request body of 4 GiB or more is not supported by WinHTTP".into(),
         ));
     }
-    let opened = open_request(session, &req)?;
-    // `REDIRECT` reports the effective URL (and strips credentials).
-    let mut flags = FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT;
     // A request body delays `REQUEST_SENT` until the response: such a pilot
     // opens its dial when the connection is ready to send instead.
-    if dial.is_some() && req.body.is_some() {
+    let mut flags = FLAGS;
+    if dial.is_some() && body.is_some() {
         flags |= wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST;
     }
-    // Callback first: a close before the context is set reports context 0.
-    ffi::set_callback(opened.request.raw(), callback, flags)?;
-    let Opened {
-        request,
-        connect,
-        strip,
-    } = opened;
-
-    let idle = req.idle;
+    let (connect, request) = open_request(session, &req)?;
     let ctx = Arc::new_cyclic(|weak| Transfer {
         gate: Gate::new(request),
         session: (connect, Arc::clone(session)),
         secure: req.url.is_secure(),
-        body: req.body.clone(),
-        strip,
         redirected: Mutex::default(),
         body_tx,
         buf: ReadBuf(UnsafeCell::new(BytesMut::new())),
         flags: AtomicU8::new(role),
         left: AtomicU64::new(UNKNOWN),
-        head: req.method == crate::http::Method::HEAD,
+        head: req.method == Method::HEAD,
         held: Mutex::new(None),
-        pumps: AtomicUsize::new(0),
-        resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend { req, attempt })),
-        idle,
+        pumps: Pump::default(),
+        idle: req.idle,
+        sent: Mutex::new(Some(Sent { req, attempt })),
         deadline: Deadline {
             sleep: Mutex::new(None),
             waker: Waker::from(Arc::new(DeadlineWake(Weak::clone(weak)))),
         },
         dial,
     });
-
-    if let Err(err) = ffi::set_context(ctx.gate.raw(), &ctx) {
-        ctx.gate.close();
-        return Err(err);
-    }
+    ffi::attach(&ctx.gate, &ctx, flags)?;
     // From here on every exit path goes through `gate.close()` → HANDLE_CLOSING.
     ctx.body_tx
         .set_control(Arc::new(Control(Arc::downgrade(&ctx))));
@@ -391,7 +372,7 @@ fn open(
                 if ctx.flags.load(Ordering::Acquire) & DONE != 0 {
                     session.dials.withdraw(origin, &ctx);
                 }
-                return Ok(());
+                return Ok(ctx);
             }
             Admit::Pilot => PILOT,
             Admit::Warm => WARM,
@@ -403,7 +384,7 @@ fn open(
         }
     }
     ctx.send();
-    Ok(())
+    Ok(ctx)
 }
 
 /// Flow control / cancellation entry points for the core.
@@ -477,17 +458,19 @@ impl Transfer {
         if self.flags.load(Ordering::Acquire) & DONE != 0 {
             return;
         }
-        let (body_ptr, body_len) = self.body.as_ref().map_or((ptr::null(), 0), |b| {
+        // (Not under the lock while `WinHTTP` calls back.)
+        let (body, len) = {
+            let sent = crate::util::lock(&self.sent);
+            let body = sent.as_ref().and_then(|s| s.req.body.as_ref());
             // `open` refused bodies of 4 GiB or more.
-            (b.as_ptr().cast::<c_void>(), b.len() as u32)
-        });
+            body.map_or((ptr::null(), 0), |b| (b.as_ptr().cast(), b.len() as u32))
+        };
         let lent = Arc::as_ptr(self) as usize;
         let sent = self.gate.call(|h| {
             // SAFETY: valid request; `body` lives in the lent context until
-            // HANDLE_CLOSING; `lent` is the context value already set.
-            ffi::pending(unsafe {
-                wh::WinHttpSendRequest(h, ptr::null(), 0, body_ptr, body_len, body_len, lent)
-            })
+            // the response head arrived or HANDLE_CLOSING (see the module
+            // docs); `lent` is the context value already set.
+            ffi::pending(unsafe { wh::WinHttpSendRequest(h, ptr::null(), 0, body, len, len, lent) })
         });
         match sent {
             Some(Err(code)) => self.fail(ffi::map_error("WinHttpSendRequest", code)),
@@ -538,7 +521,7 @@ impl Transfer {
                         &wh::WINHTTP_PROTOCOL_FLAG_HTTP2,
                     )
                 });
-                if let Some(again) = crate::util::lock(&t.resend).as_mut() {
+                if let Some(again) = crate::util::lock(&t.sent).as_mut() {
                     again.req.h3 = false;
                 }
             }
@@ -653,18 +636,22 @@ impl Transfer {
     fn on_error(&self, api: u32, code: u32) {
         let reused = self.flags.load(Ordering::Acquire) & FRESH == 0;
         let lost = logic::lost_before_response(code);
-        // Taken in its own statement: the lock is not held through the
-        // close and reopen below.
+        // Cloned in its own statement: the lock is not held through the close
+        // and reopen below, and this attempt keeps its body until its handle
+        // is closed.
         let again = policy::resend(reused, lost)
-            .then(|| crate::util::lock(&self.resend).take())
+            .then(|| {
+                let sent = crate::util::lock(&self.sent);
+                let sent = sent.as_ref()?;
+                (sent.attempt <= policy::MAX_RESENDS).then(|| (sent.req.clone(), sent.attempt))
+            })
             .flatten();
-        if let Some(again) = again
+        if let Some((req, attempt)) = again
             && self.mark_done()
         {
             // This attempt ends quietly; the consumer's sender moves on.
             self.gate.close();
             let tx = self.body_tx.clone();
-            let Resend { req, attempt } = again;
             let role = self.flags.load(Ordering::Acquire) & (PILOT | WARM);
             if let Err(err) = open(&self.session.1, req, tx.clone(), attempt + 1, role) {
                 self.end_dial(Some(&err));
@@ -677,10 +664,7 @@ impl Transfer {
         if err == NetError::timeout(TimeoutPhase::Connect)
             && self
                 .gate
-                .call(|h| {
-                    ffi::connected(h)
-                        && (!self.secure || ffi::security_flags(h) & wh::SECURITY_FLAG_SECURE != 0)
-                })
+                .call(|h| ffi::connected(h, self.secure))
                 .unwrap_or(false)
         {
             err = NetError::timeout(TimeoutPhase::Idle);
@@ -697,19 +681,14 @@ impl Transfer {
     }
 
     fn on_headers(&self) {
-        drop(crate::util::lock(&self.resend).take());
-        let head = self.gate.call(|h| -> Result<Head, NetError> {
-            Ok(Head::with_status(
-                ffi::query_status(h)?,
-                ffi::query_headers(h)?,
-                ffi::query_version(h),
-            ))
-        });
-        let head = match head {
+        drop(crate::util::lock(&self.sent).take());
+        let head = match self.gate.call(ffi::query_head) {
             Some(Ok(head)) => head,
             Some(Err(err)) => return self.fail(err),
             None => return,
         };
+        // An upgrade ([`Self::upgrade`]) has no body to read.
+        let upgraded = head.status == StatusCode::SWITCHING_PROTOCOLS;
         let info = HeadInfo {
             url: crate::util::lock(&self.redirected).take(),
             ..HeadInfo::default()
@@ -725,8 +704,22 @@ impl Transfer {
         } else {
             self.body_tx.respond_with(head, info);
         }
-        self.flags.fetch_or(READING, Ordering::AcqRel);
-        self.pump();
+        if !upgraded {
+            self.flags.fetch_or(READING, Ordering::AcqRel);
+            self.pump();
+        }
+    }
+
+    /// The socket of a WebSocket upgrade that was answered with 101. (No
+    /// context is set yet: nothing it reports is heard before
+    /// [`ffi::attach`].)
+    pub(super) fn upgrade(&self) -> Result<ffi::Handle, NetError> {
+        let socket = self.gate.call(|h| {
+            // SAFETY: a request whose response arrived.
+            let socket = unsafe { wh::WinHttpWebSocketCompleteUpgrade(h, 0) };
+            ffi::Handle::new(socket, "WinHttpWebSocketCompleteUpgrade")
+        });
+        socket.unwrap_or(Err(NetError::Cancelled))
     }
 
     /// Bytes the response still owes, when known up front (the rule the
@@ -738,22 +731,9 @@ impl Transfer {
         policy::expected_len(head.status, &head.headers).unwrap_or(UNKNOWN)
     }
 
-    /// Keep one read in flight unless paused / busy / done. Trampolined: a
-    /// request that arrives while another thread (or a completion delivered
-    /// inline) is pumping is run by that pumper.
+    /// Keep one read in flight unless paused / busy / done.
     fn pump(&self) {
-        if self.pumps.fetch_add(1, Ordering::AcqRel) != 0 {
-            return;
-        }
-        let mut handled = 1;
-        loop {
-            self.issue_read();
-            let requested = self.pumps.fetch_sub(handled, Ordering::AcqRel);
-            if requested == handled {
-                return;
-            }
-            handled = requested - handled;
-        }
+        self.pumps.run(|| self.issue_read());
     }
 
     fn issue_read(&self) {
@@ -787,86 +767,75 @@ impl Transfer {
         }
     }
 
-    /// `REDIRECT`: remember where; strip credentials when leaving the origin.
+    /// `REDIRECT`: remember where; strip the credentials (which `WinHTTP`
+    /// would carry along) when leaving the origin. An unparsable target is
+    /// another one. Once stripped they stay so, as in fetch.
     fn on_redirect(&self, next: Option<Url>) {
-        // A response arrived: no resending from here.
-        drop(crate::util::lock(&self.resend).take());
-        if let Some(strip) = &self.strip
-            && let Err(err) = strip.on_redirect(&self.gate, next.as_ref())
-        {
-            return self.fail(err);
-        }
-        *crate::util::lock(&self.redirected) = next;
-    }
-}
-
-/// The request handle's status callback.
-unsafe extern "system" fn callback(
-    _h: Hinternet,
-    context: usize,
-    status: u32,
-    info: *mut c_void,
-    info_len: u32,
-) {
-    if context == 0 {
-        return;
-    }
-    if status == wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-        // SAFETY: the context lent in `open`; HANDLE_CLOSING is the last
-        // notification for the handle: terminal reclaim.
-        let ctx = unsafe { ffi::reclaim::<Transfer>(context) };
-        // Dropping the last sender may wake the consumer.
-        rt::os_callback(|| drop(ctx));
-        return;
-    }
-    // SAFETY: the lend is live until HANDLE_CLOSING.
-    let ctx = unsafe { ffi::borrow::<Transfer>(context) };
-    let handled = rt::os_callback(|| dispatch(&ctx, status, info, info_len));
-    if handled.is_none() {
-        // A waker (or waiter) panicked: end the transfer, contained again.
-        rt::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
-    }
-}
-
-/// One notification for a live transfer.
-fn dispatch(ctx: &Transfer, status: u32, info: *mut c_void, info_len: u32) {
-    match status {
-        // The head is written: from here we wait to receive.
-        wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.on_sent(),
-        wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST => ctx.open_dial(),
-        wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => ctx.on_connected(),
-        wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => ctx.on_send_complete(),
-        wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
-        wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => {
-            // SAFETY: DATA_AVAILABLE completes the query its claim was lent with.
-            let claim = unsafe { Claim::resume(ctx) };
-            if info.is_null() {
-                claim.fail(NetError::backend("WinHTTP", 0, "no byte count"));
+        let strip = {
+            let mut sent = crate::util::lock(&self.sent);
+            let Some(sent) = sent.as_mut() else { return };
+            // A response arrived: no resending from here.
+            sent.attempt = u8::MAX;
+            let home = policy::Origin::of(&sent.req.url);
+            let stays = next.as_ref().is_some_and(|n| policy::Origin::of(n) == home);
+            if stays {
+                Vec::new()
             } else {
+                policy::credentials(&sent.req.headers)
+            }
+        };
+        *crate::util::lock(&self.redirected) = next;
+        // A closed request sends nothing more. One that cannot be made to
+        // forget them must not go on.
+        if let Some(Err(err)) = self.gate.call(|h| ffi::remove_headers(h, &strip)) {
+            self.fail(err);
+        }
+    }
+}
+
+impl ffi::Notified for Transfer {
+    fn notify(self: &Arc<Self>, status: u32, info: *const c_void, len: u32) {
+        match status {
+            // The head is written: from here we wait to receive.
+            wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => self.on_sent(),
+            wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST => self.open_dial(),
+            wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => self.on_connected(),
+            wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => self.on_send_complete(),
+            wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => self.on_headers(),
+            wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => {
+                // SAFETY: DATA_AVAILABLE completes the query its claim was lent with.
+                let claim = unsafe { Claim::resume(self) };
                 // SAFETY: DATA_AVAILABLE passes a DWORD byte count.
-                let arrived = unsafe { info.cast::<u32>().read_unaligned() };
-                claim.on_available(arrived as usize);
+                match unsafe { ffi::payload::<u32>(info) } {
+                    Some(arrived) => claim.on_available(arrived as usize),
+                    None => claim.fail(NetError::backend("WinHTTP", 0, "no byte count")),
+                }
             }
-        }
-        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
-            // SAFETY: READ_COMPLETE completes the read its claim was lent with.
-            unsafe { Claim::resume(ctx) }.on_read(info_len as usize);
-        }
-        wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
-            // SAFETY: REDIRECT passes the new URL (`info_len` UTF-16 units).
-            ctx.on_redirect(unsafe { ffi::redirect_target(info.cast(), info_len) });
-        }
-        wh::WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
-            // SAFETY: SECURE_FAILURE passes a DWORD of flags.
-            ctx.fail(unsafe { ffi::secure_failure(info) });
-        }
-        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
-            // SAFETY: REQUEST_ERROR passes a WINHTTP_ASYNC_RESULT.
-            match unsafe { ffi::async_result(info) } {
-                Some((api, code)) => ctx.on_error(api, code),
-                None => ctx.fail(NetError::backend("WinHTTP", 0, "request error")),
+            wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
+                // SAFETY: READ_COMPLETE completes the read its claim was lent with.
+                unsafe { Claim::resume(self) }.on_read(len as usize);
             }
+            wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
+                // SAFETY: REDIRECT passes the new URL (`len` UTF-16 units).
+                self.on_redirect(unsafe { ffi::redirect_target(info.cast(), len) });
+            }
+            wh::WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
+                // SAFETY: SECURE_FAILURE passes a DWORD of flags.
+                let flags = unsafe { ffi::payload(info) };
+                self.fail(logic::secure_failure_flags(flags.unwrap_or(0)));
+            }
+            wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+                // SAFETY: REQUEST_ERROR passes a WINHTTP_ASYNC_RESULT.
+                match unsafe { ffi::payload::<wh::WINHTTP_ASYNC_RESULT>(info) } {
+                    Some(r) => self.on_error(r.dwResult as u32, r.dwError),
+                    None => self.fail(NetError::backend("WinHTTP", 0, "request error")),
+                }
+            }
+            _ => {}
         }
-        _ => {}
+    }
+
+    fn fail(&self, err: NetError) {
+        Self::fail(self, err);
     }
 }

@@ -1,8 +1,9 @@
 //! Async `WinHTTP` WebSocket on the client's shared session: zero threads.
 //!
-//! Upgrade request (async send / receive / 101) →
-//! `WinHttpWebSocketCompleteUpgrade` → the upgrade request handle is closed.
-//! The socket then runs one outstanding send (or shutdown) and one
+//! The upgrade is a [`Transfer`] like any other request (its deadlines,
+//! redirects and errors are too); once it is answered with 101,
+//! `WinHttpWebSocketCompleteUpgrade` makes the socket of it, and the request
+//! is closed. The socket then runs one outstanding send (or shutdown) and one
 //! outstanding receive at a time, completed through `WRITE_COMPLETE` /
 //! `READ_COMPLETE`. `WinHTTP` answers pings and sends keepalive pings itself
 //! (every 30 s). Messages are capped at `ClientOptions::max_ws_message`
@@ -11,38 +12,33 @@
 //! Dropping the socket sends a close frame, waits for nothing, and closes
 //! the handle.
 //!
-//! Ownership: one [`WsShared`] lent once per `WinHTTP` handle (upgrade
-//! request, socket); each lend is reclaimed by that handle's
-//! `HANDLE_CLOSING`. Buffers `WinHTTP` may still be using live in `WsShared`.
+//! Ownership: one [`WsShared`], lent to `WinHTTP` until the socket's
+//! `HANDLE_CLOSING`. Buffers it may still be using live in there.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
-use super::ffi::{self, Gate, Hinternet};
-use super::{Opened, Session, Strip, open_request};
+use super::Session;
+use super::ffi::{self, Gate, Pump};
+use super::transfer::{self, Transfer};
 use crate::error::NetError;
+use crate::exchange::BodyStream;
+use crate::http::{Method, StatusCode};
 use crate::transport::{Prepared, WsTransport};
-use crate::util::oneshot;
 use crate::ws::{Inbox, MAX_CLOSE_REASON, WsMessage, closed};
 
-/// Notifications the upgrade request and the socket handle.
-const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
-    | wh::WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE
-    | wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
+/// Notifications of a socket.
+const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE
-    | wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
-    | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
     | wh::WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
-    | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
-    | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+    | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE;
 
 /// Receive block: one TLS record's worth. Every receive takes what has
 /// arrived into the block's free space ([`crate::util::read_len`], bounded
@@ -56,9 +52,6 @@ const EMPTY_CLOSE_STATUS: u16 = 1005;
 /// 1001 "going away": the socket was dropped.
 const GOING_AWAY: u16 = 1001;
 
-/// Completion of the handshake.
-type Done = oneshot::Sender<()>;
-
 #[derive(Default)]
 struct WsState {
     /// The payload `WinHTTP` reads until WRITE / SHUTDOWN completes (that of
@@ -66,7 +59,9 @@ struct WsState {
     sending: Option<Bytes>,
     /// What goes after it.
     queue: VecDeque<Bytes>,
-    /// Our close frame went out, or could not.
+    /// [`WinHttpWebSocket`] dropped: closed once the send slot is free,
+    dropped: bool,
+    /// after our close frame went out, or could not.
     shut: bool,
 
     recv_busy: bool,
@@ -80,21 +75,12 @@ struct WsState {
 
 /// State shared by the socket object and the `WinHTTP` callbacks.
 pub(super) struct WsShared {
-    upgrade: Gate,
-    socket: OnceLock<Gate>,
+    socket: Gate,
     /// `ClientOptions::max_ws_message`.
     max_message: usize,
-    /// Connect + session handles, dropped after both `WinHTTP` handles are gone.
-    _session: (ffi::Handle, Arc<Session>),
-    /// Strip credentials on upgrade redirects that leave this origin.
-    strip: Option<Strip>,
-    connect_tx: Done,
-    /// The `connect_ws` future went away before completion.
-    aborted: AtomicBool,
-    /// [`WinHttpWebSocket`] dropped: tear down once the send slot is free.
-    dropped: AtomicBool,
-    /// Pending receive-pump requests (trampoline: one pumper at a time).
-    recv_pumps: AtomicUsize,
+    /// What the socket came from: its session and connect handle go last.
+    _upgrade: Arc<Transfer>,
+    pumps: Pump,
     state: Mutex<WsState>,
 }
 
@@ -114,81 +100,28 @@ pub(super) async fn connect(
     session: &Arc<Session>,
     mut req: Prepared,
 ) -> Result<WinHttpWebSocket, NetError> {
-    req.method = crate::http::Method::GET;
+    req.method = Method::GET;
     // The upgrade is a plain HTTP/1.1 exchange: no QUIC, no body decoding.
     (req.h3, req.decompress) = (false, false);
-    let opened = open_request(session, &req)?;
-    let h = opened.request.raw();
-    ffi::set_flag_option(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET)?;
-    // Keep the upgrade off HTTP/2 (best effort; WinHTTP has no RFC 8441).
-    ffi::tune(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 0u32);
-    ffi::set_callback(h, callback, FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT)?;
-    let Opened {
-        request,
-        connect,
-        strip,
-    } = opened;
-
-    let (connect_tx, connect_rx) = oneshot::channel();
     let max_message = usize::try_from(req.max_ws_message).unwrap_or(usize::MAX);
+    // Dropping `answer`, here or with this future, closes the request.
+    let (tx, mut answer) = BodyStream::channel(&Method::GET);
+    let upgrade = transfer::open(session, req, tx, 1, 0)?;
+    let status = answer.head().await?.status;
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(NetError::Protocol(format!(
+            "websocket upgrade expected 101, got {status}"
+        )));
+    }
     let shared = Arc::new(WsShared {
-        upgrade: Gate::new(request),
-        socket: OnceLock::new(),
+        socket: Gate::new(upgrade.upgrade()?),
         max_message,
-        _session: (connect, Arc::clone(session)),
-        strip,
-        connect_tx,
-        aborted: AtomicBool::new(false),
-        dropped: AtomicBool::new(false),
-        recv_pumps: AtomicUsize::new(0),
+        _upgrade: upgrade,
+        pumps: Pump::default(),
         state: Mutex::default(),
     });
-
-    let lent = match ffi::set_context(shared.upgrade.raw(), &shared) {
-        Ok(lent) => lent,
-        Err(err) => {
-            shared.upgrade.close();
-            return Err(err);
-        }
-    };
-
-    // Abort the handshake if this future is dropped before it resolves.
-    let guard = AbortOnDrop(Some(&shared));
-    let sent = shared.upgrade.call(|h| {
-        // SAFETY: valid request handle; no body; `lent` is its context value.
-        ffi::pending(unsafe { wh::WinHttpSendRequest(h, ptr::null(), 0, ptr::null(), 0, 0, lent) })
-    });
-    if let Some(Err(code)) = sent {
-        shared.fail_upgrade(ffi::map_error("WinHttpSendRequest", code));
-    }
-    connect_rx.await?;
-    guard.disarm();
+    ffi::attach(&shared.socket, &shared, FLAGS)?;
     Ok(WinHttpWebSocket { shared })
-}
-
-/// Closes the upgrade (and a socket published meanwhile) if `connect` is
-/// dropped before it resolves.
-struct AbortOnDrop<'a>(Option<&'a WsShared>);
-
-impl AbortOnDrop<'_> {
-    fn disarm(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AbortOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(shared) = self.0.take() {
-            // Pairs with the publish in `on_upgrade_headers`: one side sees
-            // the other, so a published socket is always closed.
-            shared.aborted.store(true, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
-            shared.upgrade.close();
-            if let Some(socket) = shared.socket.get() {
-                socket.close();
-            }
-        }
-    }
 }
 
 impl WsShared {
@@ -196,78 +129,25 @@ impl WsShared {
         crate::util::lock(&self.state)
     }
 
-    fn fail_upgrade(&self, err: NetError) {
-        self.connect_tx.complete(Err(err));
-        self.upgrade.close();
-    }
-
-    fn on_upgrade_sent(&self) {
-        if let Err(err) = self.upgrade.receive_response() {
-            self.fail_upgrade(err);
-        }
-    }
-
-    fn on_upgrade_headers(self: &Arc<Self>) {
-        let socket = self.upgrade.call(|h| -> Result<ffi::Handle, NetError> {
-            let status = ffi::query_status(h)?;
-            if status != crate::http::StatusCode::SWITCHING_PROTOCOLS {
-                return Err(NetError::Protocol(format!(
-                    "websocket upgrade expected 101, got {status}"
-                )));
-            }
-            // SAFETY: valid upgraded request. Context 0: the callback ignores
-            // the socket until its context is set below.
-            let socket = unsafe { wh::WinHttpWebSocketCompleteUpgrade(h, 0) };
-            ffi::Handle::new(socket, "WinHttpWebSocketCompleteUpgrade")
-        });
-        let socket = match socket {
-            Some(Ok(s)) => s,
-            Some(Err(err)) => return self.fail_upgrade(err),
-            None => return,
-        };
-        // Still private (an abort cannot close it under us): install the
-        // callback, then the context (a second lend, reclaimed by the
-        // socket's HANDLE_CLOSING). A failure drops (closes) the handle
-        // while its context is still 0.
-        if let Err(err) = ffi::set_callback(socket.raw(), callback, FLAGS) {
-            return self.fail_upgrade(err);
-        }
-        if let Err(err) = ffi::set_context(socket.raw(), self) {
-            return self.fail_upgrade(err);
-        }
-        // Publish: from here on the socket is closed only through its gate.
-        let gate = self.socket.get_or_init(|| Gate::new(socket));
-        fence(Ordering::SeqCst);
-        // The request handle is no longer needed after the upgrade.
-        self.upgrade.close();
-        if self.aborted.load(Ordering::SeqCst) {
-            gate.close();
-            return;
-        }
-        self.connect_tx.complete(Ok(()));
-    }
-
     // —— send ——
 
     /// Send the message in `state.sending`; without one, our close frame.
     fn issue_send(&self, text: Option<&Bytes>) {
-        let rc = self.socket.get().and_then(|g| {
-            g.call(|h| match text {
-                // SAFETY: the payload is kept alive in `state.sending` until
-                // the matching completion (or HANDLE_CLOSING); its length was
-                // checked.
-                Some(text) => unsafe {
-                    wh::WinHttpWebSocketSend(
-                        h,
-                        wh::WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                        text.as_ptr().cast(),
-                        text.len() as u32,
-                    )
-                },
-                // SAFETY: no payload. Shutdown (unlike Close) may overlap the
-                // receive lane.
-                None => unsafe { wh::WinHttpWebSocketShutdown(h, GOING_AWAY, ptr::null(), 0) },
-            })
+        let rc = self.socket.call(|h| match text {
+            // SAFETY: the payload is kept alive in `state.sending` until
+            // the matching completion (or HANDLE_CLOSING); its length was
+            // checked.
+            Some(text) => unsafe {
+                wh::WinHttpWebSocketSend(
+                    h,
+                    wh::WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                    text.as_ptr().cast(),
+                    text.len() as u32,
+                )
+            },
+            // SAFETY: no payload. Shutdown (unlike Close) may overlap the
+            // receive lane.
+            None => unsafe { wh::WinHttpWebSocketShutdown(h, GOING_AWAY, ptr::null(), 0) },
         });
         match rc {
             Some(0 | ERROR_IO_PENDING) => {}
@@ -285,33 +165,21 @@ impl WsShared {
         };
         match next {
             Some(text) => self.issue_send(Some(&text)),
-            None => self.teardown_if_dropped(),
+            None => self.teardown(),
         }
     }
 
     // —— receive ——
 
-    /// Keep one receive in flight while someone waits. Trampolined like the
-    /// HTTP body pump.
+    /// Keep one receive in flight while someone waits.
     fn pump_recv(&self) {
-        if self.recv_pumps.fetch_add(1, Ordering::AcqRel) != 0 {
-            return;
-        }
-        let mut handled = 1;
-        loop {
-            self.issue_recv();
-            let requested = self.recv_pumps.fetch_sub(handled, Ordering::AcqRel);
-            if requested == handled {
-                return;
-            }
-            handled = requested - handled;
-        }
+        self.pumps.run(|| self.issue_recv());
     }
 
     fn issue_recv(&self) {
         let dst = {
             let mut s = self.state();
-            if s.recv_busy || !s.inbox.wants() || self.dropped.load(Ordering::Acquire) {
+            if s.recv_busy || !s.inbox.wants() || s.dropped {
                 return;
             }
             s.recv_busy = true;
@@ -325,20 +193,18 @@ impl WsShared {
             s.rx_lent = want;
             dst
         };
-        let rc = self.socket.get().and_then(|g| {
-            g.call(|h| {
-                // SAFETY: `rx`'s spare capacity lives in the shared state (not
-                // touched while `recv_busy`) until HANDLE_CLOSING.
-                unsafe {
-                    wh::WinHttpWebSocketReceive(
-                        h,
-                        dst.0.cast(),
-                        dst.1 as u32,
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                    )
-                }
-            })
+        let rc = self.socket.call(|h| {
+            // SAFETY: `rx`'s spare capacity lives in the shared state (not
+            // touched while `recv_busy`) until HANDLE_CLOSING.
+            unsafe {
+                wh::WinHttpWebSocketReceive(
+                    h,
+                    dst.0.cast(),
+                    dst.1 as u32,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            }
         });
         match rc {
             Some(0 | ERROR_IO_PENDING) => {}
@@ -361,7 +227,7 @@ impl WsShared {
             s.inbox.end(err)
         };
         waker.into_iter().for_each(Waker::wake);
-        self.teardown_if_dropped();
+        self.teardown();
     }
 
     fn on_read(&self, status: wh::WINHTTP_WEB_SOCKET_STATUS) {
@@ -414,19 +280,17 @@ impl WsShared {
         let mut code = 0u16;
         let mut reason = [0u8; MAX_CLOSE_REASON];
         let mut len = 0u32;
-        let rc = self.socket.get().and_then(|g| {
-            g.call(|h| {
-                // SAFETY: out-buffers valid for the call.
-                unsafe {
-                    wh::WinHttpWebSocketQueryCloseStatus(
-                        h,
-                        &raw mut code,
-                        reason.as_mut_ptr().cast(),
-                        reason.len() as u32,
-                        &raw mut len,
-                    )
-                }
-            })
+        let rc = self.socket.call(|h| {
+            // SAFETY: out-buffers valid for the call.
+            unsafe {
+                wh::WinHttpWebSocketQueryCloseStatus(
+                    h,
+                    &raw mut code,
+                    reason.as_mut_ptr().cast(),
+                    reason.len() as u32,
+                    &raw mut len,
+                )
+            }
         });
         let close = match rc {
             Some(0) if code == EMPTY_CLOSE_STATUS => Ok(None),
@@ -445,52 +309,40 @@ impl WsShared {
             }
         };
         waker.into_iter().for_each(Waker::wake);
-        self.teardown_if_dropped();
+        self.teardown();
     }
 
-    fn on_error(&self, h: Hinternet, info: *const c_void) {
-        let is_socket = self.socket.get().is_some_and(|g| g.raw() == h);
-        if !is_socket {
-            // SAFETY: request handles pass a WINHTTP_ASYNC_RESULT.
-            return self.fail_upgrade(unsafe { ffi::async_error(info) });
-        }
-        let (op, err) = if info.is_null() {
-            (-1, NetError::backend("WinHTTP", 0, "websocket error"))
-        } else {
-            // SAFETY: websocket handles pass a WINHTTP_WEB_SOCKET_ASYNC_RESULT
-            // (read unaligned, like every other OS payload).
-            let r = unsafe {
-                info.cast::<wh::WINHTTP_WEB_SOCKET_ASYNC_RESULT>()
-                    .read_unaligned()
-            };
-            let api = match r.Operation {
-                wh::WINHTTP_WEB_SOCKET_SEND_OPERATION => "WinHttpWebSocketSend",
-                wh::WINHTTP_WEB_SOCKET_RECEIVE_OPERATION => "WinHttpWebSocketReceive",
-                wh::WINHTTP_WEB_SOCKET_CLOSE_OPERATION => "WinHttpWebSocketClose",
-                _ => "WinHttpWebSocketShutdown",
-            };
-            (r.Operation, ffi::map_error(api, r.AsyncResult.dwError))
-        };
-        self.failed(err, op == wh::WINHTTP_WEB_SOCKET_RECEIVE_OPERATION);
+    fn on_error(&self, result: Option<wh::WINHTTP_WEB_SOCKET_ASYNC_RESULT>) {
+        use wh::WINHTTP_WEB_SOCKET_RECEIVE_OPERATION as RECEIVE;
+        // (Unnamed, it frees no buffer: a send may still be reading its own.)
+        let (op, err) = result.map_or_else(
+            || {
+                let err = NetError::backend("WinHTTP", 0, "websocket error");
+                (RECEIVE, err)
+            },
+            |r| {
+                let api = match r.Operation {
+                    wh::WINHTTP_WEB_SOCKET_SEND_OPERATION => "WinHttpWebSocketSend",
+                    RECEIVE => "WinHttpWebSocketReceive",
+                    wh::WINHTTP_WEB_SOCKET_CLOSE_OPERATION => "WinHttpWebSocketClose",
+                    _ => "WinHttpWebSocketShutdown",
+                };
+                (r.Operation, ffi::map_error(api, r.AsyncResult.dwError))
+            },
+        );
+        self.failed(err, op == RECEIVE);
     }
 
-    // —— teardown ——
-
-    fn teardown_if_dropped(&self) {
-        if self.dropped.load(Ordering::Acquire) {
-            self.teardown();
-        }
-    }
-
-    /// After drop: send a close frame if the connection is still healthy
-    /// (never waiting for the peer), then close the handle.
+    /// After drop: once nothing is being sent, send a close frame if the
+    /// connection is still healthy (never waiting for the peer), then close
+    /// the handle.
     fn teardown(&self) {
         let polite = {
             let mut s = self.state();
-            if s.sending.is_some() {
-                return; // its completion calls back here
+            if !s.dropped || s.sending.is_some() {
+                return; // the drop, or its completion, calls back here
             }
-            let polite = s.inbox.check().is_ok() && !s.shut;
+            let polite = !s.shut && s.inbox.check().is_ok();
             if polite {
                 s.shut = true;
                 s.sending = Some(Bytes::new());
@@ -500,8 +352,8 @@ impl WsShared {
         if polite {
             // A rejection closes the handle via `failed`.
             self.issue_send(None);
-        } else if let Some(socket) = self.socket.get() {
-            socket.close();
+        } else {
+            self.socket.close();
         }
     }
 }
@@ -537,81 +389,41 @@ impl WsTransport for WinHttpWebSocket {
 
 impl Drop for WinHttpWebSocket {
     fn drop(&mut self) {
-        self.shared.dropped.store(true, Ordering::Release);
-        self.shared.state().queue.clear();
+        {
+            let mut s = self.shared.state();
+            s.dropped = true;
+            s.queue.clear();
+        }
         self.shared.teardown();
     }
 }
 
-/// The status callback of the upgrade request and of the socket.
-unsafe extern "system" fn callback(
-    h: Hinternet,
-    context: usize,
-    status: u32,
-    info: *mut c_void,
-    len: u32,
-) {
-    if context == 0 {
-        return;
-    }
-    if status == wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-        // SAFETY: each handle (upgrade request, socket) holds one lend set as
-        // its context; HANDLE_CLOSING is its last notification.
-        let shared = unsafe { ffi::reclaim::<WsShared>(context) };
-        // Dropping the context may complete (wake) a pending connect.
-        rt::os_callback(|| drop(shared));
-        return;
-    }
-    // SAFETY: the lend is live until this handle's HANDLE_CLOSING.
-    let shared = unsafe { ffi::borrow::<WsShared>(context) };
-    let handled = rt::os_callback(|| dispatch(&shared, h, status, info, len));
-    if handled.is_none() {
-        // A waker panicked: fail everything, contained again.
-        rt::os_callback(|| {
-            shared.fail_upgrade(NetError::io("WinHTTP callback panicked"));
-            shared.failed(NetError::io("WinHTTP callback panicked"), true);
-            if let Some(socket) = shared.socket.get() {
-                socket.close();
-            }
-        });
-    }
-}
-
-/// One notification for a live upgrade / socket.
-fn dispatch(shared: &Arc<WsShared>, h: Hinternet, status: u32, info: *mut c_void, len: u32) {
-    match status {
-        wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => shared.on_upgrade_sent(),
-        wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => shared.on_upgrade_headers(),
-        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE if !info.is_null() => {
-            // SAFETY: websocket READ_COMPLETE passes a WINHTTP_WEB_SOCKET_STATUS.
-            let st = unsafe {
-                info.cast::<wh::WINHTTP_WEB_SOCKET_STATUS>()
-                    .read_unaligned()
-            };
-            shared.on_read(st);
-        }
-        // Without its status the receive lane would stay busy for good.
-        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => shared.failed(
-            NetError::backend("WinHTTP", 0, "websocket read completed without a status"),
-            true,
-        ),
-        wh::WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
-        | wh::WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
-        | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE => shared.sent(),
-        wh::WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
-            // SAFETY: SECURE_FAILURE passes a DWORD of flags.
-            shared.fail_upgrade(unsafe { ffi::secure_failure(info) });
-        }
-        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => shared.on_error(h, info),
-        wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
-            if let Some(strip) = &shared.strip {
-                // SAFETY: REDIRECT passes the new URL (`len` UTF-16 units).
-                let next = unsafe { ffi::redirect_target(info.cast(), len) };
-                if let Err(err) = strip.on_redirect(&shared.upgrade, next.as_ref()) {
-                    shared.fail_upgrade(err);
+impl ffi::Notified for WsShared {
+    fn notify(self: &Arc<Self>, status: u32, info: *const c_void, _: u32) {
+        match status {
+            wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
+                // SAFETY: websocket READ_COMPLETE passes a WINHTTP_WEB_SOCKET_STATUS.
+                if let Some(status) = unsafe { ffi::payload(info) } {
+                    self.on_read(status);
+                } else {
+                    // Without its status the receive lane would stay busy for good.
+                    let why = "websocket read completed without a status";
+                    self.failed(NetError::backend("WinHTTP", 0, why), true);
                 }
             }
+            wh::WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
+            | wh::WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
+            | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE => self.sent(),
+            wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+                // SAFETY: websocket handles pass a WINHTTP_WEB_SOCKET_ASYNC_RESULT.
+                self.on_error(unsafe { ffi::payload(info) });
+            }
+            _ => {}
         }
-        _ => {}
+    }
+
+    fn fail(&self, err: NetError) {
+        self.failed(err, true);
+        self.socket.close();
     }
 }
