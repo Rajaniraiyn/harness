@@ -647,6 +647,29 @@ impl Drop for Console {
 
 #[cfg(test)]
 mod tests {
+    /// The system reads UTF-8, broken or not, as std does, but for how many
+    /// U+FFFD stand for one broken place.
+    #[test]
+    fn widens_as_std_does() {
+        let mut wide = vec![7; 3];
+        // Whole, cut short, a lone byte, a surrogate, too long a form.
+        for text in [
+            &b""[..],
+            "a\u{e9}\u{20ac}\u{1f600}\r\n\u{1b}[0m".as_bytes(),
+            b"a\xf0\x9f\x98",
+            b"\xe2\x82b\x80",
+            b"\xed\xa0\x80",
+            b"\xc0\xaf\xf5",
+        ] {
+            super::widen(text, &mut wide);
+            let mut std: Vec<u16> = String::from_utf8_lossy(text).encode_utf16().collect();
+            for units in [&mut wide, &mut std] {
+                units.dedup_by(|a, b| (*a, *b) == (0xfffd, 0xfffd));
+            }
+            assert_eq!(wide, std, "{text:x?}");
+        }
+    }
+
     /// Run by the test below in a process of its own.
     #[test]
     #[ignore = "crashes"]
