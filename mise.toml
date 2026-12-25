@@ -64,13 +64,8 @@ run = ["{% if usage.binary == 'target/debug/harness' %}cargo build -q{% endif %}
 # On Linux with a recorded profile: mise.linux.toml.
 [tasks.build]
 extends = "nightly"
-description = "The release binary, fast and small: target/dist/harness"
+description = "The release binary: target/dist/harness"
 run = "cargo --config .cargo/dist.toml build --release -p harness"
-
-[tasks.build-min]
-extends = "nightly"
-description = "The smallest release binary: target/dist/min/harness"
-run = "cargo --config .cargo/dist-min.toml build --profile min -p harness"
 
 [tasks.models]
 extends = "cargo"
@@ -103,7 +98,7 @@ extends = "nightly"
 hide = true
 run = [
   "cargo --config .cargo/dist.toml check --release -p harness --target aarch64-apple-darwin --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc",
-  "cargo --config .cargo/dist-min.toml check --profile min -p harness --target aarch64-apple-darwin --target x86_64-pc-windows-msvc",
+  "cargo --config .cargo/profiled.toml check --release -p harness --target x86_64-unknown-linux-gnu",
 ]
 
 [tasks.check-targets]

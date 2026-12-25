@@ -1,21 +1,13 @@
-# Fast and small: `build --release`.
+# The release binary: `build --release`.
 include = ["dist-common.toml"]
 
 [unstable]
-# None: without std's backtrace symbolizer, which has nothing to work with in
-# a stripped binary (160 KB).
-build-std-features = []
+build-std-features = ["optimize_for_size"]
 
 [build]
 artifact-dir = "target/dist"
 
-# (What it makes does not fit Windows' unwind tables.)
+# Shares repeated instruction runs: 9 KB less, 3 µs more CPU per key. (Not what
+# Windows' unwind tables can say.)
 [target.'cfg(not(windows))']
-rustflags = ["-Cllvm-args=-enable-machine-outliner=optimistic-pgo"]
-
-# std's hot crates, at the level of ours.
-[profile.release.package]
-core.opt-level = 3
-alloc.opt-level = 3
-hashbrown.opt-level = 3
-compiler_builtins.opt-level = 3
+rustflags = ["-Cllvm-args=-enable-machine-outliner=always"]

@@ -167,29 +167,15 @@ opt-level = 2
 inherits = "dev"
 opt-level = 3
 
-# Speed where bytes flow or keys repaint, size everywhere else. What is cold
-# in a fast crate, the profile recorded by `mise run build` makes small again.
-# (Generic code is built where it is used, so with that crate's level.)
+# Small, all of it. (With "3" for the crates where bytes flow: 171 KB more, and
+# 2 of 17 million cycles less for a reply of 400 KB.) What a measurement finds hot says
+# so itself: `#[optimize(speed)]`. Linux: .cargo/profiled.toml.
 [profile.release]
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
 opt-level = "z"
-
-[profile.release.package]
-agent.opt-level = 3
-app.opt-level = 3
-edit.opt-level = 3
-find.opt-level = 3
-json.opt-level = 3
-llm.opt-level = 3
-memchr.opt-level = 3
-paint.opt-level = 3
-rt.opt-level = 3
-sse.opt-level = 3
-text.opt-level = 3
-vt.opt-level = 3
 
 [profile.release.build-override]
 opt-level = 3
@@ -199,24 +185,6 @@ codegen-units = 16
 # names in it would not match; a directory of its own.
 [profile.record]
 inherits = "release"
-
-# `mise run build-min`: size first.
-[profile.min]
-inherits = "release"
-
-[profile.min.package]
-agent.opt-level = "z"
-app.opt-level = "z"
-edit.opt-level = "z"
-find.opt-level = "z"
-json.opt-level = "z"
-llm.opt-level = "z"
-memchr.opt-level = "z"
-paint.opt-level = "z"
-rt.opt-level = "z"
-sse.opt-level = "z"
-text.opt-level = "z"
-vt.opt-level = "z"
 
 # A proof may stand on another: `#[kani::stub]`.
 [workspace.metadata.kani.unstable]
