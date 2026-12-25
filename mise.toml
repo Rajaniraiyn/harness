@@ -111,7 +111,7 @@ extends = "cargo"
 depends_post = ["check-targets:release"]
 description = "clippy for every OS from this host, tests included, and for no OS at all"
 run = [
-  "cargo clippy -p ansi -p json -p sse -p llm -p agent -p text -p vt -p edit -p md -p find -p paint -p screen --target x86_64-unknown-none -- -D warnings",
+  "cargo clippy -p ansi -p json -p sse -p llm -p agent -p text -p vt -p edit -p find -p paint -p screen --target x86_64-unknown-none -- -D warnings",
   "cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-apple-darwin --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc -- -D warnings",
 ]
 

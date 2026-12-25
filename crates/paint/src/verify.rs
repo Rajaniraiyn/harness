@@ -49,14 +49,8 @@ pub(crate) fn prop_ascii_layout(prefix: usize, len: usize, width: NonZeroUsize) 
 
 /// The frame's rows fit: at least one input row, menu ≤ min(6, h−1),
 /// input ≤ `max_rows`, total ≤ h.
-pub(crate) fn prop_budget(
-    h: NonZeroUsize,
-    max_rows: usize,
-    items: usize,
-    notes: usize,
-    wants_footer: bool,
-) {
-    let (input, menu, above, footer) = budget(h, max_rows, items, notes, wants_footer);
+pub(crate) fn prop_budget(h: NonZeroUsize, max_rows: usize, items: usize, notes: usize) {
+    let (input, menu, above) = budget(h, max_rows, items, notes);
     let h = h.get();
     assert!(input >= 1 && input <= max_rows.max(1), "input rows {input}");
     assert!(
@@ -64,11 +58,7 @@ pub(crate) fn prop_budget(
         "menu rows {menu}"
     );
     assert!(above <= notes && above <= h / 2, "rows above {above}");
-    assert!(footer <= usize::from(wants_footer), "footer {footer}");
-    assert!(
-        input + menu + above + footer <= h,
-        "{input}+{menu}+{above}+{footer} > {h}"
-    );
+    assert!(input + menu + above <= h, "{input}+{menu}+{above} > {h}");
 }
 
 /// The window shows the cursor row, never more than the budget, and uses
@@ -97,7 +87,7 @@ mod tests {
 
     use super::{ROW, prop_ascii_layout, prop_budget, prop_window, some};
     use crate::layout::{Pos, layout, row_start, row_start_of_cells};
-    use crate::{Caps, Item, Line, Menu, Painter, Size, Style, Token, Unchanged, View, uni};
+    use crate::{Caps, Item, Menu, Painter, Size, Span, Style, Token, Unchanged, View, uni};
 
     /// What the proofs of [`prop_ascii_layout`]'s halves take for granted.
     #[test]
@@ -181,10 +171,9 @@ mod tests {
     #[test]
     fn budget_and_window() {
         bolero::check!()
-            .with_type::<(u8, u8, u8, u8, bool)>()
-            .for_each(|&(h, m, i, n, f)| {
-                let h = some(usize::from(h).max(1));
-                prop_budget(h, m.into(), i.into(), n.into(), f);
+            .with_type::<(u8, u8, u8, u8)>()
+            .for_each(|&(h, m, i, n)| {
+                prop_budget(some(usize::from(h).max(1)), m.into(), i.into(), n.into());
             });
         bolero::check!()
             .with_type::<(u8, u8, u8, u8)>()
@@ -248,7 +237,7 @@ mod tests {
         let t = "abcdefghijkl";
         assert_eq!(
             frame(&mut p, &view(t, 12), size(10)),
-            "\x1b[?25l\r\x1b[J\x1b[1;36m> \x1b[0mabcdefghijkl\x1b[5G\x1b[?25h"
+            "\x1b[?25l\r\x1b[J> abcdefghijkl\x1b[5G\x1b[?25h"
         );
         assert_eq!(
             frame(&mut p, &view(t, 2), size(10)),
@@ -271,7 +260,7 @@ mod tests {
         let v = view("abcdefgh", 8);
         assert_eq!(
             frame(&mut p, &v, size(10)),
-            "\x1b[?25l\r\x1b[J\x1b[1;36m> \x1b[0mabcdefgh\r\n\x1b[1G\x1b[?25h"
+            "\x1b[?25l\r\x1b[J> abcdefgh\r\n\x1b[1G\x1b[?25h"
         );
         p.invalidate();
         assert!(frame(&mut p, &v, size(10)).starts_with("\x1b[?25l\x1b[1A\r"));
@@ -281,7 +270,7 @@ mod tests {
         assert!(
             String::from_utf8(out)
                 .expect("utf-8")
-                .ends_with("\x1b[0mabcdefgh\r\n\x1b[?25h")
+                .ends_with("> abcdefgh\r\n\x1b[?25h")
         );
     }
 
@@ -292,8 +281,8 @@ mod tests {
         assert_eq!(
             frame(&mut p, &v, size(80)),
             "\x1b[?2026h\x1b[?25l\r\x1b[J\
-             \x1b]133;A;cl=w\x07\x1b[1;36m> \x1b[0m\x1b]133;B\x07ab\r\n\
-             \x1b]133;A;k=s\x07  \x1b]133;B\x07cd\
+             \x1b]133;A;cl=w\x07> \x1b]133;B\x07ab\r\n\
+             \x1b]133;A;k=s\x07. \x1b]133;B\x07cd\
              \x1b[5G\x1b[?25h\x1b[?2026l"
         );
         let mut out = Vec::new();
@@ -346,8 +335,8 @@ mod tests {
         });
         assert_eq!(
             frame(&mut p, &v, size(20)),
-            "\x1b[?25l\r\x1b[J\x1b[1;36m> \x1b[0m\x1b[4;36m@s\x1b[0m\
-             \r\n  \x1b[1;36m›\x1b[0m \x1b[1;36ms\x1b[0m\x1b[1mrc/\x1b[0m\
+            "\x1b[?25l\r\x1b[J> \x1b[4;36m@s\x1b[0m\
+             \r\n  \x1b[7m› \x1b[0m\x1b[1;7ms\x1b[0m\x1b[7mrc/\x1b[0m\x1b[7m \x1b[0m\
              \r\n    main.rs  \x1b[2msrc/\x1b[0m\
              \x1b[2A\x1b[5G\x1b[?25h"
         );
@@ -382,7 +371,7 @@ mod tests {
         let f = frame(&mut p, &v, Size::new(20, 2));
         assert_eq!(f.matches("\r\n").count(), 1, "{f:?}");
         assert!(
-            f.contains("›\x1b[0m \x1b[1mc") && f.contains("\x1b[2m 3/3\x1b[0m"),
+            f.contains("› \x1b[0m\x1b[7mc") && f.contains("\x1b[2m 3/3\x1b[0m"),
             "{f:?}"
         );
         let f = frame(&mut Painter::new(STYLED), &v, Size::new(4, 2));
@@ -413,7 +402,7 @@ mod tests {
         assert!(f.contains("see \x1b[4;36m@s\x1b[0m"), "{f:?}");
         assert!(f.contains("\x1b[2m↓\x1b[0m"), "rows below hidden: {f:?}");
         assert!(
-            !f.contains("omega") && f.contains("      \x1b[1;36m›\x1b[0m \x1b[1;36ms"),
+            !f.contains("omega") && f.contains("      \x1b[7m› \x1b[0m\x1b[1;7ms"),
             "{f:?}"
         );
         v.menu = None;
@@ -466,7 +455,7 @@ mod tests {
         v.placeholder = "message";
         assert_eq!(
             frame(&mut p, &v, Size::new(6, 24)),
-            "\x1b[?25l\r\x1b[J\x1b[1;36m> \x1b[0m\x1b[2;3mmes\x1b[0m\x1b[3G\x1b[?25h"
+            "\x1b[?25l\r\x1b[J> \x1b[2;3mmes\x1b[0m\x1b[3G\x1b[?25h"
         );
     }
 
@@ -474,11 +463,14 @@ mod tests {
     fn notes_are_above_the_input() {
         let mut p = Painter::new(STYLED);
         let mut v = view("hi", 2);
-        let dim = |text| Line::new(text, Style::PLAIN.dim());
-        let notes = [dim("working"), dim("> ").with("and then", Style::PLAIN)];
+        let dim = |text| (text, Style::PLAIN.dim());
+        let notes = [
+            [dim("working"), Span::default()],
+            [dim("> "), ("and then", Style::PLAIN)],
+        ];
         v.notes = &notes;
         let f = frame(&mut p, &v, Size::new(9, 24));
-        let want = "\x1b[2mworking\x1b[0m\r\n\x1b[2m> \x1b[0mand th\r\n\x1b[1;36m> \x1b[0mhi";
+        let want = "\x1b[2mworking\x1b[0m\r\n\x1b[2m> \x1b[0mand th\r\n> hi";
         assert!(f.contains(want), "{f:?}");
         assert_eq!((p.shown().notes, p.cursor()), (2, (2, 4)));
         p.check();
@@ -488,34 +480,6 @@ mod tests {
             assert_eq!(p.shown().notes, notes);
         }
         p.check();
-    }
-
-    /// It is under the menu, and the first thing a short screen does without.
-    #[test]
-    fn the_footer_is_below_all() {
-        let mut p = Painter::new(STYLED);
-        let mut v = view("hi", 2);
-        let footer = Line::new("a model and more", Style::PLAIN.dim());
-        v.footer = Some(&footer);
-        assert_eq!(
-            frame(&mut p, &v, Size::new(9, 24)),
-            "\x1b[?25l\r\x1b[J\x1b[1;36m> \x1b[0mhi\r\n\x1b[2ma model \x1b[0m\x1b[1A\x1b[5G\x1b[?25h"
-        );
-        v.menu = Some(Menu {
-            items: &ITEMS,
-            selected: 0,
-            top: 0,
-            start: 0,
-        });
-        let f = frame(&mut p, &v, size(40));
-        assert!(f.contains("ng/folder/\x1b[0m\r\n\x1b[2ma model"), "{f:?}");
-        assert!(f.ends_with("\x1b[4A\x1b[5G\x1b[?25h"), "{f:?}");
-        frame(&mut p, &v, Size::new(40, 6));
-        assert_eq!((p.shown().footer, p.shown().menu), (0, 3));
-        // What is left behind has none.
-        let mut out = Vec::new();
-        p.finish(&v, size(40), &mut out);
-        assert!(!String::from_utf8_lossy(&out).contains("model"));
     }
 
     #[test]
@@ -558,18 +522,15 @@ mod tests {
         assert_eq!(f, "\x1b[?25l\r\x1b[Jstuvwxyz0123\x1b[3G\x1b[?25h");
         let f = frame(&mut p, &view(body, 0), size(10));
         assert_eq!(window_of(&p), (0, 2));
-        assert!(
-            f.contains("\x1b[0mabcdefghijklmnopqr\x1b[1A\x1b[3G"),
-            "{f:?}"
-        );
+        assert!(f.contains("> abcdefghijklmnopqr\x1b[1A\x1b[3G"), "{f:?}");
     }
 
     #[test]
     fn controls_never_reach_the_terminal() {
         let mut p = Painter::new(STYLED);
         let f = frame(&mut p, &view("a\x1b[2Jb\tc\u{9b}d", 0), size(80));
-        assert!(f.contains("\x1b[0ma?[2Jb    c?d"), "{f:?}");
-        p.print_above(&Line::new("x\x07y\r\nz", Style::PLAIN));
+        assert!(f.contains("> a?[2Jb    c?d"), "{f:?}");
+        p.print_above(&[("x\x07y\r\nz", Style::PLAIN)]);
         let f = frame(&mut p, &view("", 0), size(80));
         assert!(f.contains("x?y?z\r\n"), "CR LF is one cluster: one `?`");
     }
@@ -580,8 +541,8 @@ mod tests {
         let v = view("hi", 2);
         frame(&mut p, &v, size(20));
         let red = Style::PLAIN.fg(crate::Color(9)).bold();
-        p.print_above(&Line::new("o", Style::PLAIN).with("ne", red));
-        p.print_above(&Line::new("two", Style::PLAIN));
+        p.print_above(&[("o", Style::PLAIN), ("ne", red)]);
+        p.print_above(&[("two", Style::PLAIN)]);
         assert_eq!(
             frame(&mut p, &v, size(20)),
             "\x1b[?25l\r\x1b[Jone\r\ntwo\r\n> hi\x1b[5G\x1b[?25h",
@@ -589,7 +550,7 @@ mod tests {
         );
         assert_eq!(frame(&mut p, &v, size(20)), "", "nothing left");
         let mut p = Painter::new(STYLED);
-        p.print_above(&Line::new("two", red));
+        p.print_above(&[("two", red)]);
         assert!(frame(&mut p, &v, size(20)).contains("\x1b[1;91mtwo\x1b[0m\r\n"));
     }
 
@@ -597,16 +558,14 @@ mod tests {
     fn the_live_line_shows_its_last_rows() {
         let mut p = Painter::new(Caps::PLAIN);
         let mut v = view("hi", 2);
-        let line = Line::new("abcdefghijkl", Style::PLAIN);
-        v.live = Some(&line);
+        v.live = ("abcdefghijkl", Style::PLAIN);
         assert_eq!(
             frame(&mut p, &v, Size::new(5, 9)),
             "\x1b[?25l\r\x1b[Jabcdefghijkl\r\n> hi\x1b[5G\x1b[?25h"
         );
         assert_eq!((p.shown().live, p.cursor()), (3, (3, 4)));
         // A row filled to the margin is one row.
-        let line = Line::new("abcdefghij", Style::PLAIN);
-        v.live = Some(&line);
+        v.live = ("abcdefghij", Style::PLAIN);
         assert_eq!(
             frame(&mut p, &v, Size::new(5, 9)),
             "\x1b[?25l\x1b[3A\r\x1b[Jabcdefghij\r\n> hi\x1b[5G\x1b[?25h"
@@ -622,27 +581,18 @@ mod tests {
     fn a_growing_line_is_written_once() {
         let mut p = Painter::new(STYLED);
         let mut v = view("hi", 2);
-        let dim = Style::PLAIN.dim();
-        let [one, two, cluster] = ["one", "one two", "one two\u{301}"].map(|t| Line::new(t, dim));
-        v.live = Some(&one);
+        v.live = ("one", Style::PLAIN.dim());
         frame(&mut p, &v, size(20));
         assert_eq!(frame(&mut p, &v, size(20)), "", "nothing to do");
-        v.live = Some(&two);
+        v.live.0 = "one two";
         assert_eq!(
             frame(&mut p, &v, size(20)),
             "\x1b[1A\x1b[4G\x1b[2m two\x1b[0m\x1b[1B\x1b[5G"
         );
-        v.live = Some(&cluster);
+        v.live.0 = "one two\u{301}";
         assert!(frame(&mut p, &v, size(20)).contains("\x1b[J"), "a cluster");
-        v.live = Some(&one);
+        v.live.0 = "one";
         assert!(frame(&mut p, &v, size(20)).contains("\x1b[J"), "shorter");
-        let bold = one.clone().with(" b", dim.bold());
-        v.live = Some(&bold);
-        let more = "\x1b[1A\x1b[4G\x1b[1;2m b\x1b[0m\x1b[1B\x1b[5G";
-        assert_eq!(frame(&mut p, &v, size(20)), more, "in another style");
-        let bold = Line::new("one b", dim.bold());
-        v.live = Some(&bold);
-        assert!(frame(&mut p, &v, size(20)).contains("\x1b[J"), "restyled");
     }
 
     /// However a line grew, the screen is as if it had been painted at once,
@@ -674,20 +624,18 @@ mod tests {
                 let mut p = Painter::new(STYLED);
                 let mut s = Screen::new(w.into(), h.into());
                 s.set_reflow(true);
-                let mut line = Line::default();
+                let mut line = String::new();
                 for piece in pieces.iter().take(24) {
-                    let bold = Style::PLAIN.bold();
-                    let style = if piece & 32 == 0 { Style::PLAIN } else { bold };
-                    line.push(MORE[usize::from(piece % 8)], style);
+                    line.push_str(MORE[usize::from(piece % 8)]);
                     let mut v = view("hi", 1);
-                    v.live = Some(&line);
+                    v.live = (&line, Style::PLAIN.dim());
                     s.feed(frame(&mut p, &v, Size::new(w, h)).as_bytes());
                     let got: Vec<_> = rows(&s);
                     assert_eq!(got, at_once(&v, w), "{line:?} at {w}x{h}");
                     assert_eq!((s.cursor().row, s.cursor().col), p.cursor());
                 }
                 let mut v = view("hi", 1);
-                v.live = Some(&line);
+                v.live = (&line, Style::PLAIN.dim());
                 s.resize(to.into(), h.into());
                 s.feed(frame(&mut p, &v, Size::new(to, h)).as_bytes());
                 if p.restarts() == 0 && s.scrollback().is_empty() {
@@ -819,7 +767,6 @@ mod tests {
         menu: Option<(usize, usize)>,
         notes: usize,
         live: usize,
-        footer: bool,
     }
 
     impl Ed {
@@ -831,7 +778,6 @@ mod tests {
                 menu: None,
                 notes: 0,
                 live: 0,
-                footer: false,
             }
         }
 
@@ -898,7 +844,7 @@ mod tests {
             for (i, row) in self.text.split('\n').enumerate() {
                 let r = at..at + row.len();
                 at = r.end + 1;
-                let mut s = String::from(if i == 0 { "> " } else { "  " });
+                let mut s = String::from(if i == 0 { "> " } else { ". " });
                 let mut k = r.start;
                 for t in self
                     .tokens
@@ -989,9 +935,8 @@ mod tests {
                     label: &t.1,
                 })
                 .collect();
-            let note = Line::new("working", Style::PLAIN).with(" hard", Style::PLAIN.bold());
-            let notes = [note.clone(), note.clone(), note.clone(), note];
-            let live = Line::new(&LIVE.repeat(self.ed.live), Style::PLAIN.dim());
+            let notes = [[("working", Style::PLAIN), (" hard", Style::PLAIN)]; 4];
+            let live = LIVE.repeat(self.ed.live);
             let v = View {
                 prompt: "> ",
                 text: &self.ed.text,
@@ -1005,8 +950,7 @@ mod tests {
                     start,
                 }),
                 notes: &notes[..self.ed.notes],
-                footer: self.ed.footer.then_some(&notes[0]),
-                live: Some(&live),
+                live: (&live, Style::PLAIN.dim()),
                 unchanged: None,
             };
             let size = self.size();
@@ -1117,8 +1061,7 @@ mod tests {
                     ctx()
                 );
                 assert!(
-                    shown.live + shown.notes + shown.input + shown.menu + shown.footer
-                        <= usize::from(self.h),
+                    shown.live + shown.notes + shown.input + shown.menu <= usize::from(self.h),
                     "rows: {}",
                     ctx()
                 );
@@ -1144,7 +1087,7 @@ mod tests {
                 let mut line = format!("#{}:", self.printed);
                 line.extend((0..len).map(|k| char::from(b'a' + ((k + i) % 26) as u8)));
                 let style = Style::PLAIN.fg(crate::Color(2));
-                self.p.print_above(&Line::new(&line, style));
+                self.p.print_above(&[(&line, style)]);
                 self.expected.push(line);
             }
             let mut out = Vec::new();
@@ -1183,8 +1126,7 @@ mod tests {
                 .collect();
             if !self.stale && !self.lossy {
                 let got: Vec<&String> = done.iter().filter(|l| !l.is_empty()).collect();
-                let mut want = self.ed.painted_rows();
-                want.retain(|l| !l.is_empty());
+                let want = self.ed.painted_rows();
                 assert_eq!(
                     got,
                     want.iter().collect::<Vec<_>>(),
@@ -1249,7 +1191,6 @@ mod tests {
                         // Mostly none or the status; a queue now and then.
                         self.ed.notes =
                             usize::from((b % 12).saturating_sub(7)).max(usize::from(b % 2));
-                        self.ed.footer = b.is_multiple_of(4);
                     } else {
                         self.ed.live = usize::from((b % 12).saturating_sub(6));
                     }
@@ -1363,13 +1304,7 @@ mod proofs {
     /// The frame fits the screen for every height, row cap, item count.
     #[kani::proof]
     fn budget_fits() {
-        prop_budget(
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-        );
+        prop_budget(kani::any(), kani::any(), kani::any(), kani::any());
     }
 
     /// The window holds the cursor row within the budget, for all inputs.

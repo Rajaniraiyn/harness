@@ -24,14 +24,13 @@ use std::time::Duration;
 
 use edit::{Action, Editor, History, Motion, Outcome, Rows, SuggestKey, Suggestion};
 use os::{Modes, Size, TermEvent, Terminal};
-use paint::{Line, Painter, Style};
+use paint::{Painter, Span, Style};
 use proto::{Ask, Event, Tell, Usage, words};
 
 use crate::Caps;
 use crate::core::{Core, GOODBYE};
-use crate::look::{ACCENT, BAD, BOLD, DIM, Look, PLAIN};
 use crate::picker::{Picked, Picker, suggestion};
-use crate::transcript::{Transcript, took};
+use crate::transcript::{DIM, ERROR, Transcript};
 
 // The editor scrolls the menu that the painter shows.
 const _: () = assert!(edit::MENU_MAX_ROWS == paint::MENU_ROWS, "as many rows");
@@ -42,17 +41,15 @@ const RULE: &str = "\u{2500}\u{2500}\u{2500}\u{2500}";
 const QUEUED: usize = 3;
 /// Bytes of such a message looked at: no row is as wide.
 const QUEUED_BYTES: usize = 1 << 10;
+/// A line above the input: a dim piece of text, and a styled one.
+type Note = (String, String, Style);
+
 /// What `/help` says about keys.
 const KEYS: &str =
     "  @path attaches a file \u{b7} Esc / Ctrl+C cancels a reply \u{b7} Ctrl+R searches history";
-/// Shown while the input is empty: ordinarily,
-const IDLE: &str = "message \u{b7} / commands \u{b7} @ files";
-/// during a reply,
-const BUSY: &str = "add something \u{b7} heard at the next step";
-/// and while something waits.
-const WAITS: &str = "\u{2191} to edit what waits";
-/// What was told so soon after a session was opened happened before that.
-const EARLIER: Duration = Duration::from_secs(1);
+/// The prompt.
+const PROMPT: &str = "> ";
+const USER: Style = Style::PLAIN.bold();
 /// How much of the input before the cursor the hub sees, to say what fits
 /// there.
 const TYPED: usize = 4 << 10;
@@ -152,14 +149,7 @@ struct Session {
     closed: Option<rt::Sleep>,
     out: Vec<u8>,
     dirty: bool,
-    look: Look,
     transcript: Transcript,
-    /// When the turn began, if that is known,
-    began: Option<Duration>,
-    /// and when we went to another session.
-    opened: Option<Duration>,
-    /// The directory's name, as long as we are there.
-    place: String,
     /// The last question there was,
     answered: u64,
     /// and how often we asked what fits.
@@ -172,7 +162,8 @@ struct Session {
 /// (soft wrap aware).
 struct Screen {
     painter: Painter,
-    prompt: &'static str,
+    /// The question's, while there is one.
+    prompt: String,
     size: Size,
 }
 
@@ -203,7 +194,7 @@ impl Rows for Screen {
         up: bool,
     ) -> Option<usize> {
         let view = paint::View {
-            prompt: self.prompt,
+            prompt: &self.prompt,
             text,
             cursor,
             tokens: &labels(tokens),
@@ -225,15 +216,11 @@ impl Session {
             hub,
             open,
         } = caps;
-        let path = open.cwd.trim_end_matches(['/', '\\']);
-        let place = path.rsplit(['/', '\\']).next().unwrap_or_default();
-        let place = place.to_owned();
         let core = Core::open(hub, open).await?;
         let caps = paint::Caps::for_env(env.term.as_deref(), env.no_color.as_deref());
-        let look = Look::new(env.term.as_deref(), caps.color);
         let screen = Screen {
             painter: Painter::new(caps),
-            prompt: look.signs.prompt,
+            prompt: PROMPT.to_owned(),
             size: term.size(),
         };
         Ok(Self {
@@ -253,11 +240,7 @@ impl Session {
             closed: None,
             out: Vec::new(),
             dirty: true,
-            look,
-            transcript: Transcript::new(look),
-            began: None,
-            opened: None,
-            place,
+            transcript: Transcript::default(),
             answered: 0,
             queries: 0,
             quit: None,
@@ -302,11 +285,9 @@ impl Session {
     }
 
     fn banner(&mut self) {
-        let model = format!(" \u{b7} {}", self.core.model);
-        self.print(&Line::new("harness", BOLD).with(&model, DIM));
+        self.say(&format!("harness \u{b7} {}", self.core.model), DIM);
         let note = std::mem::take(&mut self.core.note);
         self.remark(&note);
-        self.print(&Line::default());
     }
 
     /// What the hub has to say about a session that was just opened.
@@ -572,6 +553,7 @@ impl Session {
 
     fn close_picker(&mut self) {
         if self.picker.take().is_some() {
+            PROMPT.clone_into(&mut self.screen.prompt);
             self.swapped = true;
             self.dirty = true;
         }
@@ -657,8 +639,8 @@ impl Session {
 
     fn echo_user(&mut self, msg: &str) {
         for (i, line) in msg.split('\n').enumerate() {
-            let lead = if i == 0 { self.look.signs.prompt } else { "  " };
-            self.print(&Line::new(lead, ACCENT.bold()).with(line, PLAIN));
+            let lead = if i == 0 { PROMPT } else { "  " };
+            self.print(&[(lead, DIM), (line, USER)]);
         }
     }
 
@@ -680,22 +662,26 @@ impl Session {
                 failed: false,
             } => self.done(&text),
             Tell::Note { text, .. } => {
-                self.print(&Line::new(self.look.signs.failed, BAD).with(&text, BAD));
+                self.say(&text, ERROR);
                 self.screen.painter.command_done(Some(1));
             }
             Tell::Help { commands } => {
                 for c in commands {
                     let name = format!("  {:<18}", c.label);
-                    self.print(&Line::new(&name, BOLD).with(&c.detail, DIM));
+                    self.print(&[(&name, USER), (&c.detail, DIM)]);
                 }
                 self.done(KEYS);
             }
             Tell::Question { nth, question } => match &mut self.picker {
                 // (One that was left does not come back.)
-                Some(picker) if picker.nth == nth => picker.ask(question),
+                Some(picker) if picker.nth == nth => {
+                    self.screen.prompt.clone_from(&question.prompt);
+                    picker.ask(question);
+                }
                 _ if nth <= self.answered => {}
                 _ => {
                     self.answered = nth;
+                    self.screen.prompt.clone_from(&question.prompt);
                     self.picker = Some(Picker::new(nth, question));
                     self.swapped = true;
                     self.screen.painter.command_done(Some(0));
@@ -730,13 +716,8 @@ impl Session {
                 });
             }
             // Another session: its model follows, then all that was said.
-            Tell::Opened { note, from, .. } => {
-                self.transcript = Transcript::new(self.look);
-                (self.began, self.opened) = (None, Some(rt::now().since_origin()));
-                if from.is_none() {
-                    // (It may be anywhere.)
-                    self.place.clear();
-                }
+            Tell::Opened { note, .. } => {
+                self.transcript = Transcript::default();
                 self.remark(&note);
                 self.screen.painter.command_done(Some(0));
             }
@@ -751,8 +732,7 @@ impl Session {
                 // something else.
                 self.transcript
                     .part(&mut |line| self.screen.painter.print_above(line));
-                self.transcript = Transcript::new(self.look);
-                self.began = self.began.or(self.now());
+                self.transcript = Transcript::default();
                 if by == proto::NOBODY {
                     let line = text.lines().next().unwrap_or_default();
                     self.say(line, DIM);
@@ -762,10 +742,11 @@ impl Session {
             }
             Event::Cancelled { usage } => {
                 self.end_transcript();
+                self.say("cancelled", DIM);
                 self.end_turn(CANCELLED, usage);
             }
             Event::Rewound { by, text } => {
-                self.transcript = Transcript::new(self.look);
+                self.transcript = Transcript::default();
                 self.done(&words::rewound(&text));
                 // To say it in other words.
                 if self.core.is_me(by) && self.editor.text().is_empty() {
@@ -773,27 +754,20 @@ impl Session {
                 }
             }
             Event::Cleared => {
-                self.transcript = Transcript::new(self.look);
+                self.transcript = Transcript::default();
                 self.clear_screen();
                 self.screen.painter.command_done(Some(0));
             }
             event => {
-                // (Of prose there is much, and nobody asks when it came.)
-                let now = match event {
-                    Event::Text { .. } | Event::Thinking { .. } | Event::Output { .. } => None,
-                    _ => self.now(),
-                };
                 if matches!(event, Event::Compacting { .. }) {
-                    self.transcript = Transcript::new(self.look);
-                    self.began = now;
+                    self.transcript = Transcript::default();
                 }
                 let ended = match &event {
                     Event::Done { error, usage } => Some((i32::from(error.is_some()), *usage)),
                     _ => None,
                 };
-                self.transcript.event(event, now, &mut |line| {
-                    self.screen.painter.print_above(line);
-                });
+                self.transcript
+                    .event(event, &mut |line| self.screen.painter.print_above(line));
                 if let Some((status, usage)) = ended {
                     self.end_turn(status, usage);
                 }
@@ -803,47 +777,22 @@ impl Session {
 
     /// Nothing more is shown of the reply; what there is of it is printed.
     fn end_transcript(&mut self) {
-        let now = self.now();
         self.transcript
-            .stop(now, &mut |line| self.screen.painter.print_above(line));
+            .stop(&mut |line| self.screen.painter.print_above(line));
         self.dirty = true;
-    }
-
-    /// What time it is, unless what is told now is of earlier.
-    fn now(&self) -> Option<Duration> {
-        let now = rt::now().since_origin();
-        let past = self.opened.is_some_and(|at| now < at + EARLIER);
-        (!past).then_some(now)
     }
 
     /// The turn ended with this exit status.
     fn end_turn(&mut self, status: i32, usage: Usage) {
-        self.transcript
-            .part(&mut |line| self.screen.painter.print_above(line));
-        self.transcript = Transcript::new(self.look);
+        self.transcript = Transcript::default();
         self.screen.painter.command_done(Some(status));
         // What is said next is set apart. (Short, so that a narrower window
         // does not fold it.)
-        let mut line = RULE.to_owned();
-        let mut sep = " ";
-        let took = took(
-            self.now()
-                .zip(self.began.take())
-                .map(|(now, at)| now.saturating_sub(at)),
-        );
-        for part in [
-            (status == CANCELLED).then(|| "cancelled".to_owned()),
-            (usage != Usage::default()).then(|| words::tokens(usage)),
-            took,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            line.push_str(sep);
-            line.push_str(&part);
-            sep = " \u{b7} ";
+        if usage == Usage::default() {
+            self.say(RULE, DIM);
+        } else {
+            self.say(&format!("{RULE} {}", words::tokens(usage)), DIM);
         }
-        self.say(&line, DIM);
     }
 
     /// On the first row: what waits goes back into the input. Whether
@@ -917,10 +866,10 @@ impl Session {
 
     /// Print a line above the prompt.
     fn say(&mut self, text: &str, style: Style) {
-        self.print(&Line::new(text, style));
+        self.print(&[(text, style)]);
     }
 
-    fn print(&mut self, line: &Line) {
+    fn print(&mut self, line: &[Span<'_>]) {
         self.screen.painter.print_above(line);
         self.dirty = true;
     }
@@ -966,90 +915,42 @@ impl Session {
         waits
     }
 
-    /// What is above the input: the question, what is being searched, or
-    /// what the turn is doing and which messages wait for it.
-    fn notes(&self) -> Vec<Line> {
-        if let Some(picker) = &self.picker {
-            let title = picker.question.prompt.trim_end_matches([':', ' ']);
-            return vec![Line::new(title, ACCENT.bold())];
+    /// What is above the input: what is being searched, or what the turn is
+    /// doing and which messages wait for it.
+    fn notes(&self) -> Vec<Note> {
+        let note = |text: String| (text, String::new(), DIM);
+        if self.picker.is_some() {
+            return vec![note("Enter picks \u{b7} Esc goes back".to_owned())];
         }
         if let Some(s) = self.editor.search() {
             let hit = s.hit().and_then(|(i, _)| self.editor.history().get(i));
             let label = if s.failed() {
-                "search, nothing like "
+                "failed search"
             } else {
-                "search "
+                "search"
             };
-            let line = Line::new(label, DIM).with(s.query(), ACCENT.bold());
-            let hit = first_line(hit.unwrap_or_default());
-            return vec![line.with("  ", PLAIN).with(&hit, PLAIN)];
+            let label = format!("({label}) '{}': ", s.query());
+            return vec![(label, first_line(hit.unwrap_or_default()), Style::PLAIN)];
         }
-        let mut notes = if self.core.is_busy() {
-            self.transcript.notes()
-        } else {
-            Vec::new()
-        };
-        let queued = self.core.queued();
+        let mut notes = Vec::new();
+        let queued = self.core.queued().len();
+        if self.core.is_busy() {
+            let esc = match queued {
+                0 => "Esc to cancel",
+                _ => "Esc to stop here and send this",
+            };
+            let status = self.transcript.status();
+            notes.push(note(format!("\u{2026} {status} ({esc})")));
+        }
         // (Never "1 more": the message takes no more room.)
-        let shown = if queued.len() <= QUEUED + 1 {
-            queued.len()
-        } else {
-            QUEUED
-        };
-        let waits =
-            |line: &String| Line::new(self.look.signs.prompt, DIM).with(&first_line(line), DIM);
-        notes.extend(queued.iter().take(shown).map(waits));
-        if shown < queued.len() {
-            let more = format!("  \u{2026} {} more", queued.len() - shown);
-            notes.push(Line::new(&more, DIM));
+        let shown = if queued <= QUEUED + 1 { queued } else { QUEUED };
+        let lines = self.core.queued().iter().take(shown);
+        notes.extend(lines.map(|line| (PROMPT.to_owned(), first_line(line), DIM)));
+        if shown < queued {
+            let more = format!("  \u{2026} {} more", queued - shown);
+            notes.push(note(more));
         }
         notes
-    }
-
-    /// What is below the input: keys that matter now, then who answers, how
-    /// full the conversation is and where this is. As much of it as fits.
-    fn footer(&self) -> Line {
-        let core = &self.core;
-        let keys: &[&str] = if self.picker.is_some() {
-            &["Enter picks", "Esc goes back", "\u{2191}\u{2193} move"]
-        } else if self.editor.search().is_some() {
-            &["Enter takes it", "Esc goes back", "Ctrl+R looks further"]
-        } else if !core.is_busy() {
-            &[]
-        } else if core.queued().is_empty() {
-            &["Esc to cancel"]
-        } else {
-            &["Esc to stop here and send this"]
-        };
-        let name = core.model.name.as_deref();
-        let name = name.map_or("no model: /model", |n| {
-            n.split_once('/').map_or(n, |(_, model)| model)
-        });
-        let effort = core.model.effort.as_deref().unwrap_or_default();
-        let context = words::context(core.context.0, core.context.1);
-        let about = [name, effort, &*context, &*self.place];
-        let about = if self.picker.is_some() {
-            &[]
-        } else {
-            &about[..]
-        };
-        let mut line = Line::default();
-        let mut room = usize::from(self.screen.size.cols.get()) - 1;
-        for part in keys.iter().chain(about).filter(|p| !p.is_empty()) {
-            let sep = if line.text().is_empty() {
-                "  "
-            } else {
-                " \u{b7} "
-            };
-            let cols = text::cols(sep) + text::cols(part);
-            if cols > room {
-                break;
-            }
-            room -= cols;
-            line.push(sep, DIM);
-            line.push(part, DIM);
-        }
-        line
     }
 
     fn frame(&mut self) {
@@ -1072,15 +973,18 @@ impl Session {
         // What is known of one text says nothing about another.
         let same = !std::mem::take(&mut self.swapped);
         // A region that is left behind keeps only the input.
-        let (live, notes, footer) = match mode {
-            Mode::Frame => (self.transcript.live(), self.notes(), Some(self.footer())),
-            _ => (Line::default(), Vec::new(), None),
+        let (live, notes) = match mode {
+            Mode::Frame => (self.transcript.live(), self.notes()),
+            _ => (Span::default(), Vec::new()),
         };
+        let notes: Vec<[Span<'_>; 2]> = notes
+            .iter()
+            .map(|(label, text, style)| [(&**label, DIM), (&**text, *style)])
+            .collect();
         let (ed, placeholder) = match &self.picker {
             Some(p) => (&p.editor, &*p.question.hint),
-            None if !self.core.queued().is_empty() => (&self.editor, WAITS),
-            None if self.core.is_busy() => (&self.editor, BUSY),
-            None => (&self.editor, IDLE),
+            None if self.core.queued().is_empty() => (&self.editor, "message"),
+            None => (&self.editor, "\u{2191} to edit what waits"),
         };
         let tokens = labels(ed.tokens());
         let items: Vec<paint::Item<'_>> = ed.menu().map_or_else(Vec::new, |m| {
@@ -1101,15 +1005,14 @@ impl Session {
             start: m.start(),
         });
         let view = paint::View {
-            prompt: self.look.signs.prompt,
+            prompt: &self.screen.prompt,
             text: ed.text(),
             cursor: ed.cursor(),
             tokens: &tokens,
             placeholder,
             menu,
             notes: &notes,
-            footer: footer.as_ref(),
-            live: Some(&live),
+            live,
             unchanged: same.then_some(paint::Unchanged {
                 head: unchanged.head,
                 tail: unchanged.tail,

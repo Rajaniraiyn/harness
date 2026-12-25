@@ -64,6 +64,8 @@ pub enum Sgr {
     Italic,
     /// Underlined.
     Underline,
+    /// Foreground and background swapped.
+    Reverse,
     /// Foreground.
     Fg(Color),
 }
@@ -245,6 +247,7 @@ impl Buf {
                 Sgr::Dim => self.text(b"2"),
                 Sgr::Italic => self.text(b"3"),
                 Sgr::Underline => self.text(b"4"),
+                Sgr::Reverse => self.text(b"7"),
                 Sgr::Fg(Color(n @ 0..8)) => self.num(30 + n as usize),
                 Sgr::Fg(Color(n)) => self.num(90 + (n % 8) as usize),
             }
@@ -300,7 +303,14 @@ mod tests {
     /// Against the bytes the standards name, spelled out once, here.
     #[test]
     fn sequences() {
-        let style = [Sgr::Reset, Sgr::Bold, Sgr::Dim, Sgr::Italic, Sgr::Underline];
+        let style = [
+            Sgr::Reset,
+            Sgr::Bold,
+            Sgr::Dim,
+            Sgr::Italic,
+            Sgr::Underline,
+            Sgr::Reverse,
+        ];
         for (seq, bytes) in [
             (Seq::NewLine, "\r\n"),
             (Seq::Return, "\r"),
@@ -320,7 +330,7 @@ mod tests {
             (Seq::PopKeys, "\x1b[<u"),
             (Seq::OtherKeys(2), "\x1b[>4;2m"),
             (Seq::AskDevice, "\x1b[c"),
-            (Seq::Style(&style), "\x1b[0;1;2;3;4m"),
+            (Seq::Style(&style), "\x1b[0;1;2;3;4;7m"),
             (Seq::Style(&[]), "\x1b[m"),
             (Seq::Mark(Mark::Prompt), "\x1b]133;A;cl=line\x07"),
             (Seq::Mark(Mark::PromptRows), "\x1b]133;A;cl=w\x07"),
@@ -354,6 +364,7 @@ mod tests {
             Sgr::Dim,
             Sgr::Italic,
             Sgr::Underline,
+            Sgr::Reverse,
             Sgr::Fg(Color(15)),
         ];
         assert!(wrote(Seq::Style(&all)).len() < super::ROOM);

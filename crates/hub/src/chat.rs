@@ -375,12 +375,6 @@ impl Chat {
         })
     }
 
-    /// How many the model reads, if that is known.
-    pub(crate) fn window(&self) -> u64 {
-        let model = self.agent.as_ref().map(Agent::model);
-        model.and_then(|m| m.window).unwrap_or(0)
-    }
-
     /// Sum the conversation up.
     pub(crate) fn compact(&mut self, focus: Option<&str>) -> Result<(), String> {
         if self.replies().next().is_none() {

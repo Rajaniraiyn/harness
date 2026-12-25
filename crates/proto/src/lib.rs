@@ -32,7 +32,7 @@ use std::str::FromStr;
 use wire::wire;
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 12;
+pub const VERSION: u64 = 13;
 
 /// Who said what no viewer did: a tool, about something it left running.
 pub const NOBODY: u64 = 0;
@@ -326,10 +326,6 @@ pub enum Tell {
         busy: bool,
         /// What you entered that waits, first to last.
         waits: Vec<String>,
-        /// About how many tokens the conversation is long,
-        context: u64,
-        /// and how many the model reads; 0 if nobody knows.
-        window: u64,
     },
     /// This command of yours is run now. What comes of it follows.
     Ran {
@@ -390,7 +386,7 @@ pub enum Tell {
 wire!(enum Tell as TellTag {
     Opened { session, viewer, note, from },
     Model { model },
-    State { seen, busy, waits, context, window },
+    State { seen, busy, waits },
     Ran { text },
     Note { text, failed },
     Help { commands },
