@@ -88,37 +88,18 @@ impl Suggestion {
     }
 }
 
-/// The suggestion list: open while it has items.
+/// The open suggestion list. It is never empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
     /// What the items were computed for.
-    key: Option<SuggestKey>,
+    pub(crate) key: SuggestKey,
     start: usize,
     items: Vec<Suggestion>,
     sel: usize,
     top: usize,
-    rows: usize,
-}
-
-impl Default for Menu {
-    fn default() -> Self {
-        Self {
-            key: None,
-            start: 0,
-            items: Vec::new(),
-            sel: 0,
-            top: 0,
-            rows: MAX_ROWS,
-        }
-    }
 }
 
 impl Menu {
-    /// Showing items.
-    pub fn is_open(&self) -> bool {
-        !self.items.is_empty()
-    }
-
     /// Accepting replaces `text[start..cursor]`.
     pub fn start(&self) -> usize {
         self.start
@@ -139,98 +120,48 @@ impl Menu {
         self.top
     }
 
-    /// Window height in rows (1..=[`MAX_ROWS`]).
-    pub fn rows(&self) -> usize {
-        self.rows
+    pub(crate) fn new(key: SuggestKey, start: usize, items: Vec<Suggestion>) -> Option<Self> {
+        (!items.is_empty()).then_some(Self {
+            key,
+            start,
+            items,
+            sel: 0,
+            top: 0,
+        })
     }
 
-    /// Visible `(item, selected)` pairs.
-    pub fn visible(&self) -> impl Iterator<Item = (&Suggestion, bool)> {
-        let sel = self.sel;
-        self.items
-            .iter()
-            .enumerate()
-            .skip(self.top)
-            .take(self.rows)
-            .map(move |(i, s)| (s, i == sel))
-    }
-
-    pub(crate) fn key(&self) -> Option<SuggestKey> {
-        self.key
-    }
-
-    pub(crate) fn open(&mut self, key: SuggestKey, start: usize, items: Vec<Suggestion>) {
-        self.close();
-        if !items.is_empty() {
-            self.key = Some(key);
-            self.start = start;
-            self.items = items;
-        }
-    }
-
-    pub(crate) fn close(&mut self) {
-        self.key = None;
-        self.items.clear();
-        self.start = 0;
-        self.sel = 0;
-        self.top = 0;
-    }
-
-    /// Window height (clamped to 1..=[`MAX_ROWS`]); the window follows the selection.
-    pub(crate) fn set_rows(&mut self, rows: usize) {
-        self.rows = rows.clamp(1, MAX_ROWS);
-        self.follow();
+    /// Select item `sel` (clamped).
+    pub(crate) fn select(&mut self, sel: usize, rows: usize) {
+        self.sel = sel.min(self.items.len() - 1);
+        self.follow(rows);
     }
 
     /// Selection one step up or down, wrapping at the ends.
-    pub(crate) fn step(&mut self, up: bool) {
-        self.sel = step_sel(self.sel, self.items.len(), up);
-        self.follow();
+    pub(crate) fn step(&mut self, up: bool, rows: usize) {
+        self.select(step_sel(self.sel, self.items.len(), up), rows);
     }
 
-    /// Scroll only as far as needed to keep the selection in view.
-    fn follow(&mut self) {
-        self.top = follow_top(self.sel, self.top, self.rows);
+    /// Scroll a window of `rows` only as far as needed to show the selection.
+    pub(crate) fn follow(&mut self, rows: usize) {
+        self.top = follow_top(self.sel, self.top, rows);
     }
 
-    /// The selected item, moved out; the menu closes.
-    pub(crate) fn take_selected(&mut self) -> Suggestion {
-        let pick = self.items.get_mut(self.sel).map_or_default(core::mem::take);
-        self.close();
-        pick
+    /// The selected item.
+    pub(crate) fn into_selected(mut self) -> Suggestion {
+        self.items.swap_remove(self.sel)
     }
 
-    /// Assert invariant 18: `sel < len` when open, `top ≤ sel < top + rows`.
+    /// Assert invariant 18: `sel < len`, `top ≤ sel < top + rows`.
     ///
     /// # Panics
     /// When an invariant is broken (a bug).
-    pub fn check(&self) {
+    pub(crate) fn check(&self, rows: usize) {
+        let (sel, top, n) = (self.sel, self.top, self.items.len());
+        assert!((1..=MAX_ROWS).contains(&rows), "menu rows {rows}");
+        assert!(sel < n, "menu selection {sel} of {n}");
         assert!(
-            (1..=MAX_ROWS).contains(&self.rows),
-            "menu rows {}",
-            self.rows
-        );
-        if self.is_open() {
-            assert!(
-                self.sel < self.items.len(),
-                "menu selection {} of {}",
-                self.sel,
-                self.items.len()
-            );
-            assert!(self.key.is_some(), "open menu without a key");
-        } else {
-            assert_eq!(
-                (self.sel, self.top, self.key),
-                (0, 0, None),
-                "closed menu keeps state"
-            );
-        }
-        assert!(
-            self.top <= self.sel && self.sel < self.top + self.rows,
-            "menu window {}..+{} misses {}",
-            self.top,
-            self.rows,
-            self.sel
+            top <= sel && sel < top + rows,
+            "menu window {top}..+{rows} misses {sel}"
         );
     }
 }

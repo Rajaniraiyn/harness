@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use edit::{Action, Editor, History, Outcome, Rows, SuggestKey, Suggestion};
+use edit::{Action, Editor, History, Motion, Outcome, Rows, SuggestKey, Suggestion};
 use os::{Modes, Size, TermEvent, Terminal};
 use paint::{Line, Painter, Style};
 use proto::{Ask, Event, Tell, Usage, words};
@@ -891,9 +891,9 @@ impl Session {
         }
         let text = lines.join("\n");
         for action in [
-            Action::MoveBufStart,
+            Action::Move(Motion::BufStart),
             Action::InsertText(text),
-            Action::MoveBufEnd,
+            Action::Move(Motion::BufEnd),
         ] {
             self.editor.apply(action);
         }

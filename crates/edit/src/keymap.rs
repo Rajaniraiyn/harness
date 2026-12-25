@@ -9,9 +9,9 @@
 //! |---|---|
 //! | Ctrl+_ , Ctrl+/ , Ctrl+7 (terminals send `0x1f` for all three), Super+Z | [`Action::Undo`] |
 //! | Ctrl+Shift+Z, Ctrl+Alt+_ / Ctrl+Alt+/ (emacs `C-M-_`), Super+Shift+Z | [`Action::Redo`] |
-//! | Ctrl+W, Alt+Backspace, Ctrl+Backspace | [`Action::KillWordLeft`] |
-//! | Alt+D, Alt+Delete, Ctrl+Delete | [`Action::KillWordRight`] |
-//! | Ctrl+U, Super+Backspace / Ctrl+K, Super+Delete | [`Action::KillToLineStart`] / [`Action::KillToLineEnd`] |
+//! | Ctrl+W, Alt+Backspace, Ctrl+Backspace | kill the word before |
+//! | Alt+D, Alt+Delete, Ctrl+Delete | kill the word after |
+//! | Ctrl+U, Super+Backspace / Ctrl+K, Super+Delete | kill to the start / the end of the row |
 //! | Ctrl+Y / Alt+Y | [`Action::Yank`] / [`Action::YankPop`] |
 //! | Ctrl+T | [`Action::Transpose`] |
 //! | Ctrl+R | [`Action::HistorySearch`] |
@@ -19,6 +19,7 @@
 //!
 //! Ctrl+Z stays job control ([`Action::Suspend`]); Ctrl+Y is yank, not redo.
 
+use crate::buffer::Motion;
 use alloc::string::String;
 use vt::{KeyCode, KeyEvent, Mods};
 
@@ -42,18 +43,8 @@ pub enum Action {
     Suspend,
     /// Clear the screen and repaint at the top.
     ClearScreen,
-    /// One grapheme left.
-    MoveLeft,
-    /// One grapheme right.
-    MoveRight,
-    /// To the start of the previous word.
-    MoveWordLeft,
-    /// To the end of the next word.
-    MoveWordRight,
-    /// To the start of the current row.
-    MoveLineStart,
-    /// To the end of the current row.
-    MoveLineEnd,
+    /// Move the cursor.
+    Move(Motion),
     /// Up a row; on the first row, the previous history entry.
     MoveUp,
     /// Down a row; on the last row, the next history entry.
@@ -62,22 +53,12 @@ pub enum Action {
     PageUp,
     /// Down by a page of rows.
     PageDown,
-    /// To the start of the buffer.
-    MoveBufStart,
-    /// To the end of the buffer.
-    MoveBufEnd,
     /// Delete the grapheme before the cursor (right after a token: un-token it).
     DeleteLeft,
     /// Delete the grapheme (or token) at the cursor.
     DeleteRight,
-    /// Kill back to the start of the previous word.
-    KillWordLeft,
-    /// Kill forward to the end of the next word.
-    KillWordRight,
-    /// Kill back to the start of the row.
-    KillToLineStart,
-    /// Kill forward to the end of the row.
-    KillToLineEnd,
+    /// Delete from the cursor to where this goes, for [`Action::Yank`].
+    Kill(Motion),
     /// Insert the newest kill.
     Yank,
     /// Right after a yank: replace the yanked text with the next older kill.
@@ -156,19 +137,19 @@ fn emacs(code: KeyCode, m: Mods) -> Option<Action> {
     let KeyCode::Char(c) = code else { return None };
     let shift = m.contains(Mods::SHIFT);
     Some(match c {
-        'a' => Action::MoveLineStart,
-        'e' => Action::MoveLineEnd,
-        'b' => Action::MoveLeft,
-        'f' => Action::MoveRight,
+        'a' => Action::Move(Motion::LineStart),
+        'e' => Action::Move(Motion::LineEnd),
+        'b' => Action::Move(Motion::Left),
+        'f' => Action::Move(Motion::Right),
         'p' => Action::MoveUp,
         'n' => Action::MoveDown,
         'd' => Action::Eof,
         'h' => Action::DeleteLeft,
         'j' => Action::Newline,
         'm' => Action::Accept,
-        'w' => Action::KillWordLeft,
-        'u' => Action::KillToLineStart,
-        'k' => Action::KillToLineEnd,
+        'w' => Action::Kill(Motion::WordLeft),
+        'u' => Action::Kill(Motion::LineStart),
+        'k' => Action::Kill(Motion::LineEnd),
         'y' => Action::Yank,
         't' => Action::Transpose,
         'r' => Action::HistorySearch,
@@ -187,12 +168,12 @@ fn emacs(code: KeyCode, m: Mods) -> Option<Action> {
 
 fn super_chord(code: KeyCode, m: Mods) -> Action {
     match code {
-        KeyCode::Left => Action::MoveLineStart,
-        KeyCode::Right => Action::MoveLineEnd,
-        KeyCode::Up => Action::MoveBufStart,
-        KeyCode::Down => Action::MoveBufEnd,
-        KeyCode::Backspace => Action::KillToLineStart,
-        KeyCode::Delete => Action::KillToLineEnd,
+        KeyCode::Left => Action::Move(Motion::LineStart),
+        KeyCode::Right => Action::Move(Motion::LineEnd),
+        KeyCode::Up => Action::Move(Motion::BufStart),
+        KeyCode::Down => Action::Move(Motion::BufEnd),
+        KeyCode::Backspace => Action::Kill(Motion::LineStart),
+        KeyCode::Delete => Action::Kill(Motion::LineEnd),
         KeyCode::Char('z') if m.contains(Mods::SHIFT) => Action::Redo,
         KeyCode::Char('Z') => Action::Redo,
         KeyCode::Char('z') => Action::Undo,
@@ -205,33 +186,33 @@ fn super_chord(code: KeyCode, m: Mods) -> Action {
 fn ctrl_chord(code: KeyCode, m: Mods) -> Action {
     match code {
         KeyCode::Char('_' | '/' | '7') if m.contains(Mods::ALT) => Action::Redo,
-        KeyCode::Left => Action::MoveWordLeft,
-        KeyCode::Right => Action::MoveWordRight,
+        KeyCode::Left => Action::Move(Motion::WordLeft),
+        KeyCode::Right => Action::Move(Motion::WordRight),
         KeyCode::Enter => Action::Newline,
-        KeyCode::Backspace => Action::KillWordLeft,
-        KeyCode::Delete => Action::KillWordRight,
+        KeyCode::Backspace => Action::Kill(Motion::WordLeft),
+        KeyCode::Delete => Action::Kill(Motion::WordRight),
         KeyCode::Up if CTRL_VERTICAL_IS_HISTORY => Action::HistoryPrev,
         KeyCode::Down if CTRL_VERTICAL_IS_HISTORY => Action::HistoryNext,
-        KeyCode::Home | KeyCode::Up => Action::MoveBufStart,
-        KeyCode::End | KeyCode::Down => Action::MoveBufEnd,
+        KeyCode::Home | KeyCode::Up => Action::Move(Motion::BufStart),
+        KeyCode::End | KeyCode::Down => Action::Move(Motion::BufEnd),
         _ => Action::Ignore,
     }
 }
 
 fn alt_chord(code: KeyCode) -> Action {
     match code {
-        KeyCode::Left | KeyCode::Char('b') => Action::MoveWordLeft,
-        KeyCode::Right | KeyCode::Char('f') => Action::MoveWordRight,
+        KeyCode::Left | KeyCode::Char('b') => Action::Move(Motion::WordLeft),
+        KeyCode::Right | KeyCode::Char('f') => Action::Move(Motion::WordRight),
         KeyCode::Up => Action::MoveUp,
         KeyCode::Down => Action::MoveDown,
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
         KeyCode::Enter => Action::Newline,
-        KeyCode::Backspace => Action::KillWordLeft,
-        KeyCode::Delete | KeyCode::Char('d') => Action::KillWordRight,
+        KeyCode::Backspace => Action::Kill(Motion::WordLeft),
+        KeyCode::Delete | KeyCode::Char('d') => Action::Kill(Motion::WordRight),
         KeyCode::Char('y') => Action::YankPop,
-        KeyCode::Char('<') => Action::MoveBufStart,
-        KeyCode::Char('>') => Action::MoveBufEnd,
+        KeyCode::Char('<') => Action::Move(Motion::BufStart),
+        KeyCode::Char('>') => Action::Move(Motion::BufEnd),
         _ => Action::Ignore,
     }
 }
@@ -251,14 +232,14 @@ fn plain(code: KeyCode) -> Action {
         KeyCode::Esc => Action::Dismiss,
         KeyCode::Backspace => Action::DeleteLeft,
         KeyCode::Delete => Action::DeleteRight,
-        KeyCode::Left => Action::MoveLeft,
-        KeyCode::Right => Action::MoveRight,
+        KeyCode::Left => Action::Move(Motion::Left),
+        KeyCode::Right => Action::Move(Motion::Right),
         KeyCode::Up => Action::MoveUp,
         KeyCode::Down => Action::MoveDown,
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
-        KeyCode::Home => Action::MoveLineStart,
-        KeyCode::End => Action::MoveLineEnd,
+        KeyCode::Home => Action::Move(Motion::LineStart),
+        KeyCode::End => Action::Move(Motion::LineEnd),
         KeyCode::Char(c) if !c.is_control() => Action::Insert(c),
         _ => Action::Ignore,
     }

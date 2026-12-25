@@ -278,6 +278,10 @@ impl Search {
         &self.query
     }
 
+    pub(crate) fn into_query(self) -> String {
+        self.query
+    }
+
     /// `(entry index, byte offset of the match in it)`, if anything matched.
     pub fn hit(&self) -> Option<(usize, usize)> {
         self.hit

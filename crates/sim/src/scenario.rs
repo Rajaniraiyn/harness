@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use edit::{Action, Editor, Outcome};
+use edit::{Action, Editor, Motion, Outcome};
 use os::Size;
 use vt::{KeyCode, KeyEvent, Mods};
 
@@ -735,21 +735,24 @@ impl Gen {
                 let mut x = Vec::new();
                 for _ in 0..n {
                     a.push(Act::Key(plain(KeyCode::Left)));
-                    x.push(Action::MoveLeft);
+                    x.push(Action::Move(Motion::Left));
                 }
                 a.push(Act::Key(KeyEvent::new(KeyCode::End, Mods::CTRL)));
-                x.push(Action::MoveBufEnd);
+                x.push(Action::Move(Motion::BufEnd));
                 (a, x)
             }
             2 => (
                 vec![Act::Key(ctrl('a')), Act::Key(ctrl('e'))],
-                vec![Action::MoveLineStart, Action::MoveLineEnd],
+                vec![
+                    Action::Move(Motion::LineStart),
+                    Action::Move(Motion::LineEnd),
+                ],
             ),
             3 => {
                 let junk = *self.rng.pick(&["junk", "zzz", "oops"]);
                 (
                     vec![Act::Type(format!(" {junk}")), Act::Key(ctrl('w'))],
-                    junk_then(' ', junk, Action::KillWordLeft),
+                    junk_then(' ', junk, Action::Kill(Motion::WordLeft)),
                 )
             }
             4 => (

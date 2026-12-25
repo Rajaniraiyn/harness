@@ -8,7 +8,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
-use edit::{Action, Editor, Outcome};
+use edit::{Action, Editor, Motion, Outcome};
 use net::{NetError, Request, TimeoutPhase};
 use paint::{Painter, View};
 use rt::sim::Sim;
@@ -384,13 +384,13 @@ fn random_action(rng: &mut Rng) -> Action {
         12 => Action::Newline,
         13 => Action::DeleteLeft,
         14 => Action::DeleteRight,
-        15 => Action::MoveLeft,
-        16 => Action::MoveRight,
+        15 => Action::Move(Motion::Left),
+        16 => Action::Move(Motion::Right),
         17 => Action::MoveUp,
         18 => Action::MoveDown,
-        19 => Action::MoveLineStart,
-        20 => Action::MoveLineEnd,
-        21 => Action::KillWordLeft,
+        19 => Action::Move(Motion::LineStart),
+        20 => Action::Move(Motion::LineEnd),
+        21 => Action::Kill(Motion::WordLeft),
         22 => Action::Yank,
         23 => Action::Undo,
         24 => Action::Redo,
@@ -400,6 +400,6 @@ fn random_action(rng: &mut Rng) -> Action {
             "long pasted text that wraps around the screen ".repeat(rng.urange(1, 4)),
         ),
         28 if rng.chance(1, 6) => Action::Interrupt,
-        _ => Action::MoveBufEnd,
+        _ => Action::Move(Motion::BufEnd),
     }
 }
