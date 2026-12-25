@@ -518,14 +518,13 @@ impl Easy {
         connect: std::time::Duration,
         idle: Option<std::time::Duration>,
     ) -> Result<(), NetError> {
-        let max = i32::MAX as u64;
-        self.long(CURLOPT_CONNECTTIMEOUT_MS, millis(connect, max) as c_long)?;
+        self.long(CURLOPT_CONNECTTIMEOUT_MS, millis(connect).into())?;
         if let Some(d) = idle {
             // Abort when < 1 byte/s arrives for `idle` (whole seconds).
             self.long(CURLOPT_LOW_SPEED_LIMIT, 1)?;
             self.long(
                 CURLOPT_LOW_SPEED_TIME,
-                millis(d, max).div_ceil(1000) as c_long,
+                c_long::from((millis(d) - 1) / 1000 + 1),
             )?;
         }
         Ok(())

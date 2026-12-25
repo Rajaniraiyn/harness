@@ -120,7 +120,7 @@ pub(super) struct Transfer {
     dial: Option<u64>,
 }
 
-/// A request, and which time it is sent; past [`policy::MAX_RESENDS`]: the
+/// A request, and which time it is sent; past [`logic::MAX_RESENDS`]: the
 /// last, or it was answered (by a redirect).
 struct Sent {
     req: Prepared,
@@ -314,7 +314,7 @@ pub(super) fn start(
     open(session, req, body_tx, 1, 0).map(drop)
 }
 
-/// [`start`] as send number `attempt` ([`policy::resend`]); `role` = the
+/// [`start`] as send number `attempt` ([`logic::MAX_RESENDS`]); `role` = the
 /// [`PILOT`] / [`WARM`] flag a resend keeps (the first send asks the gate).
 pub(super) fn open(
     session: &Arc<Session>,
@@ -639,11 +639,11 @@ impl Transfer {
         // Cloned in its own statement: the lock is not held through the close
         // and reopen below, and this attempt keeps its body until its handle
         // is closed.
-        let again = policy::resend(reused, lost)
+        let again = (reused && lost)
             .then(|| {
                 let sent = crate::util::lock(&self.sent);
                 let sent = sent.as_ref()?;
-                (sent.attempt <= policy::MAX_RESENDS).then(|| (sent.req.clone(), sent.attempt))
+                (sent.attempt <= logic::MAX_RESENDS).then(|| (sent.req.clone(), sent.attempt))
             })
             .flatten();
         if let Some((req, attempt)) = again

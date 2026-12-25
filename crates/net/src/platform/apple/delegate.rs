@@ -36,9 +36,10 @@ use rt::sync::oneshot;
 pub(super) struct PendingHttp {
     /// The core's side of the exchange.
     pub(super) tx: ChunkSender,
-    /// Names whose values the caller marked sensitive (stripped with
-    /// [`policy::CREDENTIAL_HEADERS`] when a redirect changes origin).
-    pub(super) sensitive: Vec<HeaderName>,
+    /// What the caller sent of credentials (stripped, with whatever else has
+    /// a name of [`policy::CREDENTIAL_HEADERS`], when a redirect changes
+    /// origin).
+    pub(super) credentials: Vec<HeaderName>,
     /// The current request of the redirect chain.
     pub(super) hop: Mutex<Hop>,
 }
@@ -60,18 +61,6 @@ pub(super) struct Hop {
     pub(super) method: Method,
     /// URL of the current request.
     pub(super) url: Url,
-}
-
-/// Names of `headers` with a value marked sensitive that the fixed
-/// credential list does not already cover.
-pub(super) fn sensitive_names(headers: &HeaderMap) -> Vec<HeaderName> {
-    let mut names: Vec<HeaderName> = headers
-        .iter()
-        .filter(|(n, v)| v.is_sensitive() && !policy::CREDENTIAL_HEADERS.contains(n))
-        .map(|(n, _)| n.clone())
-        .collect();
-    names.dedup();
-    names
 }
 
 /// How a WebSocket handshake ends.
@@ -342,7 +331,7 @@ fn redirect_request(
     }
     if follow.strip_credentials {
         let fixed = policy::CREDENTIAL_HEADERS.iter();
-        fixed.chain(&pending.sensitive).for_each(remove);
+        fixed.chain(&pending.credentials).for_each(remove);
     }
     *hop = Hop {
         count: hop.count + 1,

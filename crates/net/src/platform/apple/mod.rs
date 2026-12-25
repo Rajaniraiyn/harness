@@ -29,7 +29,7 @@ use objc2_foundation::{
 };
 
 use self::bridge::{nsdata_from_bytes, nsstring, nsurl};
-use self::delegate::{Hop, PendingHttp, SessionDelegate, TaskControl, sensitive_names};
+use self::delegate::{Hop, PendingHttp, SessionDelegate, TaskControl};
 use self::ws::WebSocket;
 use crate::error::NetError;
 use crate::exchange::{BodyControl, ChunkSender};
@@ -101,7 +101,7 @@ impl Session {
             tx.set_control(Arc::clone(&control) as Arc<dyn BodyControl>);
             let pending = Arc::new(PendingHttp {
                 tx,
-                sensitive: sensitive_names(&req.headers),
+                credentials: crate::policy::credentials(&req.headers),
                 hop: Mutex::new(Hop {
                     count: 0,
                     method: req.method,

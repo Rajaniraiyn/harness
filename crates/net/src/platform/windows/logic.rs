@@ -150,6 +150,12 @@ pub(super) const fn lost_before_response(code: u32) -> bool {
 
 // —— session ——
 
+/// Most times one request goes out again: only when it went out on a reused
+/// connection that closed or reset before any response byte (Chromium's
+/// `ShouldResendRequest`). Never after a timeout, response bytes, or on a
+/// fresh connection.
+pub(super) const MAX_RESENDS: u8 = 50;
+
 /// How long one QUIC handshake may take before a request falls back to
 /// TCP (a round trip and a retransmit or two). `WinHTTP` keeps no memory of
 /// a failed one; the Alt-Svc penalty bounds that to once per penalty.
@@ -158,7 +164,7 @@ pub(super) const QUIC_HANDSHAKE_MS: u32 = 2_000;
 /// Millisecond timeout for `WinHttpSetTimeouts`; `None` → `0`, `WinHTTP`'s
 /// "infinite". A zero duration would read as infinite: clamped to 1 ms.
 pub(super) fn timeout_ms(t: Option<Duration>) -> i32 {
-    t.map_or(0, |t| t.as_millis().clamp(1, i32::MAX as u128) as i32)
+    t.map_or(0, policy::millis)
 }
 
 // —— reads ——

@@ -51,20 +51,6 @@ pub(crate) const fn read_len(arrived: usize, room: usize) -> usize {
     if n == 0 { 1 } else { n }
 }
 
-/// `true` when the list field `name` names `token` (case-insensitive),
-/// e.g. `Connection: close`.
-#[cfg_attr(
-    all(any(windows, target_vendor = "apple"), not(test)),
-    expect(dead_code, reason = "the OS stack parses heads")
-)]
-pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
-    headers.get_all(name).any(|v| {
-        v.as_bytes()
-            .split(|&b| b == b',')
-            .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
-    })
-}
-
 /// Most fields one response head may carry (names and repeats together).
 /// Bounds the memory a server can make us keep, and every lookup.
 pub const MAX_HEAD_FIELDS: usize = 1024;
@@ -116,20 +102,6 @@ pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) -> Result<(),
         return Ok(());
     }
     try_append_header_bytes(map, name, value)
-}
-
-/// Status code of an `HTTP/x[.y] NNN[ reason]` line: exactly three digits
-/// followed by the end, a space, CR or LF.
-#[cfg_attr(
-    all(any(windows, target_vendor = "apple"), not(test)),
-    expect(dead_code, reason = "the OS stack parses heads")
-)]
-pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
-    let rest = line.strip_prefix(b"HTTP/")?;
-    let sp = rest.iter().position(|&b| b == b' ')?;
-    let code = parse_u64(rest.get(sp + 1..sp + 4)?)?;
-    let ends = matches!(rest.get(sp + 4), None | Some(b' ' | b'\r' | b'\n'));
-    ends.then(|| u16::try_from(code).ok()).flatten()
 }
 
 /// Text that is not known to be fit for a terminal: what is not printable
@@ -295,25 +267,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_line_parsing() {
-        assert_eq!(parse_status_line(b"HTTP/1.1 200 OK\r\n"), Some(200));
-        assert_eq!(parse_status_line(b"HTTP/2 204\r\n"), Some(204));
-        assert_eq!(parse_status_line(b"HTTP/1.1 100 Continue\r\n"), Some(100));
-        assert_eq!(parse_status_line(b"HTTP/3 404 \r\n"), Some(404));
-        assert_eq!(parse_status_line(b"HTTP/1.1 20 OK"), None);
-        assert_eq!(parse_status_line(b"HTTP/1.1 2000 OK"), None);
-        assert_eq!(parse_status_line(b"Content-Type: x"), None);
-    }
-
-    #[test]
-    fn tokens_and_numbers() {
-        let mut h = HeaderMap::new();
-        h.append(
-            crate::http::HeaderName::from_static("connection"),
-            HeaderValue::from_static("keep-alive, Close"),
-        );
-        assert!(has_token(&h, &crate::http::header::CONNECTION, b"close"));
-        assert!(!has_token(&h, &crate::http::header::CONNECTION, b"upgrade"));
+    fn numbers() {
         assert_eq!(parse_u64(b"18446744073709551615"), Some(u64::MAX));
         assert_eq!(parse_u64(b"18446744073709551616"), None);
         assert_eq!(parse_u64(b""), None);

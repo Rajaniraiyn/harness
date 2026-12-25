@@ -20,10 +20,10 @@ use super::ffi::{
 use super::gate::{self, CURL_HTTP_VERSION_2TLS, CURL_HTTP_VERSION_3, since};
 use crate::error::{NetError, TimeoutPhase};
 use crate::exchange::{ChunkSender, Head, HeadInfo, Pushed};
-use crate::policy;
 use crate::policy::CONNECT_TIMEOUT;
 use crate::transport::Prepared;
-use crate::util::{append_header_line, has_token, parse_status_line};
+use crate::util::append_header_line;
+use crate::wire::{has_token, next_hop, parse_status_line};
 
 /// First TCP keepalive probe / probe interval (seconds).
 const KEEPALIVE_IDLE_SECS: std::ffi::c_long = 120;
@@ -248,8 +248,7 @@ fn header(t: &mut Transfer, line: &[u8]) -> Result<(), NetError> {
     }
     if line == b"\r\n" || line == b"\n" {
         if let Some(code @ 200..) = t.status {
-            let location = policy::location(&t.resp_headers);
-            match policy::next_hop(&t.req, t.hops, code, location)? {
+            match next_hop(&t.req, t.hops, code, &t.resp_headers)? {
                 Some(next) => t.next = Some(next),
                 None => t.finalize_head(),
             }

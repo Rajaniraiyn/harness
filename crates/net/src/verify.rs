@@ -153,7 +153,7 @@ pub(crate) fn prop_strip_credentials(names: &[u8], sensitive: &[bool]) {
 pub(crate) fn prop_resolve_total(reference: &str) {
     for base in ["http://a/b/c/d;p?q", "https://h:8443/", "http://[::1]/x/y"] {
         let base: Url = base.parse().expect("static base");
-        if let Some(u) = crate::url::resolve_reference(&base, reference) {
+        if let Some(u) = crate::wire::resolve_reference(&base, reference) {
             assert_eq!(Url::parse(u.as_str()).as_ref(), Ok(&u), "{u} reparses");
             assert!(!u.to_string().contains('#'), "fragment dropped");
         }
@@ -383,7 +383,7 @@ pub(crate) fn prop_header_lines(lines: &[Vec<u8>]) {
 
 /// Status lines: total, and a code is three digits.
 pub(crate) fn prop_status_line(line: &[u8]) {
-    if let Some(code) = util::parse_status_line(line) {
+    if let Some(code) = crate::wire::parse_status_line(line) {
         assert!(code <= 999, "three digits");
         assert!(line.starts_with(b"HTTP/"), "a status line");
     }

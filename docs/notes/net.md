@@ -42,7 +42,7 @@ multi's wakeup pointer: only the first command of a batch calls
 `curl_multi_wakeup`, a turn takes the whole batch, and a mailbox closed by an
 ending reactor refuses the rest. Transfers live in a `Table` sorted by id;
 `ws::Sockets` owns everything about WebSockets.
-The core follows redirects (`policy::next_hop`, a new easy per hop).
+The core follows redirects (`wire::next_hop`, a new easy per hop).
 Backpressure: `write_cb` returns `CURL_WRITEFUNC_PAUSE` once the window is
 full; `BodyControl::set_paused(false)` posts `Flow`, which unpauses.
 Head over 256 KiB or 1024 fields fails the exchange. Timeout phase:
@@ -54,6 +54,15 @@ Loopback tests (`platform/curl/tests.rs`) cover chunked SSE streaming,
 redirects with credential stripping, backpressure on an 8 MiB body,
 cancel on drop, the idle timeout, refused connections, oversized
 heads. `tests/websocket.rs` runs the sockets on whatever stack the host has.
+
+## WinHTTP backend
+
+A handle's notifications go to one `ffi::Notified` context: `ffi::attach`
+lends WinHTTP a count of it, which comes back with `HANDLE_CLOSING`. A
+WebSocket upgrade is a `Transfer` like any request, until its 101 gives a
+socket. A transfer keeps its request until the response head: from then on
+WinHTTP does not read the body (`WinHttpSendRequest`), and a reply may take
+minutes. `tests/http.rs` checks both on loopback.
 
 ## Verification
 

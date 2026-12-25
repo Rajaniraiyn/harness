@@ -37,6 +37,8 @@ mod response;
 pub mod transport;
 mod url;
 mod util;
+#[cfg(any(target_os = "linux", test, kani))]
+mod wire;
 mod ws;
 
 #[cfg(any(all(test, not(loom)), kani))]

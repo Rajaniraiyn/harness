@@ -8,22 +8,20 @@ use crate::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use crate::url::Url;
 
 use crate::error::NetError;
-use crate::transport::Prepared;
 
 /// The longest name resolution, transport and TLS handshake may take
 /// together (`WinHTTP`'s own default), so that a dead route fails alike on
 /// every backend. Apple has no such setting.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Whole milliseconds clamped to `1..=max` (curl takes ms).
+/// Whole milliseconds as the stacks that count them take them (zero would
+/// mean no limit).
 #[cfg_attr(
-    not(any(target_os = "linux", test)),
-    expect(dead_code, reason = "curl takes milliseconds")
+    all(target_vendor = "apple", not(test)),
+    expect(dead_code, reason = "Apple takes seconds")
 )]
-pub(crate) fn millis(d: Duration, max: u64) -> u64 {
-    u64::try_from(d.as_millis())
-        .unwrap_or(u64::MAX)
-        .clamp(1, max)
+pub(crate) fn millis(d: Duration) -> i32 {
+    d.as_millis().clamp(1, i32::MAX as u128) as i32
 }
 
 /// The most redirects followed; one more fails with
@@ -108,7 +106,7 @@ pub(crate) fn credentials(headers: &HeaderMap) -> Vec<HeaderName> {
 /// Headers describing a request body, dropped with it when a redirect
 /// rewrites the method to `GET`.
 #[cfg_attr(
-    windows,
+    all(windows, not(test)),
     expect(dead_code, reason = "WinHTTP follows redirects itself")
 )]
 pub(crate) const BODY_HEADERS: [HeaderName; 5] = [
@@ -152,57 +150,6 @@ impl PartialEq for Origin<'_> {
 
 impl Eq for Origin<'_> {}
 
-/// The next hop's request after a `status` response to `req`: its URL,
-/// method, headers and body as they go on. `None` = deliver the response (not
-/// a followable redirect, or no usable `Location`).
-///
-/// # Errors
-/// [`NetError::TooManyRedirects`].
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
-)]
-pub(crate) fn next_hop(
-    req: &Prepared,
-    hops: u32,
-    status: u16,
-    location: Option<&str>,
-) -> Result<Option<Prepared>, NetError> {
-    let Some(url) = location.and_then(|l| crate::url::target(&req.url, l)) else {
-        return Ok(None);
-    };
-    let same = Origin::of(&req.url) == Origin::of(&url);
-    let Some(follow) = redirect(hops, status, &req.method, same)? else {
-        return Ok(None);
-    };
-    let mut next = Prepared {
-        url,
-        method: follow.method,
-        ..req.clone()
-    };
-    if follow.drop_body {
-        next.body = None;
-        for name in &BODY_HEADERS {
-            next.headers.remove(name);
-        }
-    }
-    if follow.strip_credentials {
-        for name in credentials(&next.headers) {
-            next.headers.remove(name);
-        }
-    }
-    Ok(Some(next))
-}
-
-/// A response's `Location` value, when it is text.
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
-)]
-pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
-    headers.get(crate::http::header::LOCATION)?.to_str()
-}
-
 /// Remove `Content-Encoding` and (only if that was present)
 /// `Content-Length` after the stack decoded the body, so the headers
 /// describe the bytes the caller reads.
@@ -242,25 +189,6 @@ pub fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
 pub(crate) fn status(code: u16) -> Result<StatusCode, NetError> {
     StatusCode::from_u16(code).map_err(|_| NetError::Protocol(format!("invalid status {code}")))
 }
-
-/// Whether a failed request goes out again (Chromium's
-/// `ShouldResendRequest`): only when it went out on a reused connection
-/// that closed or reset before any response byte. Never after a timeout,
-/// response bytes, or on a fresh connection.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "the WinHTTP backend resends")
-)]
-pub(crate) const fn resend(reused: bool, lost_before_response: bool) -> bool {
-    reused && lost_before_response
-}
-
-/// Most resends of one request under [`resend`].
-#[cfg_attr(
-    not(windows),
-    expect(dead_code, reason = "the WinHTTP backend resends")
-)]
-pub(crate) const MAX_RESENDS: u8 = 50;
 
 #[cfg(test)]
 mod tests {
@@ -368,9 +296,9 @@ mod tests {
 
     #[test]
     fn small_rules() {
-        assert!(resend(true, true) && !resend(false, true) && !resend(true, false));
-        assert_eq!(millis(Duration::ZERO, 10), 1);
-        assert_eq!(millis(Duration::from_secs(1), 10), 10);
+        assert_eq!(millis(Duration::ZERO), 1);
+        assert_eq!(millis(Duration::from_millis(1500)), 1500);
+        assert_eq!(millis(Duration::MAX), i32::MAX);
         assert!(status(0).is_err() && status(1000).is_err() && status(999).is_ok());
     }
 }
