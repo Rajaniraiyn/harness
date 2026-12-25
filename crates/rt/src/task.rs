@@ -45,7 +45,7 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(not(windows))]
 use std::thread;
 
-use crate::loom::{AtomicU32, UnsafeCell, update_u32};
+use crate::loom::{AtomicU32, UnsafeCell};
 #[cfg(windows)]
 use crate::platform::windows::thread;
 use crate::waker::AtomicWaker;
@@ -267,7 +267,8 @@ where
     }
 
     fn update(&self, f: impl FnMut(u32) -> Option<u32>) -> Result<u32, u32> {
-        update_u32(&self.header.state, f)
+        let (set, fetch) = (Ordering::AcqRel, Ordering::Acquire);
+        self.header.state.try_update(set, fetch, f)
     }
 
     /// Drop the future, publish `out`, and hand the output to whoever is last.
