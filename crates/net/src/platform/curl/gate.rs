@@ -14,7 +14,6 @@ pub(crate) mod since {
     /// `CURLOPT_PREREQFUNCTION` (7.80).
     pub(crate) const PREREQ: u32 = 0x07_50_00;
     /// `curl_ws_*` (7.86, experimental until 8.11).
-    #[cfg(feature = "ws")]
     pub(crate) const WEBSOCKET: u32 = 0x07_56_00;
     /// `CURL_HTTP_VERSION_3` falls back to TCP (7.88; h3-only before).
     pub(crate) const H3_FALLBACK: u32 = 0x07_58_00;

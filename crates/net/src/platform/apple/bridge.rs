@@ -13,7 +13,6 @@ use block2::RcBlock;
 use bytes::Bytes;
 use objc2::AnyThread;
 use objc2::rc::{AutoreleasePool, Retained};
-#[cfg(feature = "ws")]
 use objc2_foundation::NSUTF8StringEncoding;
 use objc2_foundation::{NSCopying, NSData, NSString, NSURL};
 
@@ -32,7 +31,6 @@ pub(super) fn nsdata_from_bytes(bytes: Bytes) -> Retained<NSData> {
 
 /// UTF-8 text → a `NoCopy` `NSString` (a copying one if Foundation refuses
 /// the buffer); `None` when `text` is not UTF-8.
-#[cfg(feature = "ws")]
 pub(super) fn nsstring_from_utf8(text: Bytes) -> Option<Retained<NSString>> {
     let keep = text.clone();
     let s = std::str::from_utf8(&keep).ok()?;
@@ -103,7 +101,6 @@ pub(super) unsafe fn utf8<'r, 's: 'r, 'p: 'r>(
 
 /// The UTF-8 bytes of an `NSString` as owned [`Bytes`] (shares the
 /// `NSData` Foundation produces, else one copy).
-#[cfg(feature = "ws")]
 pub(super) fn string_bytes(s: &NSString, pool: AutoreleasePool<'_>) -> Bytes {
     if let Some(data) = s.dataUsingEncoding(NSUTF8StringEncoding) {
         return bytes_from_nsdata(&data);
@@ -115,7 +112,6 @@ pub(super) fn string_bytes(s: &NSString, pool: AutoreleasePool<'_>) -> Bytes {
 ///
 /// # Safety
 /// `ptr` is null or points to a valid `T` for `'a`.
-#[cfg(feature = "ws")]
 pub(super) unsafe fn opt_ref<'a, T>(ptr: *mut T) -> Option<&'a T> {
     // SAFETY: the caller's contract.
     unsafe { ptr.as_ref() }

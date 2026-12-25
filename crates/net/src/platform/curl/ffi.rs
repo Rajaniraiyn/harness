@@ -83,7 +83,6 @@ pub(super) const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 /// Connections opened for the transfer (0 = it reused a pooled one).
 const CURLINFO_NUM_CONNECTS: c_int = 0x20_0000 + 26;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
-#[cfg(feature = "ws")]
 const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
 /// Start → just before the request is sent (connect + TLS + proxy done).
 const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
@@ -138,7 +137,6 @@ pub(super) struct WaitFd {
 }
 
 /// The declarations only `WebSockets` use.
-#[cfg(feature = "ws")]
 pub(super) mod ws {
     use std::ffi::{c_int, c_short, c_uint, c_void};
 
@@ -161,7 +159,6 @@ pub(super) mod ws {
     ) -> CurlCode;
 
     pub(in crate::platform::curl) const CURLWS_TEXT: c_uint = 1 << 0;
-    pub(in crate::platform::curl) const CURLWS_BINARY: c_uint = 1 << 1;
     pub(in crate::platform::curl) const CURLWS_CONT: c_uint = 1 << 2;
     pub(in crate::platform::curl) const CURLWS_CLOSE: c_uint = 1 << 3;
     pub(in crate::platform::curl) const CURLWS_PING: c_uint = 1 << 4;
@@ -219,9 +216,7 @@ pub(super) struct Api {
     pub(super) share_cleanup: unsafe extern "C" fn(RawShare) -> c_int,
     pub(super) share_setopt: unsafe extern "C" fn(RawShare, c_int, ...) -> c_int,
     /// `None` without WebSocket support (< 7.86, or `ws` not built in).
-    #[cfg(feature = "ws")]
     pub(super) ws_send: Option<ws::WsSend>,
-    #[cfg(feature = "ws")]
     pub(super) ws_recv: Option<ws::WsRecv>,
     lib: Library,
 }
@@ -294,7 +289,6 @@ fn qualify(lib: Library) -> Result<Api, String> {
     }
     let multi_poll = sym!(?lib, c"curl_multi_poll").ok_or("no curl_multi_poll")?;
     let multi_wakeup = sym!(?lib, c"curl_multi_wakeup").ok_or("no curl_multi_wakeup")?;
-    #[cfg(feature = "ws")]
     let (ws_send, ws_recv) = {
         // 7.86 – 8.10 builds without WebSockets still export stubs.
         // SAFETY: `protocols` is a null-terminated list of static strings.
@@ -328,9 +322,7 @@ fn qualify(lib: Library) -> Result<Api, String> {
         share_init: sym!(lib, c"curl_share_init"),
         share_cleanup: sym!(lib, c"curl_share_cleanup"),
         share_setopt: sym!(lib, c"curl_share_setopt"),
-        #[cfg(feature = "ws")]
         ws_send,
-        #[cfg(feature = "ws")]
         ws_recv,
         lib,
     })
@@ -357,7 +349,6 @@ fn init(api: Api) -> Result<Api, NetError> {
 ///
 /// # Safety
 /// `list` is null or a null-terminated array of NUL-terminated strings.
-#[cfg(feature = "ws")]
 unsafe fn lists_protocol(mut list: *const *const c_char, protocol: &[u8]) -> bool {
     if list.is_null() {
         return false;
@@ -571,7 +562,6 @@ impl Easy {
         v
     }
 
-    #[cfg(feature = "ws")]
     pub(super) fn active_socket(&self) -> Option<Socket> {
         let mut s: Socket = -1;
         // SAFETY: CURLINFO_ACTIVESOCKET writes one `curl_socket_t` (int on Linux).

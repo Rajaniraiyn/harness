@@ -22,7 +22,6 @@ use objc2_foundation::{
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate,
 };
-#[cfg(feature = "ws")]
 use objc2_foundation::{NSURLSessionWebSocketDelegate, NSURLSessionWebSocketTask};
 
 use super::bridge::{self, byte_range, bytes_from_nsdata, nn_ref, nsstring, utf8};
@@ -30,7 +29,6 @@ use super::map::{self, Domain};
 use crate::error::NetError;
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo, Pushed};
 use crate::policy::{self, Redirect};
-#[cfg(feature = "ws")]
 use crate::util::oneshot;
 use crate::util::{self, Table};
 
@@ -81,7 +79,6 @@ pub(super) struct Ivars {
     /// HTTP exchanges by `taskIdentifier`.
     pending: Mutex<Table<Arc<PendingHttp>>>,
     /// WebSocket tasks awaiting `didOpenWithProtocol:` (or failure).
-    #[cfg(feature = "ws")]
     opening: Mutex<Table<oneshot::Sender<()>>>,
 }
 
@@ -92,7 +89,6 @@ impl Ivars {
     }
 
     /// The WebSocket handshake table.
-    #[cfg(feature = "ws")]
     pub(super) fn opening(&self) -> MutexGuard<'_, Table<oneshot::Sender<()>>> {
         util::lock(&self.opening)
     }
@@ -161,7 +157,6 @@ define_class!(
     }
 
     // SAFETY: the signature matches `URLSession:webSocketTask:didOpenWithProtocol:`.
-    #[cfg(feature = "ws")]
     unsafe impl NSURLSessionWebSocketDelegate for SessionDelegate {
         /// The upgrade succeeded.
         #[unsafe(method(URLSession:webSocketTask:didOpenWithProtocol:))]
@@ -240,7 +235,6 @@ impl SessionDelegate {
     pub(super) fn new() -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars {
             pending: Mutex::new(Table::default()),
-            #[cfg(feature = "ws")]
             opening: Mutex::new(Table::default()),
         });
         // SAFETY: `NSObject`'s designated initialiser on a fresh allocation.
@@ -255,7 +249,6 @@ impl SessionDelegate {
         pool: AutoreleasePool<'_>,
     ) {
         let id = task.taskIdentifier();
-        #[cfg(feature = "ws")]
         self.never_opened(id, error, pool);
         let pending = self.ivars().pending().remove(id);
         if let Some(pending) = pending {
@@ -268,7 +261,6 @@ impl SessionDelegate {
 
     /// A WebSocket ending before it opened: a rejected upgrade, a transport
     /// failure or a cancel.
-    #[cfg(feature = "ws")]
     fn never_opened(&self, id: usize, error: Option<&NSError>, pool: AutoreleasePool<'_>) {
         // Out of the lock before completing (that wakes a task).
         let opening = self.ivars().opening().remove(id);

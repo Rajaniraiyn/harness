@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `hub::testing`: a server with sockets.
+testing = ["dep:sse", "llm/testing"]
+
 [dependencies]
 agent = { workspace = true }
 bytes = { workspace = true }
@@ -21,9 +25,11 @@ net = { workspace = true }
 os = { workspace = true }
 proto = { workspace = true }
 rt = { workspace = true }
+sse = { workspace = true, optional = true }
 store = { workspace = true }
 
 [dev-dependencies]
 bolero = { workspace = true }
 llm = { workspace = true, features = ["testing"] }
 rt = { workspace = true, features = ["sim"] }
+sse = { workspace = true }

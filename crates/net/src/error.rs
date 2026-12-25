@@ -13,8 +13,6 @@ pub enum TimeoutPhase {
     Connect,
     /// No progress for [`crate::ClientOptions::idle_timeout`].
     Idle,
-    /// The peer did not answer a `WebSocket`'s close frame.
-    Close,
 }
 
 /// Normalized networking error.
@@ -136,7 +134,6 @@ impl fmt::Display for NetError {
             Self::Timeout { phase } => f.write_str(match phase {
                 TimeoutPhase::Connect => "connect timeout",
                 TimeoutPhase::Idle => "idle timeout",
-                TimeoutPhase::Close => "close timeout",
             }),
             Self::Dns(msg) => write!(f, "dns error: {msg}"),
             Self::Connect(msg) => write!(f, "connect error: {msg}"),

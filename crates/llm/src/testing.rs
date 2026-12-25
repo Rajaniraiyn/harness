@@ -310,3 +310,81 @@ fn text(content: Raw<'_>, results: &mut Vec<String>) -> Result<String, Error> {
     }
     Ok(out)
 }
+
+/// What a server remembers of one [`socket`](crate::socket).
+#[derive(Clone, Debug, Default)]
+pub struct Memory {
+    /// The last reply's id; empty: there is none.
+    id: String,
+    /// That and all before it, as items of an `input`.
+    items: Vec<String>,
+    replies: usize,
+}
+
+impl Memory {
+    /// The body of the plain request that `message` stands for. `None`: it
+    /// follows a reply that is not remembered.
+    ///
+    /// # Errors
+    /// No server would take it.
+    pub fn asks(&mut self, message: &str) -> Result<Option<String>, Error> {
+        #[derive(Decode)]
+        struct Doc<'a> {
+            #[json(name = "type")]
+            kind: String,
+            previous_response_id: Option<String>,
+            input: Vec<Raw<'a>>,
+            stream: Option<bool>,
+        }
+        let doc: Doc<'_> = json::decode(message)?;
+        let begin = message
+            .find(r#""input":["#)
+            .filter(|_| message.ends_with("]}"));
+        let (Some(begin), "response.create", None) = (begin, &*doc.kind, doc.stream) else {
+            return Err(Error::protocol("no such message"));
+        };
+        // Whatever happens now, only a whole reply is remembered.
+        let known = core::mem::take(&mut self.id);
+        match &doc.previous_response_id {
+            Some(id) if *id != known || known.is_empty() => return Ok(None),
+            Some(_) => {}
+            None => self.items.clear(),
+        }
+        self.items
+            .extend(doc.input.iter().map(|i| i.text().to_owned()));
+        let how = message[..begin]
+            .find(r#""model":"#)
+            .map(|at| &message[at..begin]);
+        let how = how.ok_or_else(|| Error::protocol("no model"))?;
+        let items = self.items.join(",");
+        Ok(Some(format!(r#"{{"stream":true,{how}"input":[{items}]}}"#)))
+    }
+
+    /// It answers with this `event` (of [`events`]), which gets an id of its
+    /// own for the reply.
+    pub fn says(&mut self, event: &str) -> String {
+        #[derive(Decode)]
+        #[json(tag = "type")]
+        enum Said<'a> {
+            #[json(name = "response.output_item.done")]
+            Item { item: Raw<'a> },
+            #[json(name = "response.created")]
+            Begins {},
+            #[json(name = "response.completed")]
+            Whole {},
+            #[json(other)]
+            Other,
+        }
+        match json::decode(event) {
+            Ok(Said::Begins {}) => self.replies += 1,
+            Ok(Said::Item { item }) => self.items.push(item.text().to_owned()),
+            Ok(Said::Whole {}) => self.id = format!("resp_n{}", self.replies),
+            _ => {}
+        }
+        event.replacen(
+            r#"{"id":"resp_1""#,
+            &format!(r#"{{"id":"resp_n{}""#, self.replies),
+            1,
+        )
+    }
+}

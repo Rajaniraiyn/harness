@@ -171,7 +171,6 @@ impl fmt::Debug for RedactedUrl<'_> {
 /// [`rt::sync::oneshot`] carrying `Result<T, NetError>`: the first
 /// completion wins, and a sender dropped without completing resolves the
 /// receiver with [`NetError::Cancelled`].
-#[cfg(feature = "ws")]
 pub(crate) mod oneshot {
     use std::future::Future;
     use std::pin::Pin;

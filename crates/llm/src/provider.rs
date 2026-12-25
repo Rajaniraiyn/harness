@@ -9,6 +9,7 @@ use json::{Decode, Raw};
 use crate::catalog::{self, Facts};
 use crate::message::{Message, Tool, Usage};
 use crate::price;
+use crate::socket::Follows;
 use crate::stream::{Draft, Show, Stream};
 use crate::{Anthropic, OpenAi};
 
@@ -20,8 +21,10 @@ pub trait Protocol: fmt::Debug + Sync {
     /// The headers every request carries, the key's among them.
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>);
 
-    /// Where prompts go (below the base URL) and the body for `prompt`.
-    fn prompt(&self, to: &Provider, prompt: &Prompt<'_>) -> (&'static str, String);
+    /// Where prompts go (below the base URL), the body for `prompt`, and
+    /// the reply it follows if its server may remember that.
+    fn prompt(&self, to: &Provider, prompt: &Prompt<'_>)
+    -> (&'static str, String, Option<Follows>);
 
     /// Take one event of a streamed reply into `draft`, telling `show` what
     /// it adds.
@@ -51,6 +54,11 @@ pub trait Protocol: fmt::Debug + Sync {
     /// empty: it does not.
     fn packs(&self) -> &'static str {
         ""
+    }
+
+    /// Whether that server also takes prompts over a [`socket`](crate::socket).
+    fn sockets(&self) -> bool {
+        false
     }
 
     /// Whether that server takes a [`Prompt::warm`] for `model`.
@@ -103,6 +111,8 @@ pub struct Provider {
     pub warms: bool,
     /// How it takes compressed requests ([`Request::packs`]).
     pub packs: &'static str,
+    /// It also takes prompts over a [`socket`](crate::socket).
+    pub sockets: bool,
 }
 
 impl fmt::Debug for Provider {
@@ -127,6 +137,8 @@ pub struct Request {
     pub body: Option<String>,
     /// The `Content-Encoding` the server also takes the body in; empty: none.
     pub packs: &'static str,
+    /// It may go over a [`socket`](crate::socket) instead, to the same URL.
+    pub socket: Option<Option<Follows>>,
 }
 
 impl fmt::Debug for Request {
@@ -331,6 +343,7 @@ impl Provider {
             keeps: first_party.then(|| protocol.keeps()),
             warms: first_party,
             packs: if first_party { protocol.packs() } else { "" },
+            sockets: first_party && protocol.sockets(),
             base: url,
             key: key.to_owned(),
             bearer: false,
@@ -397,8 +410,11 @@ impl Provider {
     /// The request that continues a conversation; its response goes to a
     /// [`stream`](Self::stream).
     pub fn request(&self, prompt: &Prompt<'_>) -> Request {
-        let (path, body) = self.protocol.prompt(self, prompt);
-        self.build(path, Some(body))
+        let (path, body, follows) = self.protocol.prompt(self, prompt);
+        Request {
+            socket: (self.sockets && !prompt.warm).then_some(follows),
+            ..self.build(path, Some(body))
+        }
     }
 
     /// A decoder for one response body.
@@ -446,6 +462,7 @@ impl Provider {
             headers,
             packs: self.packs,
             body,
+            socket: None,
         }
     }
 

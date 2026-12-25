@@ -4,18 +4,16 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_short, c_uint, c_void};
-use std::future::poll_fn;
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 
 use super::Curl;
 use super::ffi::ws::{
     CURL_WAIT_POLLIN, CURL_WAIT_POLLOUT, CURLE_AGAIN, CURLE_GOT_NOTHING, CURLOPT_CONNECT_ONLY,
-    CURLWS_BINARY, CURLWS_CLOSE, CURLWS_CONT, CURLWS_PING, CURLWS_PONG, CURLWS_TEXT, WsFrame,
-    WsRecv, WsSend,
+    CURLWS_CLOSE, CURLWS_CONT, CURLWS_PING, CURLWS_PONG, CURLWS_TEXT, WsFrame, WsRecv, WsSend,
 };
 use super::ffi::{
     self, Api, CURLE_OK, CURLINFO_OS_ERRNO, CURLINFO_RESPONSE_CODE, CURLOPT_HTTPHEADER,
@@ -25,11 +23,13 @@ use super::reactor::{Cmd, Handle, Multi};
 use crate::error::{NetError, TimeoutPhase};
 use crate::transport::{BoxFuture, CONNECT_TIMEOUT, Prepared, WsTransport};
 use crate::util::{Table, oneshot};
-use crate::waiters::{Slot, Waiters};
-use crate::ws::WsMessage;
+use crate::ws::{Inbox, WsMessage};
 
 /// Receive buffer per socket, allocated on the first read.
 const WS_BUF: usize = 16 * 1024;
+
+/// RFC 6455 §7.4.1: message too big.
+const TOO_BIG: u16 = 1009;
 
 /// A command for [`Sockets`].
 pub(super) enum WsCmd {
@@ -57,8 +57,8 @@ enum WsState {
 }
 
 pub(super) enum WsOp {
-    Send(Bytes, c_uint, oneshot::Sender<()>),
-    /// A receive or close waits on the [`Inbox`]: read on.
+    Send(Bytes),
+    /// Somebody waits on the [`Inbox`]: read on.
     Want,
 }
 
@@ -81,12 +81,12 @@ impl Sockets {
                 Err(e) => ws.state.fail(e),
             },
             WsCmd::Op(id, op) => match self.table.get_mut(id).map(|ws| &mut ws.state) {
-                Some(WsState::Open(o)) => o.op(op),
-                _ => {
-                    if let WsOp::Send(.., reply) = op {
-                        reply.complete(Err(NetError::Protocol("websocket not open".into())));
+                Some(WsState::Open(o)) if o.dead.is_none() => {
+                    if let WsOp::Send(text) = op {
+                        o.sendq.push_back((text, CURLWS_TEXT, 0));
                     }
                 }
+                _ => {}
             },
             WsCmd::Drop(id) => {
                 let Some(mut ws) = self.table.remove(id) else {
@@ -162,7 +162,7 @@ impl Sockets {
         }
         match upgraded(easy, result) {
             Ok(sock) => {
-                let inbox = Arc::new(Inbox::default());
+                let inbox = Arc::new(Shared::default());
                 let open = WsOpen::new(sock, *max_message, Arc::clone(&inbox));
                 let handle = Arc::clone(handle);
                 reply.complete(Ok(CurlWs { id, handle, inbox }));
@@ -301,27 +301,19 @@ impl Drop for Connecting<'_> {
 }
 
 /// A socket's received messages, shared by the reactor (which reads only
-/// while someone waits and nothing is ready) and the `recv` / `close`
-/// futures. A message read for a future that is then dropped stays here:
-/// cancelling a receive never loses a message.
+/// while someone waits and nothing is ready) and the socket's owner.
 #[derive(Default)]
-struct Inbox(Mutex<InboxState>);
+struct Shared(Mutex<Mail>);
 
 #[derive(Default)]
-struct InboxState {
-    ready: VecDeque<WsMessage>,
-    /// No message follows the ready ones.
-    end: Option<NetError>,
-    peer_closed: bool,
-    /// `close()` waits for the peer's close: read on, dropping data.
-    closing: bool,
+struct Mail {
+    inbox: Inbox,
     /// A [`WsOp::Want`] is posted and the reactor has not looked since.
     asked: bool,
-    waiters: Waiters,
 }
 
-impl Inbox {
-    fn state(&self) -> MutexGuard<'_, InboxState> {
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, Mail> {
         crate::util::lock(&self.0)
     }
 
@@ -329,51 +321,28 @@ impl Inbox {
     fn wants(&self) -> bool {
         let mut s = self.state();
         s.asked = false;
-        s.end.is_none() && (s.closing || (s.ready.is_empty() && !s.waiters.is_empty()))
+        s.inbox.wants()
     }
 
-    /// Reactor: a message for the waiters (data after our close is dropped).
+    /// Reactor: a message for the owner.
     fn push(&self, msg: WsMessage) {
-        let woken = {
-            let mut s = self.state();
-            let close = matches!(msg, WsMessage::Close(_));
-            if s.closing && !close {
-                return;
-            }
-            if close {
-                s.peer_closed = true;
-                s.end.get_or_insert_with(crate::ws::closed);
-            }
-            s.ready.push_back(msg);
-            s.waiters.take()
-        };
-        woken.wake();
+        let waker = self.state().inbox.push(msg);
+        waker.into_iter().for_each(Waker::wake);
     }
 
     /// Reactor: the socket failed; nothing more arrives.
     fn end(&self, err: NetError) {
-        let woken = {
-            let mut s = self.state();
-            s.end.get_or_insert(err);
-            s.waiters.take()
-        };
-        woken.wake();
-    }
-}
-
-impl InboxState {
-    /// Park `slot`'s future; `true` = ask the reactor to read (once per wait).
-    fn park(&mut self, cx: &Context<'_>, slot: &mut Slot) -> bool {
-        self.waiters.join(cx, slot);
-        !std::mem::replace(&mut self.asked, true)
+        let waker = self.state().inbox.end(err);
+        waker.into_iter().for_each(Waker::wake);
     }
 }
 
 /// An upgraded socket, on the reactor thread.
 struct WsOpen {
     sock: Socket,
-    sendq: VecDeque<(Bytes, c_uint, usize, oneshot::Sender<()>)>,
-    inbox: Arc<Inbox>,
+    /// Frames, their flags, and how much of each is sent.
+    sendq: VecDeque<(Bytes, c_uint, usize)>,
+    inbox: Arc<Shared>,
     /// Reassembly of a fragmented data message and of a split control frame.
     data: BytesMut,
     data_flags: c_uint,
@@ -387,7 +356,7 @@ struct WsOpen {
 }
 
 impl WsOpen {
-    fn new(sock: Socket, max_message: usize, inbox: Arc<Inbox>) -> Self {
+    fn new(sock: Socket, max_message: usize, inbox: Arc<Shared>) -> Self {
         Self {
             sock,
             sendq: VecDeque::new(),
@@ -413,9 +382,7 @@ impl WsOpen {
     /// The transport is gone: nothing can be sent either.
     fn kill(&mut self, err: NetError) {
         self.want = 0; // a dead socket's readiness would spin the reactor
-        for (.., reply) in self.sendq.drain(..) {
-            reply.complete(Err(err.clone()));
-        }
+        self.sendq.clear();
         self.fail(err);
     }
 
@@ -426,29 +393,8 @@ impl WsOpen {
     /// Queue our close frame (once), behind any frame in flight.
     fn queue_close(&mut self, payload: Bytes) {
         if !std::mem::replace(&mut self.close_sent, true) {
-            let (tx, _rx) = oneshot::channel();
-            self.sendq.push_back((payload, CURLWS_CLOSE, 0, tx));
+            self.sendq.push_back((payload, CURLWS_CLOSE, 0));
             self.want |= CURL_WAIT_POLLOUT;
-        }
-    }
-
-    /// A send from the core.
-    fn op(&mut self, op: WsOp) {
-        if let Some(err) = self.dead.clone() {
-            if let WsOp::Send(.., reply) = op {
-                reply.complete(Err(err));
-            }
-            return;
-        }
-        if let WsOp::Send(buf, flags, reply) = op {
-            if flags & CURLWS_CLOSE != 0 {
-                if self.close_sent {
-                    reply.complete(Ok(()));
-                    return;
-                }
-                self.close_sent = true;
-            }
-            self.sendq.push_back((buf, flags, 0, reply));
         }
     }
 
@@ -460,7 +406,7 @@ impl WsOpen {
 
     /// Send queued frames in order, without blocking.
     fn flush(&mut self, easy: &Easy, send: WsSend) {
-        while let Some((buf, flags, off, _)) = self.sendq.front_mut() {
+        while let Some((buf, flags, off)) = self.sendq.front_mut() {
             let rest = &buf[*off..];
             let mut written = 0usize;
             // SAFETY: open connect-only easy on the reactor thread; `rest` is valid.
@@ -478,9 +424,7 @@ impl WsOpen {
                 CURLE_OK | CURLE_AGAIN => {
                     *off += written.min(rest.len());
                     if rc == CURLE_OK && *off >= buf.len() {
-                        if let Some((.., reply)) = self.sendq.pop_front() {
-                            reply.complete(Ok(()));
-                        }
+                        self.sendq.pop_front();
                     } else if rc == CURLE_AGAIN {
                         self.want |= CURL_WAIT_POLLOUT;
                         break;
@@ -567,9 +511,7 @@ impl WsOpen {
                 self.data_flags = flags;
             }
             if self.data.len() + chunk.len() > self.max_message {
-                self.queue_close(Bytes::copy_from_slice(
-                    &crate::ws::CLOSE_TOO_BIG.to_be_bytes(),
-                ));
+                self.queue_close(Bytes::copy_from_slice(&TOO_BIG.to_be_bytes()));
                 return self.fail(NetError::BodyLimit(self.max_message as u64));
             }
             self.data.extend_from_slice(chunk);
@@ -582,10 +524,7 @@ impl WsOpen {
             } else {
                 WsMessage::Binary(payload)
             };
-            match crate::ws::validate_received(msg) {
-                Ok(msg) => self.inbox.push(msg),
-                Err(e) => return self.kill(e),
-            }
+            self.inbox.push(msg);
         }
     }
 }
@@ -594,7 +533,7 @@ impl WsOpen {
 pub(super) struct CurlWs {
     id: usize,
     handle: Arc<Handle>,
-    inbox: Arc<Inbox>,
+    inbox: Arc<Shared>,
 }
 
 impl std::fmt::Debug for CurlWs {
@@ -606,116 +545,36 @@ impl std::fmt::Debug for CurlWs {
 }
 
 impl CurlWs {
-    async fn op_send(&self, buf: Bytes, flags: c_uint) -> Result<(), NetError> {
-        let (tx, rx) = oneshot::channel();
-        self.handle
-            .post(Cmd::Ws(WsCmd::Op(self.id, WsOp::Send(buf, flags, tx))))?;
-        rx.await
-    }
-
-    async fn send_message(&self, message: WsMessage) -> Result<(), NetError> {
-        let (buf, flags) = match message {
-            WsMessage::Text(b) => (b, CURLWS_TEXT),
-            WsMessage::Binary(b) => (b, CURLWS_BINARY),
-            WsMessage::Ping(b) => (b, CURLWS_PING),
-            WsMessage::Pong(b) => (b, CURLWS_PONG),
-            _ => return Err(NetError::Invalid("close via WsConnection::close".into())),
-        };
-        self.op_send(buf, flags).await
-    }
-
-    /// Wait on the inbox until `ready` answers.
-    async fn wait<T>(
-        &self,
-        mut ready: impl FnMut(&mut InboxState) -> Option<Result<T, NetError>>,
-    ) -> Result<T, NetError> {
-        let mut parked = Parked {
-            inbox: &self.inbox,
-            slot: Slot::default(),
-        };
-        poll_fn(|cx| {
-            let ask = {
-                let mut s = self.inbox.state();
-                if let Some(out) = ready(&mut s) {
-                    return Poll::Ready(out);
-                }
-                s.park(cx, &mut parked.slot)
-            };
-            if ask && let Err(e) = self.handle.post(Cmd::Ws(WsCmd::Op(self.id, WsOp::Want))) {
-                return Poll::Ready(Err(e));
-            }
-            Poll::Pending
-        })
-        .await
-    }
-
-    async fn recv_message(&self) -> Result<WsMessage, NetError> {
-        self.wait(|s| {
-            if let Some(msg) = s.ready.pop_front() {
-                return Some(Ok(msg));
-            }
-            s.end.clone().map(Err)
-        })
-        .await
-    }
-
-    /// Our close frame, then the peer's, within [`crate::ws::CLOSE_TIMEOUT`].
-    async fn close_handshake(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        let mut payload = Vec::with_capacity(2 + reason.len());
-        payload.extend_from_slice(&code.to_be_bytes());
-        payload.extend_from_slice(reason.as_bytes());
-        let handshake = async {
-            self.op_send(Bytes::from(payload), CURLWS_CLOSE).await?;
-            self.wait(|s| {
-                if s.peer_closed {
-                    return Some(Ok(()));
-                }
-                if let Some(e) = &s.end {
-                    return Some(Err(e.clone()));
-                }
-                s.closing = true;
-                None
-            })
-            .await
-        };
-        rt::timeout(crate::ws::CLOSE_TIMEOUT, handshake)
-            .await
-            .unwrap_or_else(|_| Err(NetError::timeout(TimeoutPhase::Close)))
+    fn post(&self, op: WsOp) -> Result<(), NetError> {
+        self.handle.post(Cmd::Ws(WsCmd::Op(self.id, op)))
     }
 }
 
 impl WsTransport for CurlWs {
-    fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), NetError>> {
-        Box::pin(self.send_message(m))
+    fn send(&mut self, text: Bytes) -> Result<(), NetError> {
+        self.inbox.state().inbox.check()?;
+        self.post(WsOp::Send(text))
     }
 
-    fn recv(&self) -> BoxFuture<'_, Result<WsMessage, NetError>> {
-        Box::pin(self.recv_message())
-    }
-
-    fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), NetError>> {
-        let reason = reason.to_owned();
-        Box::pin(async move { self.close_handshake(code, &reason).await })
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<WsMessage, NetError>> {
+        let ask = {
+            let mut s = self.inbox.state();
+            let polled = s.inbox.poll(cx);
+            if polled.is_ready() {
+                return polled;
+            }
+            // (Once per wait.)
+            !std::mem::replace(&mut s.asked, true)
+        };
+        if ask {
+            self.post(WsOp::Want)?;
+        }
+        Poll::Pending
     }
 }
 
 impl Drop for CurlWs {
     fn drop(&mut self) {
         let _ = self.handle.post(Cmd::Ws(WsCmd::Drop(self.id)));
-    }
-}
-
-/// A `recv` / `close` future's waiter entry; it leaves when the future is
-/// dropped.
-struct Parked<'a> {
-    inbox: &'a Inbox,
-    slot: Slot,
-}
-
-impl Drop for Parked<'_> {
-    fn drop(&mut self) {
-        if self.slot.joined() {
-            self.inbox.state().waiters.leave(&mut self.slot);
-        }
     }
 }

@@ -22,9 +22,8 @@ CRATES.md §net wins where they differ.
   dev-only oracle: the properties compare the two on arbitrary input. Ours
   also refuses an empty scheme, an empty host, a repeated `@` and ports past
   65535.
-- WebSockets are the `ws` feature (on by default, off in the `harness`
-  binary, which opens none). `Transport::connect_ws` defaults to
-  `Unsupported`. The crate's own tests and proofs need the feature.
+- WebSockets do what the Responses API needs: text out, any message in, closed
+  when dropped. `Transport::connect_ws` defaults to `Unsupported`.
 - The OS stack loads with the first request; `Client::warm_up` loads it ahead
   of time on the blocking lane (the app does when typing starts).
 

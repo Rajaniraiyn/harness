@@ -177,6 +177,29 @@ is not known to take it gets plain JSON, and so does one that answers 400 or
 415. Only what is new could be compressed each time; that would save those
 milliseconds, and cost the memory of every conversation's compressed form.
 
+**OpenAI is told only what is new.** Its server remembers, on a WebSocket, the
+last reply it gave there and all before it. So a turn opens one, says the
+whole conversation once, and then only the results of each round (`hub`'s
+`line`, `llm::socket`).
+
+* The log stays the only truth. A line knows the id of the reply it gave last,
+  and a hash of the whole request which that answered, with the address and
+  the headers. Both are worked out anew from the log for every request; if
+  either differs, the socket is closed and a new one gets everything. So what
+  rewinds, compacts, clears or changes the model tells the line nothing.
+* A reply counts as remembered only if it would go back just as it came: not
+  one that was cut off, or had a call whose arguments had to be mended.
+* The server forgot, or the connection is an hour old: all of it once more, on
+  a new one, and nobody hears of it. The socket ends after it was asked: that
+  is a reply that broke off, like any other. There is no other way to cancel
+  than to close it.
+* There is no socket to be had: a plain request, which tells what is wrong. If
+  that gets through, the conversation does not try again.
+* The line is let go 25 s after the turn. What it holds is not worth more, and
+  Windows would wake for a sign of life every 30 s. The first request of a
+  turn is then whole again, and not compressed: that is in no document.
+* Other servers get plain requests, and so does what only warms the cache.
+
 **The cache is the budget.** What a conversation costs is mostly how often it
 is read anew, so:
 
@@ -339,7 +362,7 @@ What sits at which layer:
   `build:*` tasks, the flags and std's levels `.cargo/{dist,dist-min,record}.toml`.
 * `mise run build-min` is for size alone. Both need nightly, for std; plain
   `cargo build --release` works on stable, without std and the profile.
-* The binary links only what it uses (features such as `net/ws`), and starts
+* The binary links only what it uses and starts
   without the OS HTTP stack: that loads when the user begins to type.
 * Windows: `harness.manifest` asks for the segment heap (after six long replies
   the hub has 2.9 MB committed instead of 4.3) and long paths; Winsock

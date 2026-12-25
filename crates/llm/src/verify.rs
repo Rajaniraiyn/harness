@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::message::{Block, Image, Message, Part, Reply, Stop, Tool, ToolResult, Usage};
 use crate::provider::{Error, Prompt, Provider};
+use crate::socket::{Heard, heard};
 use crate::stream::Delta;
 
 /// `bolero::check!()`; under Miri with inputs of about 1 KB, or a single
@@ -1073,7 +1074,7 @@ mod tests {
         assert_eq!(
             r.body.as_deref(),
             Some(concat!(
-                r#"{"model":"gpt-6.3-astra","stream":true,"store":false,"include":["reasoning.encrypted_content"],"#,
+                r#"{"stream":true,"model":"gpt-6.3-astra","store":false,"include":["reasoning.encrypted_content"],"#,
                 r#""reasoning":{"summary":"auto"},"instructions":"S","prompt_cache_key":"984ec619faa3a3b5","input":["#,
                 r#"{"type":"message","role":"user","content":"hi"},{"type":"message","role":"assistant","content":"ok"},"#,
                 r#"{"type":"function_call","call_id":"call_1_1","name":"sh","arguments":"{\"c\":1}"},"#,
@@ -1203,62 +1204,249 @@ mod tests {
         let got = end(r#"{"type":"response.output_text.delta","output_index":4,"delta":"x"}"#);
         assert!(got.error.is_some(), "a delta without its item");
     }
+
+    /// What a request that failed says, both ways a socket may put it.
+    #[test]
+    fn errors_over_a_socket() {
+        let error = |event: &str| {
+            let mut stream = Provider::openai("k").stream();
+            let e = stream.event(event, &mut |_| {}).expect_err("an error");
+            (e.message, e.transient, e.too_long, e.retry_after)
+        };
+        let second = Some(Duration::from_secs(1));
+        assert_eq!(
+            error(
+                r#"{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"slow","headers":{"retry-after":"1"}}}"#
+            ),
+            ("HTTP 429: slow".into(), true, false, second)
+        );
+        assert_eq!(
+            error(
+                r#"{"type":"error","status":429,"error":{"code":"insufficient_quota","message":"pay","headers":null}}"#
+            ),
+            ("HTTP 429: pay".into(), false, false, None)
+        );
+        let long = r#""code":"context_length_exceeded","message":"much""#;
+        assert_eq!(
+            error(&format!(
+                r#"{{"type":"error","status":400,"error":{{{long}}}}}"#
+            )),
+            ("HTTP 400: much".into(), false, true, None)
+        );
+        for event in [
+            format!(r#"{{"type":"error",{long},"param":null}}"#),
+            format!(r#"{{"type":"error","error":{{{long}}}}}"#),
+        ] {
+            assert_eq!(error(&event), ("much".into(), false, true, None));
+        }
+        assert!(error(r#"{"type":"error","code":null,"message":"hm"}"#).1);
+        // Too late to ask again here: that is for the next request.
+        for code in [
+            "previous_response_not_found",
+            "websocket_connection_limit_reached",
+        ] {
+            for event in [
+                format!(r#"{{"type":"error","code":"{code}","message":"no"}}"#),
+                format!(
+                    r#"{{"type":"error","status":400,"error":{{"code":"{code}","message":"no"}}}}"#
+                ),
+            ] {
+                assert_eq!(heard(&event), Heard::Stale);
+                assert_eq!(error(&event), ("no".into(), true, false, None));
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_message_means() {
+        let more = r#"{"type":"response.output_text.delta","delta":"\"type\":\"error\""}"#;
+        assert_eq!(heard(more), Heard::More);
+        assert_eq!(heard("nonsense"), Heard::More, "the stream says so");
+        let whole = r#"{"type":"response.completed","response":{"id":"resp_7"}}"#;
+        assert_eq!(heard(whole), Heard::Reply("resp_7".into()));
+        for end in [
+            r#"{"type":"response.incomplete","response":{"id":"resp_7"}}"#,
+            r#"{"type":"response.failed","response":{"id":"resp_7"}}"#,
+            r#"{"type":"error","status":500,"error":{"message":"x"}}"#,
+        ] {
+            assert_eq!(heard(end), Heard::End);
+        }
+    }
+
+    /// Only a reply that goes back just as it came may be left out.
+    #[test]
+    fn what_a_server_remembers() {
+        let p = Provider::openai("k");
+        let sealed = r#"{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"x"}"#;
+        let good = Reply {
+            protocol: "openai",
+            server: p.base.clone(),
+            id: "resp_1".into(),
+            content: vec![
+                Block::Thinking {
+                    text: String::new(),
+                    native: sealed.into(),
+                },
+                Block::Text {
+                    text: "so".into(),
+                    native: r#"{"id":"msg"}"#.into(),
+                },
+                Block::ToolCall {
+                    id: "call_a".into(),
+                    name: "sh".into(),
+                    input: "{}".into(),
+                    native: "fc".into(),
+                },
+            ],
+            stop: Stop::Tools,
+            ..Reply::default()
+        };
+        let follows = |p: &Provider, reply: &Reply| {
+            let log = [
+                Message::user("hi"),
+                reply.clone().into(),
+                vec![ToolResult::ok("1")].into(),
+                Message::user("and"),
+            ];
+            let request = p.request(&Prompt::new("gpt-6", &log));
+            let follows = request.follows().map(|(id, said)| {
+                let before = p.request(&Prompt::new("gpt-6", &log[..1]));
+                assert_eq!(said, before.says());
+                id.to_owned()
+            });
+            (follows, request.rest())
+        };
+        let (id, rest) = follows(&p, &good);
+        assert_eq!(id.as_deref(), Some("resp_1"));
+        let rest = rest.expect("the rest");
+        assert!(rest.starts_with(
+            r#"{"type":"response.create","previous_response_id":"resp_1","model":"gpt-6","store":false,"#
+        ));
+        assert!(rest.ends_with(
+            r#""input":[{"type":"function_call_output","call_id":"call_a","output":"1"},{"type":"message","role":"user","content":"and"}]}"#
+        ));
+        let bad = |change: &dyn Fn(&mut Reply)| {
+            let mut reply = good.clone();
+            change(&mut reply);
+            assert_eq!(follows(&p, &reply), (None, None), "{reply:?}");
+        };
+        bad(&|r| r.id.clear());
+        bad(&|r| r.server = "https://gate.test".into());
+        bad(&|r| r.stop = Stop::Unfinished);
+        bad(&|r| r.stop = Stop::Length);
+        bad(&|r| r.stop = Stop::Refused(String::new()));
+        // (Calls it did not stop for are not sent.)
+        bad(&|r| r.stop = Stop::End);
+        let block = |at: usize, block: Block| bad(&|r| r.content[at] = block.clone());
+        block(
+            0,
+            Block::Thinking {
+                text: "hm".into(),
+                native: r#"{"type":"reasoning"}"#.into(),
+            },
+        );
+        block(1, Block::text("so".into()));
+        block(1, Block::text(" ".into()));
+        block(1, Block::raw(Raw::trusted(sealed)).expect("a block"));
+        for (id, input, native) in [
+            ("call_a", r#"{"a":"#, "fc"),
+            ("call_a", "", "fc"),
+            ("call_a", "[1]", "fc"),
+            ("call_a", "{}", ""),
+            ("a b", "{}", "fc"),
+        ] {
+            let call = Block::ToolCall {
+                id: id.into(),
+                name: "sh".into(),
+                input: input.into(),
+                native: native.into(),
+            };
+            block(2, call);
+        }
+        bad(&|r| r.content.truncate(1));
+
+        // Others get all of it, in a plain request.
+        let gate = Provider::new(&crate::OpenAi, "https://gate.test/v1", "k");
+        assert!(gate.request(&Prompt::new("m", &[])).socket.is_none());
+        let warm = Prompt {
+            warm: true,
+            ..Prompt::new("gpt-6", &[])
+        };
+        assert!(p.request(&warm).socket.is_none());
+    }
 }
 
-/// The simulated servers and the real codecs understand each other: what a
-/// script says is what arrives, and what was asked is what is read back.
+/// How many items a request says.
+fn count(body: &str) -> usize {
+    #[derive(Decode)]
+    struct Body<'a> {
+        input: Vec<Raw<'a>>,
+    }
+    json::decode::<Body<'_>>(body).expect("a body").input.len()
+}
+
+/// A server that remembers, asked for one thing after the other, is asked for
+/// just what a plain request has: however the conversation goes on, and
+/// whatever was not remembered in between.
 #[test]
-fn the_other_side_agrees() {
-    use crate::testing::{Script, asked, body, events};
-    type Shape = (Vec<String>, Vec<String>, Vec<String>, bool);
-    check!().with_type::<Shape>().for_each(|shape| {
-        let (thinking, text, inputs, cut) = shape.clone();
-        let calls = inputs.into_iter().take(3).map(|i| ("do".to_owned(), i));
-        let script = Script {
-            thinking,
-            text,
-            calls: calls.collect(),
-            cut,
-            cached: 0,
-        };
-        for p in providers() {
-            let sent = events(p.protocol.name(), &script, &mut |s| json::encode(s));
-            let mut said = String::new();
-            let mut stream = p.stream();
-            stream
-                .push(body(&sent).as_bytes(), &mut |d| {
-                    if let Delta::Text(t) = d {
-                        said.push_str(t);
-                    }
-                })
-                .expect("a reply");
-            assert!(stream.is_done());
-            assert_eq!(said, script.text.concat());
-            let reply = stream.into_reply();
-            assert_eq!(reply.stop == Stop::Length, cut);
-            let calls: Vec<_> = reply.calls().map(|c| c.input.to_owned()).collect();
-            if !cut {
-                let want: Vec<_> = script.calls.iter().map(|c| c.1.clone()).collect();
-                assert_eq!(calls, want);
+fn the_rest_is_enough() {
+    use crate::testing::{Memory, Script, events};
+    type Turn = (String, Vec<String>, u8, String);
+    check!().with_type::<Vec<Turn>>().for_each(|turns| {
+        let p = Provider::openai("k");
+        let mut memory = Memory::default();
+        // (The last reply's id and what it answered.)
+        let mut known: Option<(String, String)> = None;
+        let mut log: Vec<Message> = Vec::new();
+        for (say, calls, how, model) in turns {
+            let begun = [2, 4].contains(&(how % 7)) && !log.is_empty();
+            if begun {
+                log.truncate(log.len() / 2);
             }
-            let mut log = vec![Message::user("one"), reply.into()];
-            let results: Vec<_> = calls.iter().map(|c| format!("r {c}")).collect();
-            if results.is_empty() {
-                log.push(Message::user("two"));
-            } else {
-                let r: Vec<_> = results.iter().map(|r| ToolResult::ok(&**r)).collect();
-                log.push(r.into());
+            log.push(Message::user(format!("u{say}")));
+            let mut asks = Prompt::new("gpt-6", &log);
+            if how % 5 == 1 {
+                asks.model = model;
             }
-            let request = p.request(&Prompt::new("m", &log));
-            let asked = asked(&request.body.expect("a body")).expect("a request");
-            assert_eq!((asked.model.as_str(), asked.stream), ("m", true));
-            let users: &[&str] = if results.is_empty() {
-                &["one", "two"]
+            let mut request = p.request(&asks);
+            let body = request.body.clone().expect("a body");
+            let follows = request.follows();
+            let goes_on = known.is_some() && follows == known.as_ref().map(|(i, s)| (&**i, &**s));
+            let message = if goes_on {
+                request.rest().expect("a rest")
             } else {
-                &["one"]
+                request.whole()
             };
-            assert_eq!(asked.users, users);
-            assert_eq!(asked.results, results);
+            let heard_all = memory.asks(&message).expect("a request");
+            let heard_all = heard_all.expect("a reply that is remembered");
+            // (The server has its items as it wrote them.)
+            let read = |body: &str| crate::testing::asked(body).expect("a request");
+            assert_eq!(read(&heard_all), read(&body));
+            assert_eq!(count(&heard_all), count(&body));
+            let calls = calls.iter().take(2);
+            let script = Script {
+                thinking: vec!["hm".into()],
+                text: vec![say.clone()],
+                calls: calls.map(|c| ("sh".into(), c.clone())).collect(),
+                cut: how % 11 == 3,
+                cached: 0,
+            };
+            let said = p.request(&asks).says().to_owned();
+            let mut stream = p.stream();
+            known = None;
+            for event in events("openai", &script, &mut |s| json::encode(s)) {
+                let event = memory.says(&event);
+                stream.event(&event, &mut |_| {}).expect("an event");
+                if let Heard::Reply(id) = heard(&event) {
+                    known = Some((id, said.clone()));
+                }
+            }
+            let reply = stream.into_reply();
+            let results = vec![ToolResult::ok("1"); reply.calls().count()];
+            log.push(reply.into());
+            if !results.is_empty() {
+                log.push(results.into());
+            }
         }
     });
 }

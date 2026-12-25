@@ -9,14 +9,13 @@
 //! Floor: libcurl 7.68 with asynchronous DNS; a library that is not is
 //! skipped for the next candidate name, and [`NetError::Unsupported`] only
 //! when none qualifies. Newer features are gated by version
-//! ([`gate::since`]); `WebSockets` (feature `ws`) also need a libcurl built
+//! ([`gate::since`]); `WebSockets` also need a libcurl built
 //! with them.
 
 mod ffi;
 pub(crate) mod gate;
 mod reactor;
 mod transfer;
-#[cfg(feature = "ws")]
 mod ws;
 
 #[cfg(test)]
@@ -30,7 +29,6 @@ use reactor::{Cmd, Control, Handle, Reactor};
 
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
-#[cfg(feature = "ws")]
 use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
 
@@ -105,7 +103,6 @@ impl Transport for Curl {
         handle.post(Cmd::Start(tb))
     }
 
-    #[cfg(feature = "ws")]
     fn connect_ws(
         &self,
         req: Prepared,

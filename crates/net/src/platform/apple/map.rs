@@ -94,7 +94,6 @@ pub(crate) fn for_each_field(
 /// The peer's close as `recv` reports it, from the task's `closeCode` /
 /// `closeReason`: `None` when no close frame arrived (`0` = none yet,
 /// 1006 = the connection dropped), so the receive error stands.
-#[cfg(feature = "ws")]
 pub(crate) fn peer_close(
     code: isize,
     reason: &[u8],

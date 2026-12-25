@@ -319,6 +319,7 @@ dependencies = [
  "os",
  "proto",
  "rt",
+ "sse",
  "store",
 ]
 

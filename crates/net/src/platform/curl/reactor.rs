@@ -15,7 +15,6 @@ use super::ffi::{
     RawShare,
 };
 use super::transfer::{Intake, NextHop, TransferBox, transfer};
-#[cfg(feature = "ws")]
 use super::ws::{Sockets, WsCmd};
 use crate::error::NetError;
 use crate::exchange::BodyControl;
@@ -80,7 +79,6 @@ pub(super) enum Cmd {
     /// The consumer drained below low water: maybe unpause.
     Flow(usize),
     Cancel(usize),
-    #[cfg(feature = "ws")]
     Ws(WsCmd),
     /// The client is gone.
     Shutdown,
@@ -165,7 +163,6 @@ impl Drop for Multi {
 pub(super) struct Reactor {
     handle: Arc<Handle>,
     http: Table<TransferBox>,
-    #[cfg(feature = "ws")]
     ws: Sockets,
     /// The batch being applied (kept for its capacity).
     cmds: Vec<Cmd>,
@@ -193,7 +190,6 @@ impl Reactor {
         let reactor = Self {
             handle: Arc::clone(&handle),
             http: Table::default(),
-            #[cfg(feature = "ws")]
             ws: Sockets::default(),
             cmds: Vec::new(),
             closing: false,
@@ -222,10 +218,7 @@ impl Reactor {
 
     /// Sleep until curl or a command needs a turn.
     fn poll(&mut self) -> Result<(), (&'static str, c_int)> {
-        #[cfg(feature = "ws")]
         let fds = self.ws.fds();
-        #[cfg(not(feature = "ws"))]
-        let fds = &mut [];
         let mut n = 0;
         // SAFETY: `fds` is valid for its length; curl shortens the wait
         // to its own next timeout, senders interrupt it with a wakeup.
@@ -262,7 +255,6 @@ impl Reactor {
             return Err(("curl_multi_perform", rc));
         }
         self.drain_done();
-        #[cfg(feature = "ws")]
         self.ws.service(self.multi.api);
         Ok(())
     }
@@ -277,12 +269,10 @@ impl Reactor {
             // SAFETY: reactor thread, outside curl callbacks.
             unsafe { tb.get() }.tx.fail(err.clone());
         }
-        #[cfg(feature = "ws")]
         self.ws.fail_all(&err);
     }
 
     fn finished(&self) -> bool {
-        #[cfg(feature = "ws")]
         if !self.ws.is_empty() {
             return false;
         }
@@ -301,7 +291,6 @@ impl Reactor {
                     let _ = tb.into_inner().finish(CURLE_ABORTED_BY_CALLBACK);
                 }
             }
-            #[cfg(feature = "ws")]
             Cmd::Ws(cmd) => self.ws.command(&self.multi, cmd),
         }
     }
@@ -377,7 +366,6 @@ impl Reactor {
             // SAFETY: CURLINFO_PRIVATE writes one pointer (the stored id).
             let _ = unsafe { (self.multi.api.easy_getinfo)(easy, CURLINFO_PRIVATE, &raw mut id) };
             let id = id as usize;
-            #[cfg(feature = "ws")]
             self.ws.connected(&self.multi, id, result);
             if let Some(tb) = self.http.remove(id) {
                 self.multi.remove(easy);
@@ -401,7 +389,6 @@ impl Drop for Reactor {
                 next.tx.fail(NetError::Cancelled);
             }
         }
-        #[cfg(feature = "ws")]
         self.ws.close_all(&self.multi);
     }
 }

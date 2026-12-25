@@ -16,6 +16,11 @@ impl Writer {
         self.0
     }
 
+    /// How many bytes it has so far.
+    pub fn written(&self) -> usize {
+        self.0.len()
+    }
+
     /// Text that goes in as it is: brackets, keys, commas (the derives merge
     /// all of these they can).
     pub fn lit(&mut self, text: &str) {

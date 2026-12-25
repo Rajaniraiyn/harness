@@ -8,6 +8,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 use crate::encode::{Turn, answers, capacity, input, items, list, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
+use crate::socket::Follows;
 use crate::stream::{Draft, Show};
 
 /// Anthropic's Messages API.
@@ -457,7 +458,7 @@ impl Protocol for Anthropic {
         }
     }
 
-    fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
+    fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String, Option<Follows>) {
         let first_party = to.is_first_party();
         let tools = p.tools.iter().map(|t| ToolSpec {
             name: &t.name,
@@ -487,7 +488,7 @@ impl Protocol for Anthropic {
             messages: With(|w: &mut Writer| write_messages(p.messages, to, w)),
         }
         .encode(&mut w);
-        ("/v1/messages", w.finish())
+        ("/v1/messages", w.finish(), None)
     }
 
     fn warms(&self, _: &str) -> bool {
