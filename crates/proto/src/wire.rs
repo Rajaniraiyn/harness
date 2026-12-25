@@ -3,13 +3,39 @@
 //! nothing to look up. A type has one way to be written, and [`wire!`] does
 //! not compile unless it lists all there is of it.
 
+/// What is left to read of a message. Once it is not what was expected,
+/// nothing more is in it, and what it made of that is of no use
+/// ([`read`]): only the end asks, not each step.
+#[derive(Debug)]
+pub struct Rest<'a> {
+    bytes: &'a [u8],
+    bad: bool,
+}
+
+impl<'a> Rest<'a> {
+    pub(crate) fn fail(&mut self) {
+        *self = Self {
+            bytes: &[],
+            bad: true,
+        };
+    }
+
+    fn split(&mut self, len: usize) -> &'a [u8] {
+        if let Some(bytes) = self.bytes.split_off(..len) {
+            return bytes;
+        }
+        self.fail();
+        &[]
+    }
+}
+
 /// Written and read by position.
 pub trait Wire: Sized {
     /// Append it.
     fn put(&self, out: &mut Vec<u8>);
 
-    /// Take one off the front; `None` if there is none.
-    fn take(from: &mut &[u8]) -> Option<Self>;
+    /// Take one off the front; anything, if there is none.
+    fn take(from: &mut Rest<'_>) -> Self;
 }
 
 /// `message`, to send it [to many](crate::Link::send_written).
@@ -20,9 +46,13 @@ pub fn written(message: &impl Wire) -> Vec<u8> {
 }
 
 /// `message` alone, and all of it.
-pub(crate) fn read<T: Wire>(mut message: &[u8]) -> Option<T> {
-    let value = T::take(&mut message)?;
-    message.is_empty().then_some(value)
+pub(crate) fn read<T: Wire>(message: &[u8]) -> Option<T> {
+    let mut rest = Rest {
+        bytes: message,
+        bad: false,
+    };
+    let value = T::take(&mut rest);
+    (!rest.bad && rest.bytes.is_empty()).then_some(value)
 }
 
 impl Wire for u8 {
@@ -30,8 +60,8 @@ impl Wire for u8 {
         out.push(*self);
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        from.split_off_first().copied()
+    fn take(from: &mut Rest<'_>) -> Self {
+        from.split(1).first().copied().unwrap_or(0)
     }
 }
 
@@ -40,10 +70,9 @@ impl Wire for u64 {
         out.extend_from_slice(&self.to_le_bytes());
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        let (bytes, rest) = from.split_first_chunk()?;
-        *from = rest;
-        Some(Self::from_le_bytes(*bytes))
+    fn take(from: &mut Rest<'_>) -> Self {
+        let bytes = from.split(8).first_chunk();
+        bytes.map_or(0, |bytes| Self::from_le_bytes(*bytes))
     }
 }
 
@@ -53,8 +82,11 @@ impl Wire for usize {
         (*self as u64).put(out);
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        u64::take(from)?.try_into().ok()
+    fn take(from: &mut Rest<'_>) -> Self {
+        u64::take(from).try_into().unwrap_or_else(|_| {
+            from.fail();
+            0
+        })
     }
 }
 
@@ -63,12 +95,12 @@ impl Wire for bool {
         u8::from(*self).put(out);
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        match u8::take(from)? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
+    fn take(from: &mut Rest<'_>) -> Self {
+        let byte = u8::take(from);
+        if byte > 1 {
+            from.fail();
         }
+        byte == 1
     }
 }
 
@@ -78,10 +110,13 @@ impl Wire for String {
         out.extend_from_slice(self.as_bytes());
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        let len = usize::take(from)?;
-        let text = str::from_utf8(from.split_off(..len)?).ok()?;
-        Some(text.to_owned())
+    fn take(from: &mut Rest<'_>) -> Self {
+        let len = usize::take(from);
+        let Ok(text) = str::from_utf8(from.split(len)) else {
+            from.fail();
+            return Self::new();
+        };
+        text.to_owned()
     }
 }
 
@@ -93,12 +128,8 @@ impl<T: Wire> Wire for Option<T> {
         }
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        Some(if bool::take(from)? {
-            Some(T::take(from)?)
-        } else {
-            None
-        })
+    fn take(from: &mut Rest<'_>) -> Self {
+        bool::take(from).then(|| T::take(from))
     }
 }
 
@@ -110,14 +141,14 @@ impl<T: Wire> Wire for Vec<T> {
         }
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
+    fn take(from: &mut Rest<'_>) -> Self {
         // (Not trusted to be that many: each takes at least a byte.)
-        let len = usize::take(from)?;
-        let mut out = Self::with_capacity(len.min(from.len() / size_of::<T>().max(1)));
-        for _ in 0..len {
-            out.push(T::take(from)?);
+        let len = usize::take(from);
+        let mut out = Self::with_capacity(len.min(from.bytes.len() / size_of::<T>().max(1)));
+        while out.len() < len && !from.bad {
+            out.push(T::take(from));
         }
-        Some(out)
+        out
     }
 }
 
@@ -131,8 +162,8 @@ macro_rules! wire {
                 $($field.put(out);)*
             }
 
-            fn take(from: &mut &[u8]) -> Option<Self> {
-                Some(Self { $($field: $crate::wire::Wire::take(from)?),* })
+            fn take(from: &mut $crate::wire::Rest<'_>) -> Self {
+                Self { $($field: $crate::wire::Wire::take(from)),* }
             }
         }
     };
@@ -152,16 +183,19 @@ macro_rules! wire {
             }
 
             #[expect(non_upper_case_globals, reason = "the variants' numbers")]
-            fn take(from: &mut &[u8]) -> Option<Self> {
+            fn take(from: &mut $crate::wire::Rest<'_>) -> Self {
                 $(
                     const $variant: u8 = $tag::$variant as u8;
                 )*
-                Some(match u8::take(from)? {
+                match u8::take(from) {
                     $($variant => Self::$variant {
-                        $($field: $crate::wire::Wire::take(from)?),*
+                        $($field: $crate::wire::Wire::take(from)),*
                     },)*
-                    _ => return None,
-                })
+                    _ => {
+                        from.fail();
+                        Self::take(from)
+                    }
+                }
             }
         }
     };

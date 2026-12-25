@@ -23,7 +23,7 @@ mod verify;
 
 pub use link::Link;
 pub use pipe::{Pipe, pipe};
-pub use wire::{Wire, written};
+pub use wire::{Rest, Wire, written};
 
 use std::fmt;
 use std::num::ParseIntError;
@@ -65,8 +65,8 @@ impl Wire for SessionId {
         self.0.put(out);
     }
 
-    fn take(from: &mut &[u8]) -> Option<Self> {
-        u64::take(from).map(Self)
+    fn take(from: &mut wire::Rest<'_>) -> Self {
+        Self(u64::take(from))
     }
 }
 
