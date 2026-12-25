@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_short, c_uint, c_void};
+use std::mem::DropGuard;
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -286,25 +287,10 @@ async fn handshake(
     handle.post(Cmd::Ws(WsCmd::Connect(ws)))?;
     // Dropped before the handshake resolved (the core's timeout):
     // detach the easy instead of letting it connect on.
-    let pending = Connecting {
-        id,
-        handle: &handle,
-    };
+    let pending = DropGuard::new(id, |id| drop(handle.post(Cmd::Ws(WsCmd::Drop(id)))));
     let socket = reply.await??;
-    std::mem::forget(pending);
+    DropGuard::dismiss(pending);
     Ok(Box::new(socket))
-}
-
-/// Aborts a handshake whose future was dropped.
-struct Connecting<'a> {
-    id: usize,
-    handle: &'a Handle,
-}
-
-impl Drop for Connecting<'_> {
-    fn drop(&mut self) {
-        let _ = self.handle.post(Cmd::Ws(WsCmd::Drop(self.id)));
-    }
 }
 
 /// A socket's received messages, shared by the reactor (which reads only

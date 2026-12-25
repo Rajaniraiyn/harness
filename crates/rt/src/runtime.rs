@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::future::Future;
-use std::mem::ManuallyDrop;
+use std::mem::{DropGuard, ManuallyDrop};
 use std::sync::OnceLock;
 
 use crate::platform::{OsScheduler, Scheduler};
@@ -105,27 +105,22 @@ fn close() -> Option<Batch> {
     BATCH.take().map(ManuallyDrop::into_inner)
 }
 
-/// Queues the open batch when dropped (also on unwind). Wakes the scheduler
-/// triggers meanwhile (a cancelled task's drop waking another) bypass it.
-struct Flush;
-
-impl Drop for Flush {
-    fn drop(&mut self) {
-        if let Some(Batch { first, rest }) = close()
-            && first.is_some()
-        {
-            sched().schedule_batch(first, rest);
-        }
-    }
-}
-
-/// Open a batch until the guard drops; `None` if one is open already.
-fn open() -> Option<Flush> {
+/// Open a batch until the guard drops (also on unwind), which queues it;
+/// `None` if one is open already. Wakes the scheduler triggers meanwhile (a
+/// cancelled task's drop waking another) bypass it.
+fn open() -> Option<impl Sized> {
     let open = BATCH.take();
     let nested = open.is_some();
     BATCH.set(open.or_else(|| Some(ManuallyDrop::default())));
-    // (Not `then_some`: a `Flush` made for nothing would flush.)
-    if nested { None } else { Some(Flush) }
+    (!nested).then(|| {
+        DropGuard::new((), |()| {
+            if let Some(Batch { first, rest }) = close()
+                && first.is_some()
+            {
+                sched().schedule_batch(first, rest);
+            }
+        })
+    })
 }
 
 /// Run `f`, an OS callback that may wake many tasks at once (a timer expiry,
@@ -170,13 +165,6 @@ pub(crate) trait Waiters: WorkerPool + Sync {
 /// and none runs here.
 #[cfg(windows)]
 pub(crate) fn run_first(waiters: &'static dyn Waiters, f: impl FnOnce()) {
-    /// Releases the admission, also on unwind.
-    struct Release(&'static dyn Waiters);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
     let flush = open();
     f();
     let batch = flush.as_ref().and_then(|_| close());
@@ -191,7 +179,8 @@ pub(crate) fn run_first(waiters: &'static dyn Waiters, f: impl FnOnce()) {
     if !waiters.admit() {
         return sched().schedule(task);
     }
-    let _release = Release(waiters);
+    // Also on unwind.
+    let _release = DropGuard::new(waiters, Waiters::release);
     task::run_turn(task, waiters);
 }
 
