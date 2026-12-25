@@ -61,8 +61,8 @@ fn run(prompt: Option<String>) -> Result<u8, String> {
     let env = term::env();
     // Whatever is missing is better said before anything starts.
     config::config(&variable, String::new())?;
-    let term = term::Tty::open().map_err(|e| format!("terminal: {e}"))?;
-    let shared = if os::Terminal::is_interactive(&term) {
+    let term = term::open().map_err(|e| format!("terminal: {e}"))?;
+    let shared = if term.is_interactive() {
         shared(&env)
     } else {
         None
@@ -70,10 +70,10 @@ fn run(prompt: Option<String>) -> Result<u8, String> {
     let (conn, open) = match shared {
         Some(shared) => shared,
         // (A single answer leaves nothing behind.)
-        None => own(&env, os::Terminal::is_interactive(&term))?,
+        None => own(&env, term.is_interactive())?,
     };
     let caps = app::Caps {
-        term: Box::new(term),
+        term,
         env,
         hub: conn,
         open,

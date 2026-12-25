@@ -402,6 +402,43 @@ fn tilde(csi: &Csi, mods: Mods) -> Item {
     key(code, mods)
 }
 
+/// The keypad, as kitty numbers it from 57399 on.
+const KEYPAD: [KeyCode; 28] = {
+    use KeyCode::{
+        Char, Delete, Down, End, Enter, Home, Insert, Left, PageDown, PageUp, Right, Up,
+    };
+    [
+        Char('0'),
+        Char('1'),
+        Char('2'),
+        Char('3'),
+        Char('4'),
+        Char('5'),
+        Char('6'),
+        Char('7'),
+        Char('8'),
+        Char('9'),
+        Char('.'),
+        Char('/'),
+        Char('*'),
+        Char('-'),
+        Char('+'),
+        Enter,
+        Char('='),
+        Char(','),
+        Left,
+        Right,
+        Up,
+        Down,
+        PageUp,
+        PageDown,
+        Home,
+        End,
+        Insert,
+        Delete,
+    ]
+};
+
 /// A key given by code point (kitty `CSI u`, modifyOtherKeys), with the
 /// shifted key when the terminal reported it.
 ///
@@ -415,46 +452,28 @@ fn tilde(csi: &Csi, mods: Mods) -> Item {
 /// Tab, Backspace, Esc, F-keys, …) always keep `SHIFT`.
 pub(crate) fn kitty_key(cp: u32, shifted: Option<u32>, mods: Mods) -> Item {
     let code = match cp {
-        13 | 57414 => KeyCode::Enter,
+        13 => KeyCode::Enter,
         9 => KeyCode::Tab,
         8 | 127 => KeyCode::Backspace,
         27 => KeyCode::Esc,
         // Kitty functional keys in the private use area.
         57376..=57387 => KeyCode::F((cp - 57376 + 13) as u8),
-        57399..=57408 => return char_key((b'0' + (cp - 57399) as u8) as char, None, mods),
-        57409..=57413 | 57415 | 57416 => {
-            let c = match cp {
-                57409 => '.',
-                57410 => '/',
-                57411 => '*',
-                57412 => '-',
-                57413 => '+',
-                57415 => '=',
-                _ => ',',
-            };
-            return char_key(c, None, mods);
-        }
-        57417 => KeyCode::Left,
-        57418 => KeyCode::Right,
-        57419 => KeyCode::Up,
-        57420 => KeyCode::Down,
-        57421 => KeyCode::PageUp,
-        57422 => KeyCode::PageDown,
-        57423 => KeyCode::Home,
-        57424 => KeyCode::End,
-        57425 => KeyCode::Insert,
-        57426 => KeyCode::Delete,
+        57399..=57426 => KEYPAD[(cp - 57399) as usize],
         // Other functional keys (media, lone modifiers, …) and the rest of the PUA.
         0xE000..=0xF8FF => return Item::Nothing,
-        cp => {
-            let Some(c) = char::from_u32(cp).filter(|c| !c.is_control()) else {
-                return Item::Nothing;
-            };
-            let shifted = shifted.and_then(char::from_u32).filter(|c| !c.is_control());
-            return char_key(c, shifted, mods);
-        }
+        cp => match printable(cp) {
+            Some(c) => KeyCode::Char(c),
+            None => return Item::Nothing,
+        },
     };
-    key(code, mods)
+    match code {
+        KeyCode::Char(c) => char_key(c, shifted.and_then(printable), mods),
+        code => key(code, mods),
+    }
+}
+
+fn printable(cp: u32) -> Option<char> {
+    char::from_u32(cp).filter(|c| !c.is_control())
 }
 
 /// See [`kitty_key`] for the Shift rule.

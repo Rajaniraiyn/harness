@@ -10,10 +10,10 @@ use paint::{Color, Style};
 pub(crate) const PLAIN: Style = Style::PLAIN;
 pub(crate) const BOLD: Style = PLAIN.bold();
 pub(crate) const DIM: Style = PLAIN.dim();
-pub(crate) const BAD: Style = PLAIN.fg(Color::Ansi(1));
-pub(crate) const GOOD: Style = PLAIN.fg(Color::Ansi(2));
-pub(crate) const WARN: Style = PLAIN.fg(Color::Ansi(3));
-pub(crate) const ACCENT: Style = PLAIN.fg(Color::Ansi(6));
+pub(crate) const BAD: Style = PLAIN.fg(Color(1));
+pub(crate) const GOOD: Style = PLAIN.fg(Color(2));
+pub(crate) const WARN: Style = PLAIN.fg(Color(3));
+pub(crate) const ACCENT: Style = PLAIN.fg(Color(6));
 
 /// What stands in front of a line, each two columns.
 #[derive(Debug)]

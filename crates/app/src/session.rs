@@ -22,13 +22,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use edit::{Action, Editor, History, Outcome, Rows, SuggestKey, Suggestion};
+use edit::{Action, Editor, History, Motion, Outcome, Rows, SuggestKey, Suggestion};
 use os::{Modes, Size, TermEvent, Terminal};
 use paint::{Line, Painter, Style};
 use proto::{Ask, Event, Tell, Usage, words};
 
 use crate::Caps;
-use crate::core::Core;
+use crate::core::{Core, GOODBYE};
 use crate::look::{ACCENT, BAD, BOLD, DIM, Look, PLAIN};
 use crate::picker::{Picked, Picker, suggestion};
 use crate::transcript::{Transcript, took};
@@ -59,8 +59,6 @@ const TYPED: usize = 4 << 10;
 /// How long a frame waits for that, so that a list does not come and go with
 /// every key.
 const PATIENCE: Duration = Duration::from_millis(20);
-/// How long to wait for the hub once the terminal is gone.
-const GOODBYE: Duration = Duration::from_secs(2);
 /// Terminal events taken per wake-up before painting (keeps a paste flood
 /// from starving the frame), and messages from the hub.
 const BURST: usize = 256;
@@ -138,7 +136,7 @@ struct Session {
     picker: Option<Picker>,
     /// Another editor than last time is to be painted.
     swapped: bool,
-    painter: Painter,
+    screen: Screen,
     decoder: vt::Decoder,
     deadline: Option<rt::Sleep>,
     /// Keys and pastes to act on, once nothing [blocks](Self::blocked) them.
@@ -154,7 +152,6 @@ struct Session {
     closed: Option<rt::Sleep>,
     out: Vec<u8>,
     dirty: bool,
-    size: Size,
     look: Look,
     transcript: Transcript,
     /// When the turn began, if that is known,
@@ -171,9 +168,10 @@ struct Session {
     quit: Option<Exit>,
 }
 
-/// Vertical motion through the painter's layout (soft wrap aware).
-struct PaintRows<'a> {
-    painter: &'a mut Painter,
+/// Where the editor is shown. Its cursor moves through the painter's layout
+/// (soft wrap aware).
+struct Screen {
+    painter: Painter,
     prompt: &'static str,
     size: Size,
 }
@@ -195,7 +193,7 @@ fn labels(tokens: &[edit::Token]) -> Vec<paint::Token<'_>> {
     tokens.iter().map(label).collect()
 }
 
-impl Rows for PaintRows<'_> {
+impl Rows for Screen {
     fn move_rows(
         &mut self,
         text: &str,
@@ -231,19 +229,20 @@ impl Session {
         let place = path.rsplit(['/', '\\']).next().unwrap_or_default();
         let place = place.to_owned();
         let core = Core::open(hub, open).await?;
-        let look = Look::new(
-            env.term.as_deref(),
-            env.no_color.as_deref().is_none_or(str::is_empty),
-        );
         let caps = paint::Caps::for_env(env.term.as_deref(), env.no_color.as_deref());
-        let size = term.size();
+        let look = Look::new(env.term.as_deref(), caps.color);
+        let screen = Screen {
+            painter: Painter::new(caps),
+            prompt: look.signs.prompt,
+            size: term.size(),
+        };
         Ok(Self {
             term,
             core,
             editor: Editor::new(),
             picker: None,
             swapped: false,
-            painter: Painter::new(caps),
+            screen,
             decoder: vt::Decoder::new(),
             deadline: None,
             held: VecDeque::new(),
@@ -254,7 +253,6 @@ impl Session {
             closed: None,
             out: Vec::new(),
             dirty: true,
-            size,
             look,
             transcript: Transcript::new(look),
             began: None,
@@ -322,7 +320,7 @@ impl Session {
     fn check(&self) {
         if cfg!(debug_assertions) {
             self.editor.check();
-            self.painter.check();
+            self.screen.painter.check();
             if let Some(picker) = &self.picker {
                 picker.editor.check();
             }
@@ -437,7 +435,7 @@ impl Session {
             // painter's reflow model works from the bytes it last wrote.
             TermEvent::Resize(size) => self.resized(size),
             TermEvent::Resumed => {
-                self.painter.invalidate();
+                self.screen.painter.invalidate();
                 self.dirty = true;
             }
             TermEvent::Closed => self.closed = Some(rt::sleep(GOODBYE)),
@@ -544,13 +542,7 @@ impl Session {
         if matches!(action, Action::Insert(_) | Action::InsertText(_)) {
             self.core.warm_up();
         }
-        let mut rows = PaintRows {
-            size: self.size,
-            prompt: self.look.signs.prompt,
-            painter: &mut self.painter,
-        };
-        let outcome = self.editor.apply_with(action, &mut rows);
-        match outcome {
+        match self.editor.apply_with(action, &mut self.screen) {
             Outcome::Nothing => {}
             Outcome::Bell => {
                 self.out.push(0x07);
@@ -595,16 +587,10 @@ impl Session {
             }
             _ => {}
         }
-        let size = self.size;
         let Some(picker) = &mut self.picker else {
             return Ok(());
         };
-        let mut rows = PaintRows {
-            size,
-            prompt: self.look.signs.prompt,
-            painter: &mut self.painter,
-        };
-        match picker.apply(action, &mut rows) {
+        match picker.apply(action, &mut self.screen) {
             Picked::No => {}
             Picked::Bell => self.out.push(0x07),
             Picked::Changed => self.dirty = true,
@@ -633,14 +619,14 @@ impl Session {
         self.leave();
         self.flush()?;
         self.term.suspend()?;
-        self.painter.invalidate();
+        self.screen.painter.invalidate();
         self.dirty = true;
         Ok(())
     }
 
     fn clear_screen(&mut self) {
         self.paint(Mode::Leave);
-        self.painter.clear_screen(&mut self.out);
+        self.screen.painter.clear_screen(&mut self.out);
         self.dirty = true;
     }
 
@@ -657,7 +643,7 @@ impl Session {
         self.editor.new_line();
         self.dirty = true;
         if empty {
-            self.painter.command_done(None);
+            self.screen.painter.command_done(None);
         } else {
             self.core.enter(text, shown);
         }
@@ -666,7 +652,7 @@ impl Session {
     /// What came of a command.
     fn done(&mut self, text: &str) {
         self.say(text, DIM);
-        self.painter.command_done(Some(0));
+        self.screen.painter.command_done(Some(0));
     }
 
     fn echo_user(&mut self, msg: &str) {
@@ -695,7 +681,7 @@ impl Session {
             } => self.done(&text),
             Tell::Note { text, .. } => {
                 self.print(&Line::new(self.look.signs.failed, BAD).with(&text, BAD));
-                self.painter.command_done(Some(1));
+                self.screen.painter.command_done(Some(1));
             }
             Tell::Help { commands } => {
                 for c in commands {
@@ -712,7 +698,7 @@ impl Session {
                     self.answered = nth;
                     self.picker = Some(Picker::new(nth, question));
                     self.swapped = true;
-                    self.painter.command_done(Some(0));
+                    self.screen.painter.command_done(Some(0));
                 }
             },
             Tell::Suggestions {
@@ -752,7 +738,7 @@ impl Session {
                     self.place.clear();
                 }
                 self.remark(&note);
-                self.painter.command_done(Some(0));
+                self.screen.painter.command_done(Some(0));
             }
         }
     }
@@ -764,7 +750,7 @@ impl Session {
                 // In the middle of a turn, like all that comes after
                 // something else.
                 self.transcript
-                    .part(&mut |line| self.painter.print_above(line));
+                    .part(&mut |line| self.screen.painter.print_above(line));
                 self.transcript = Transcript::new(self.look);
                 self.began = self.began.or(self.now());
                 if by == proto::NOBODY {
@@ -789,7 +775,7 @@ impl Session {
             Event::Cleared => {
                 self.transcript = Transcript::new(self.look);
                 self.clear_screen();
-                self.painter.command_done(Some(0));
+                self.screen.painter.command_done(Some(0));
             }
             event => {
                 // (Of prose there is much, and nobody asks when it came.)
@@ -805,8 +791,9 @@ impl Session {
                     Event::Done { error, usage } => Some((i32::from(error.is_some()), *usage)),
                     _ => None,
                 };
-                self.transcript
-                    .event(event, now, &mut |line| self.painter.print_above(line));
+                self.transcript.event(event, now, &mut |line| {
+                    self.screen.painter.print_above(line);
+                });
                 if let Some((status, usage)) = ended {
                     self.end_turn(status, usage);
                 }
@@ -818,7 +805,7 @@ impl Session {
     fn end_transcript(&mut self) {
         let now = self.now();
         self.transcript
-            .stop(now, &mut |line| self.painter.print_above(line));
+            .stop(now, &mut |line| self.screen.painter.print_above(line));
         self.dirty = true;
     }
 
@@ -832,9 +819,9 @@ impl Session {
     /// The turn ended with this exit status.
     fn end_turn(&mut self, status: i32, usage: Usage) {
         self.transcript
-            .part(&mut |line| self.painter.print_above(line));
+            .part(&mut |line| self.screen.painter.print_above(line));
         self.transcript = Transcript::new(self.look);
-        self.painter.command_done(Some(status));
+        self.screen.painter.command_done(Some(status));
         // What is said next is set apart. (Short, so that a narrower window
         // does not fold it.)
         let mut line = RULE.to_owned();
@@ -866,13 +853,13 @@ impl Session {
         if self.picker.is_some() || ed.menu().is_some() || ed.search().is_some() {
             return false;
         }
-        let mut rows = PaintRows {
-            size: self.size,
-            prompt: self.look.signs.prompt,
-            painter: &mut self.painter,
-        };
-        let above = rows.move_rows(ed.text(), ed.tokens(), ed.cursor(), 1, true);
-        if above.is_some() || self.core.queued().is_empty() {
+        // (Asked last, as it moves the column that Up and Down keep to.)
+        if self.core.queued().is_empty()
+            || self
+                .screen
+                .move_rows(ed.text(), ed.tokens(), ed.cursor(), 1, true)
+                .is_some()
+        {
             return false;
         }
         // (The model may hear it just now: the hub knows.)
@@ -891,9 +878,9 @@ impl Session {
         }
         let text = lines.join("\n");
         for action in [
-            Action::MoveBufStart,
+            Action::Move(Motion::BufStart),
             Action::InsertText(text),
-            Action::MoveBufEnd,
+            Action::Move(Motion::BufEnd),
         ] {
             self.editor.apply(action);
         }
@@ -906,14 +893,14 @@ impl Session {
     /// current size (leaving climbs through the painted rows).
     fn leave(&mut self) {
         self.paint(Mode::Leave);
-        self.painter.leave(&mut self.out);
+        self.screen.painter.leave(&mut self.out);
     }
 
     /// Adopt a new terminal size (from an event or a query).
     fn resized(&mut self, size: Size) {
-        if size != self.size {
-            self.size = size;
-            self.painter.invalidate();
+        if size != self.screen.size {
+            self.screen.size = size;
+            self.screen.painter.invalidate();
         }
         self.dirty = true;
     }
@@ -923,7 +910,7 @@ impl Session {
     /// geometry (it narrows the race; see docs/notes/app.md).
     fn sync_size(&mut self) {
         let size = self.term.size();
-        if size != self.size {
+        if size != self.screen.size {
             self.resized(size);
         }
     }
@@ -934,7 +921,7 @@ impl Session {
     }
 
     fn print(&mut self, line: &Line) {
-        self.painter.print_above(line);
+        self.screen.painter.print_above(line);
         self.dirty = true;
     }
 
@@ -1047,7 +1034,7 @@ impl Session {
             &about[..]
         };
         let mut line = Line::default();
-        let mut room = usize::from(self.size.cols.get()) - 1;
+        let mut room = usize::from(self.screen.size.cols.get()) - 1;
         for part in keys.iter().chain(about).filter(|p| !p.is_empty()) {
             let sep = if line.text().is_empty() {
                 "  "
@@ -1074,8 +1061,8 @@ impl Session {
     fn paint(&mut self, mode: Mode) {
         let finish = mode == Mode::Final;
         self.sync_size();
-        let size = self.size;
-        let rows = usize::from(self.size.rows.get());
+        let size = self.screen.size;
+        let rows = usize::from(size.rows.get());
         let editor = match &mut self.picker {
             Some(picker) => &mut picker.editor,
             None => &mut self.editor,
@@ -1129,9 +1116,9 @@ impl Session {
             }),
         };
         if finish {
-            self.painter.finish(&view, size, &mut self.out);
+            self.screen.painter.finish(&view, size, &mut self.out);
         } else {
-            self.painter.frame(&view, size, &mut self.out);
+            self.screen.painter.frame(&view, size, &mut self.out);
         }
     }
 }

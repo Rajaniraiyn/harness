@@ -1,6 +1,5 @@
 //! The kill ring: killed text, newest first, for yank / yank-pop.
 
-use alloc::borrow::ToOwned as _;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 
@@ -8,15 +7,6 @@ use alloc::string::String;
 pub const MAX_KILLS: usize = 32;
 /// Bytes kept across entries (the newest is always kept).
 pub const MAX_KILL_BYTES: usize = 1 << 20;
-
-/// Which side of the newest entry a consecutive kill joins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Side {
-    /// Killed backwards: goes before the newest entry.
-    Before,
-    /// Killed forwards: goes after it.
-    After,
-}
 
 /// Killed text, newest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,19 +17,15 @@ pub(crate) struct KillRing {
 
 impl KillRing {
     /// Remember `text`; `join` (the previous action was a kill too) extends
-    /// the newest entry on `side` instead of starting a new one.
-    pub(crate) fn kill(&mut self, text: &str, side: Side, join: bool) {
-        if text.is_empty() {
-            return;
-        }
-        match self.entries.front_mut() {
-            Some(top) if join => match side {
-                Side::Before => top.insert_str(0, text),
-                Side::After => top.push_str(text),
-            },
-            _ => self.entries.push_front(text.to_owned()),
-        }
+    /// the newest entry, at its start if `text` was killed backwards, instead
+    /// of starting a new one.
+    pub(crate) fn kill(&mut self, text: String, before: bool, join: bool) {
         self.bytes += text.len();
+        match self.entries.front_mut() {
+            Some(top) if join && before => top.insert_str(0, &text),
+            Some(top) if join => top.push_str(&text),
+            _ => self.entries.push_front(text),
+        }
         while self.entries.len() > 1
             && (self.entries.len() > MAX_KILLS || self.bytes > MAX_KILL_BYTES)
         {

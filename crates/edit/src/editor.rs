@@ -15,17 +15,17 @@
 //! [`Outcome::Eof`]; the buffer still holds the text (for the final frame)
 //! until the app calls [`Editor::new_line`].
 
-use crate::buffer::{Buffer, Token, Unchanged, line_end, line_start, shell_continuation};
+use crate::buffer::{Buffer, Motion, Token, Unchanged, line_end, line_start};
 use crate::history::{History, Search};
 use crate::keymap::Action;
-use crate::kill::{KillRing, Side};
-use crate::menu::{Menu, Suggestion};
+use crate::kill::KillRing;
+use crate::menu::{MAX_ROWS, Menu, Suggestion};
 use crate::seg;
-use crate::undo::{Kind, Undo};
+use crate::undo::Undo;
 use alloc::borrow::ToOwned as _;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// What applying an action did, and so what the app repaints or does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +135,16 @@ pub struct SuggestKey {
     pub cursor: usize,
 }
 
+impl SuggestKey {
+    /// What suggestions for `buf` are for right now.
+    fn of(buf: &Buffer) -> Self {
+        Self {
+            rev: buf.rev(),
+            cursor: buf.cursor(),
+        }
+    }
+}
+
 /// What the previous action was, for kill appending and yank-pop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Last {
@@ -145,7 +155,6 @@ enum Last {
         start: usize,
         end: usize,
         idx: usize,
-        rev: u64,
     },
 }
 
@@ -156,7 +165,9 @@ pub struct Editor {
     history: History,
     undo: Undo,
     kills: KillRing,
-    menu: Menu,
+    menu: Option<Menu>,
+    /// Rows there are for it.
+    menu_rows: usize,
     /// Esc hid the menu: no queries until the text changes.
     dismissed: Option<u64>,
     /// The `(rev, cursor)` last seen by [`Editor::wants_suggestions`].
@@ -180,14 +191,13 @@ impl Editor {
 
     /// An empty editor recalling from `history`.
     pub fn with_history(history: History) -> Self {
-        let mut buf = Buffer::new();
-        buf.set_journal(true);
         let mut ed = Self {
-            buf,
+            buf: Buffer::new(),
             history,
             undo: Undo::default(),
             kills: KillRing::default(),
-            menu: Menu::default(),
+            menu: None,
+            menu_rows: MAX_ROWS,
             dismissed: None,
             asked: None,
             search: None,
@@ -232,7 +242,7 @@ impl Editor {
 
     /// The suggestion list, when showing.
     pub fn menu(&self) -> Option<&Menu> {
-        self.menu.is_open().then_some(&self.menu)
+        self.menu.as_ref()
     }
 
     /// The reverse search, while active.
@@ -261,34 +271,30 @@ impl Editor {
 
     /// Suggestion rows the painter can show (clamped to 1..=6).
     pub fn set_menu_rows(&mut self, rows: usize) {
-        self.menu.set_rows(rows);
+        self.menu_rows = rows.clamp(1, MAX_ROWS);
+        if let Some(menu) = &mut self.menu {
+            menu.follow(self.menu_rows);
+        }
+    }
+
+    /// Select suggestion `nth` of those showing.
+    pub fn select(&mut self, nth: usize) {
+        if let Some(menu) = &mut self.menu {
+            menu.select(nth, self.menu_rows);
+        }
     }
 
     /// Start a new line: empty buffer, recall from the newest entry, fresh
     /// undo, menu and search state. The kill ring is kept.
     pub fn new_line(&mut self) {
-        self.buf.take();
+        self.buf.clear();
         self.history.rewind();
-        self.undo.clear();
-        self.menu.close();
+        self.undo = Undo::default();
+        self.menu = None;
         self.dismissed = None;
         self.asked = None;
         self.search = None;
         self.last = Last::Other;
-    }
-
-    /// Put the cursor at `pos` (a click): snapped to a grapheme boundary
-    /// outside tokens. Ends a search.
-    pub fn set_cursor(&mut self, pos: usize) -> Outcome {
-        self.undo.seal();
-        self.last = Last::Other;
-        self.end_search(false);
-        let moved = self.motion(|b| b.set_cursor(pos));
-        if self.menu.is_open() && self.menu.key() != Some(self.key()) {
-            self.menu.close();
-            return Outcome::Changed;
-        }
-        moved
     }
 
     // ── suggestions ────────────────────────────────────────────────────────
@@ -298,24 +304,16 @@ impl Editor {
     /// dismissed (until the text changes), during search, or right after a
     /// token (a finished mention is not a query).
     pub fn wants_suggestions(&mut self) -> Option<SuggestKey> {
-        let key = self.key();
+        let key = SuggestKey::of(&self.buf);
         if self.asked == Some(key) {
             return None;
         }
         self.asked = Some(key);
         if self.search.is_some() || self.is_dismissed() || self.buf.token_ends_at(key.cursor) {
-            self.menu.close();
+            self.menu = None;
             return None;
         }
         Some(key)
-    }
-
-    /// What suggestions are for right now.
-    fn key(&self) -> SuggestKey {
-        SuggestKey {
-            rev: self.buf.rev(),
-            cursor: self.buf.cursor(),
-        }
     }
 
     /// The user hid the list for this very text.
@@ -333,7 +331,7 @@ impl Editor {
         start: usize,
         items: Vec<Suggestion>,
     ) -> bool {
-        if key != self.key() {
+        if key != SuggestKey::of(&self.buf) {
             return false;
         }
         let ok = self.search.is_none()
@@ -341,12 +339,12 @@ impl Editor {
             && start <= key.cursor
             && self.buf.is_edit_point(start)
             && !self.buf.token_ends_at(key.cursor);
-        if ok {
-            self.menu.open(key, start, items);
+        self.menu = if ok {
+            Menu::new(key, start, items)
         } else {
-            self.menu.close();
-        }
-        self.menu.is_open()
+            None
+        };
+        self.menu.is_some()
     }
 
     /// The provider's data changed (a background load landed): the next
@@ -365,30 +363,41 @@ impl Editor {
 
     /// Apply `action`; vertical motion asks `rows` (the painter's layout).
     pub fn apply_with(&mut self, action: Action, rows: &mut dyn Rows) -> Outcome {
-        if !matches!(action, Action::Insert(c) if seg::is_word(c)) {
+        let word = matches!(action, Action::Insert(c) if seg::is_word(c));
+        if !word {
             self.undo.seal();
         }
-        let was_open = self.menu.is_open();
+        let cursor = self.buf.cursor();
+        let searched = self.search.is_some() && action != Action::Ignore;
+        let had_menu = self.menu.is_some();
         let last = core::mem::take(&mut self.last);
-        let out = if self.search.is_some() {
-            self.search_action(action, rows, last)
-        } else {
-            self.act(action, rows, last)
+        let out = match self.search_key(action) {
+            Some(action) => self.act(action, rows, last),
+            None => Outcome::Nothing,
         };
-        if self.menu.is_open() && self.menu.key() != Some(self.key()) {
-            self.menu.close();
-        }
+        let changed = self.settle(word);
+        self.menu.take_if(|m| m.key != SuggestKey::of(&self.buf));
         match out {
-            Outcome::Nothing | Outcome::Moved if was_open && !self.menu.is_open() => {
+            Outcome::Nothing if changed || searched || had_menu && self.menu.is_none() => {
                 Outcome::Changed
             }
+            Outcome::Nothing if self.buf.cursor() != cursor => Outcome::Moved,
             out => out,
         }
     }
 
-    fn search_action(&mut self, action: Action, rows: &mut dyn Rows, last: Last) -> Outcome {
+    /// What changed since the last call can be undone. Whether anything did.
+    fn settle(&mut self, word: bool) -> bool {
+        let change = self.buf.take_change();
+        change
+            .map(|change| self.undo.record(word, change, &self.buf))
+            .is_some()
+    }
+
+    /// While searching, most keys are for the search. What is left to do.
+    fn search_key(&mut self, action: Action) -> Option<Action> {
         let Some(s) = &mut self.search else {
-            return self.act(action, rows, last);
+            return Some(action);
         };
         match action {
             Action::Insert(c) => s.push(&self.history, c.encode_utf8(&mut [0; 4])),
@@ -400,278 +409,166 @@ impl Editor {
             Action::DeleteLeft => s.pop(&self.history),
             Action::Dismiss => self.end_search(false),
             Action::Accept => self.end_search(true),
-            Action::Interrupt => {
+            Action::Ignore => {}
+            Action::Interrupt | Action::Undo | Action::Redo => {
                 self.end_search(false);
-                return Outcome::Interrupt;
+                return Some(action);
             }
-            Action::Ignore => return Outcome::Nothing,
-            Action::Undo | Action::Redo => {
-                self.end_search(false);
-                return self.act(action, rows, Last::Other);
-            }
-            other => {
+            _ => {
                 self.end_search(true);
-                return match self.act(other, rows, Last::Other) {
-                    Outcome::Nothing | Outcome::Moved => Outcome::Changed,
-                    out => out,
-                };
+                return Some(action);
             }
         }
-        Outcome::Changed
+        None
     }
 
     /// Leave search; with `load`, the hit replaces the buffer (undoable)
     /// and recall continues from it.
     fn end_search(&mut self, load: bool) {
         let Some(s) = self.search.take() else { return };
-        if !s.query().is_empty() {
-            self.last_query.clear();
-            self.last_query.push_str(s.query());
-        }
         if load
             && let Some((i, _)) = s.hit()
-            && let Some(e) = self.history.recall(i, self.buf.text()).map(str::to_owned)
+            && let Some(e) = self.history.recall(i, self.buf.text())
         {
-            self.edit(Kind::Other, |b| b.set(&e));
+            self.buf.set(e);
+            self.settle(false);
+        }
+        if !s.query().is_empty() {
+            self.last_query = s.into_query();
         }
     }
 
+    /// `Nothing` if the text and the cursor tell what came of it.
     fn act(&mut self, action: Action, rows: &mut dyn Rows, last: Last) -> Outcome {
-        if action.uses_menu() && self.menu.is_open() {
+        if action.uses_menu() && self.menu.is_some() {
             return self.menu_action(&action);
         }
         match action {
-            Action::Insert(c) => {
-                let kind = if seg::is_word(c) {
-                    Kind::InsertWord
-                } else {
-                    Kind::Other
-                };
-                self.edit_outcome(kind, |b| b.insert(c))
-            }
-            Action::InsertText(s) => self.edit_outcome(Kind::Other, |b| b.insert_str(&s)),
-            Action::Newline => self.edit_outcome(Kind::Other, |b| b.insert('\n')),
-            Action::Accept if shell_continuation(self.buf.text()) => {
-                self.edit_outcome(Kind::Other, Buffer::take_shell_continuation)
-            }
+            Action::Insert(c) => self.buf.insert(c),
+            Action::InsertText(s) => self.buf.insert_str(&s),
+            Action::Newline => self.buf.insert('\n'),
             Action::Accept => {
-                self.history.push(self.buf.text());
-                Outcome::Submit(self.buf.text().to_owned())
-            }
-            Action::Interrupt => Outcome::Interrupt,
-            Action::Eof if self.buf.text().is_empty() => Outcome::Eof,
-            Action::Eof | Action::DeleteRight => {
-                self.edit_outcome(Kind::Other, Buffer::delete_right)
-            }
-            Action::Suspend => Outcome::Suspend,
-            Action::ClearScreen => Outcome::ClearScreen,
-            Action::MoveLeft => self.motion(Buffer::move_left),
-            Action::MoveRight => self.motion(Buffer::move_right),
-            Action::MoveWordLeft => self.motion(Buffer::move_word_left),
-            Action::MoveWordRight => self.motion(Buffer::move_word_right),
-            Action::MoveLineStart => self.motion(Buffer::move_line_start),
-            Action::MoveLineEnd => self.motion(Buffer::move_line_end),
-            Action::MoveBufStart => self.motion(Buffer::move_buf_start),
-            Action::MoveBufEnd => self.motion(Buffer::move_buf_end),
-            Action::MoveUp | Action::MoveDown => {
-                let up = action == Action::MoveUp;
-                match rows.move_rows(self.buf.text(), self.buf.tokens(), self.buf.cursor(), 1, up) {
-                    Some(p) => self.motion(|b| b.set_cursor(p)),
-                    None => self.history_step(up),
+                if !self.buf.take_shell_continuation() {
+                    self.history.push(self.buf.text());
+                    return Outcome::Submit(self.buf.text().to_owned());
                 }
             }
-            Action::PageUp | Action::PageDown => {
-                let n = rows.page_rows().max(1);
-                match rows.move_rows(
-                    self.buf.text(),
-                    self.buf.tokens(),
-                    self.buf.cursor(),
-                    n,
-                    action == Action::PageUp,
-                ) {
-                    Some(p) => self.motion(|b| b.set_cursor(p)),
-                    None => Outcome::Nothing,
-                }
-            }
+            Action::Interrupt => return Outcome::Interrupt,
+            Action::Eof if self.buf.text().is_empty() => return Outcome::Eof,
+            Action::Eof | Action::DeleteRight => _ = self.buf.delete(Motion::Right),
+            Action::Suspend => return Outcome::Suspend,
+            Action::ClearScreen => return Outcome::ClearScreen,
+            Action::Move(motion) => self.buf.go(motion),
+            Action::MoveUp => self.vertical(rows, false, true),
+            Action::MoveDown => self.vertical(rows, false, false),
+            Action::PageUp => self.vertical(rows, true, true),
+            Action::PageDown => self.vertical(rows, true, false),
             Action::HistoryPrev => self.history_step(true),
             Action::HistoryNext => self.history_step(false),
-            Action::DeleteLeft => self.edit_outcome(Kind::Other, Buffer::delete_left),
-            Action::KillWordLeft => self.kill(Side::Before, Buffer::delete_word_left, last),
-            Action::KillWordRight => self.kill(Side::After, Buffer::delete_word_right, last),
-            Action::KillToLineStart => self.kill(Side::Before, Buffer::delete_to_line_start, last),
-            Action::KillToLineEnd => self.kill(Side::After, Buffer::delete_to_line_end, last),
-            Action::Yank => self.yank(),
-            Action::YankPop => self.yank_pop(last),
-            Action::Undo => {
-                if self.undo.undo(&mut self.buf) {
-                    Outcome::Changed
-                } else {
-                    Outcome::Bell
+            Action::DeleteLeft => self.buf.delete_left(),
+            Action::Kill(motion) => {
+                let cursor = self.buf.cursor();
+                if let Some(text) = self.buf.delete(motion) {
+                    let before = self.buf.cursor() < cursor;
+                    self.kills.kill(text, before, last == Last::Kill);
+                    self.last = Last::Kill;
                 }
             }
-            Action::Redo => {
-                if self.undo.redo(&mut self.buf) {
-                    Outcome::Changed
-                } else {
-                    Outcome::Bell
-                }
+            Action::Yank => {
+                let at = self.buf.cursor();
+                return self.yank(at..at, 0);
             }
-            Action::Transpose => {
-                let before = self.buf.cursor();
-                match self.edit(Kind::Other, Buffer::transpose) {
-                    (false, _) => Outcome::Bell,
-                    (true, true) => Outcome::Changed,
-                    (true, false) if self.buf.cursor() != before => Outcome::Moved,
-                    (true, false) => Outcome::Nothing,
+            Action::YankPop => {
+                let Last::Yank { start, end, idx } = last else {
+                    return Outcome::Bell;
+                };
+                if self.kills.len() < 2 {
+                    self.last = last;
+                    return Outcome::Bell;
                 }
+                return self.yank(start..end, idx + 1);
+            }
+            Action::Undo if self.undo.undo(&mut self.buf) => return Outcome::Changed,
+            Action::Redo if self.undo.redo(&mut self.buf) => return Outcome::Changed,
+            Action::Transpose if self.buf.transpose() => {}
+            Action::Undo | Action::Redo | Action::Transpose | Action::Complete => {
+                return Outcome::Bell;
             }
             Action::HistorySearch => {
-                self.menu.close();
+                self.menu = None;
                 self.search = Some(Search::default());
-                Outcome::Changed
+                return Outcome::Changed;
             }
-            Action::Complete => Outcome::Bell,
-            Action::Dismiss => {
-                // Suggestions still on their way are not wanted either.
-                self.dismissed = Some(self.buf.rev());
-                Outcome::Nothing
-            }
-            Action::CompletePrev | Action::Ignore => Outcome::Nothing,
+            // Suggestions still on their way are not wanted either.
+            Action::Dismiss => self.dismissed = Some(self.buf.rev()),
+            Action::CompletePrev | Action::Ignore => {}
         }
+        Outcome::Nothing
     }
 
     /// Keys acting on the showing list: ↑/↓/Shift+Tab move the selection,
     /// Tab descends into a folder (or attaches a file), Enter attaches the
     /// selection as a token, Esc hides. Enter never submits here.
     fn menu_action(&mut self, action: &Action) -> Outcome {
+        let Some(mut menu) = self.menu.take() else {
+            return Outcome::Nothing;
+        };
         match action {
-            Action::MoveUp | Action::HistoryPrev | Action::CompletePrev => self.menu.step(true),
-            Action::MoveDown | Action::HistoryNext => self.menu.step(false),
-            Action::Dismiss => {
-                self.menu.close();
-                self.dismissed = Some(self.buf.rev());
-            }
+            Action::Dismiss => self.dismissed = Some(self.buf.rev()),
             Action::Complete | Action::Accept => {
-                let start = self.menu.start();
-                let pick = self.menu.take_selected();
-                let folder = pick.is_folder();
-                let descend = *action == Action::Complete && folder;
-                let insert = if folder && !descend {
-                    format!("{} ", pick.insert.trim_end())
-                } else {
-                    pick.insert.clone()
-                };
-                let token = if descend { None } else { pick.token.clone() };
-                let cursor = self.buf.cursor();
-                self.edit(Kind::Other, |b| b.replace(start..cursor, &insert, token));
+                let start = menu.start();
+                let mut pick = menu.into_selected();
+                let mut token = pick.token.take();
+                let mut insert = pick.insert.clone();
+                if pick.is_folder() {
+                    if *action == Action::Complete {
+                        token = None;
+                    } else {
+                        insert.truncate(insert.trim_end().len());
+                        insert.push(' ');
+                    }
+                }
+                self.buf.replace(start..self.buf.cursor(), &insert, token);
                 return Outcome::Completed(pick);
             }
-            _ => return Outcome::Nothing,
-        }
-        Outcome::Changed
-    }
-
-    /// Run a buffer edit, recording it for undo when it changed anything.
-    /// Returns the op's result and whether the text or tokens changed.
-    fn edit<R>(&mut self, kind: Kind, f: impl FnOnce(&mut Buffer) -> R) -> (R, bool) {
-        let (rev, cursor) = (self.buf.rev(), self.buf.cursor());
-        let tokens = self.buf.tokens().to_vec();
-        let r = f(&mut self.buf);
-        let splices = self.buf.take_journal();
-        let changed = self.buf.rev() != rev;
-        if changed {
-            self.undo.record(
-                kind,
-                splices,
-                tokens,
-                self.buf.tokens(),
-                cursor,
-                self.buf.cursor(),
-            );
-        }
-        (r, changed)
-    }
-
-    fn edit_outcome<R>(&mut self, kind: Kind, f: impl FnOnce(&mut Buffer) -> R) -> Outcome {
-        let before = self.buf.cursor();
-        match self.edit(kind, f) {
-            (_, true) => Outcome::Changed,
-            _ if self.buf.cursor() != before => Outcome::Moved,
-            _ => Outcome::Nothing,
-        }
-    }
-
-    fn motion(&mut self, f: impl FnOnce(&mut Buffer) -> bool) -> Outcome {
-        if f(&mut self.buf) {
-            Outcome::Moved
-        } else {
-            Outcome::Nothing
-        }
-    }
-
-    fn history_step(&mut self, up: bool) -> Outcome {
-        match self.history.step(up, self.buf.text()).map(str::to_owned) {
-            Some(entry) => self.edit_outcome(Kind::Other, |b| b.set(&entry)),
-            None => Outcome::Nothing,
-        }
-    }
-
-    fn kill(&mut self, side: Side, f: fn(&mut Buffer) -> Option<String>, last: Last) -> Outcome {
-        match self.edit(Kind::Other, f).0 {
-            Some(text) => {
-                self.kills.kill(&text, side, last == Last::Kill);
-                self.last = Last::Kill;
-                Outcome::Changed
+            _ => {
+                let up = !matches!(action, Action::MoveDown | Action::HistoryNext);
+                menu.step(up, self.menu_rows);
+                self.menu = Some(menu);
             }
-            None => Outcome::Nothing,
         }
-    }
-
-    fn yank(&mut self) -> Outcome {
-        let Some(text) = self.kills.get(0).map(str::to_owned) else {
-            return Outcome::Bell;
-        };
-        let start = self.buf.cursor();
-        self.edit(Kind::Other, |b| b.insert_str(&text));
-        self.last = Last::Yank {
-            start,
-            end: start + text.len(),
-            idx: 0,
-            rev: self.buf.rev(),
-        };
         Outcome::Changed
     }
 
-    fn yank_pop(&mut self, last: Last) -> Outcome {
-        let Last::Yank {
-            start,
-            end,
-            idx,
-            rev,
-        } = last
-        else {
+    /// A screen row, or a `page` of them, up or down. No row further is
+    /// history, but not for a page.
+    fn vertical(&mut self, rows: &mut dyn Rows, page: bool, up: bool) {
+        let n = if page { rows.page_rows().max(1) } else { 1 };
+        let (text, tokens, cursor) = (self.buf.text(), self.buf.tokens(), self.buf.cursor());
+        match rows.move_rows(text, tokens, cursor, n, up) {
+            Some(to) => self.buf.set_cursor(to),
+            None if !page => self.history_step(up),
+            None => {}
+        }
+    }
+
+    fn history_step(&mut self, up: bool) {
+        if let Some(entry) = self.history.step(up, self.buf.text()) {
+            self.buf.set(entry);
+        }
+    }
+
+    /// Put kill `idx` (the newest is 0) in place of `range`.
+    fn yank(&mut self, range: Range<usize>, idx: usize) -> Outcome {
+        let start = range.start;
+        let Some(text) = self.kills.get(idx) else {
             return Outcome::Bell;
         };
-        if rev != self.buf.rev() || self.kills.len() < 2 {
-            self.last = last;
+        if !self.buf.replace(range, text, None) {
             return Outcome::Bell;
         }
-        let idx = (idx + 1) % self.kills.len();
-        let Some(text) = self.kills.get(idx).map(str::to_owned) else {
-            return Outcome::Bell;
-        };
-        if !self
-            .edit(Kind::Other, |b| b.replace(start..end, &text, None))
-            .0
-        {
-            return Outcome::Bell;
-        }
-        self.last = Last::Yank {
-            start,
-            end: start + text.len(),
-            idx,
-            rev: self.buf.rev(),
-        };
+        let end = start + text.len();
+        self.last = Last::Yank { start, end, idx };
         Outcome::Changed
     }
 
@@ -682,16 +579,15 @@ impl Editor {
     /// When an invariant is broken (a bug).
     pub fn check(&self) {
         self.buf.check();
-        assert!(self.buf.journal_is_empty(), "undo journal not drained");
         self.history.check();
         self.undo.check();
         self.kills.check();
-        self.menu.check();
-        if self.menu.is_open() {
-            let (start, cursor) = (self.menu.start(), self.buf.cursor());
+        if let Some(menu) = &self.menu {
+            menu.check(self.menu_rows);
+            let (start, cursor) = (menu.start(), self.buf.cursor());
             assert_eq!(
-                self.menu.key(),
-                Some(self.key()),
+                menu.key,
+                SuggestKey::of(&self.buf),
                 "menu shown for another text or cursor"
             );
             assert!(

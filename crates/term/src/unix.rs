@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::task::{Context, Poll};
 
-use os::{Modes, Size, TermEvent};
+use os::{Modes, Size, TermEvent, Terminal};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::termios::{
@@ -36,6 +36,7 @@ use rustix::termios::{
 };
 
 use crate::lease::{CLAIMED, FATAL, Lease, Op, Slot};
+use crate::piped::Piped;
 
 /// What signal handlers and the panic hook need to give the terminal back.
 pub(crate) struct Shared {
@@ -425,7 +426,8 @@ fn install_fault_handlers() -> io::Result<()> {
 enum Fds {
     /// stdin / stdout (never closed).
     Std,
-    /// Opened by the caller (e.g. `/dev/tty`, a pty in tests).
+    /// A pty.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tests have ptys"))]
     Owned { input: OwnedFd, output: OwnedFd },
 }
 
@@ -508,68 +510,6 @@ impl Console {
         }))
     }
 
-    pub(crate) fn size(&self) -> Size {
-        [self.fds.output(), self.fds.input()]
-            .into_iter()
-            .find_map(|fd| tcgetwinsize(fd).ok().filter(|ws| ws.ws_col > 0))
-            .map_or(Size::FALLBACK, |ws| Size::new(ws.ws_col, ws.ws_row))
-    }
-
-    pub(crate) fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
-        if self.raw.is_some() {
-            return Ok(());
-        }
-        if SHARED.lease.apply(Op::Claim).is_none() {
-            return Err(busy());
-        }
-        // The cooked modes, read while we own the terminal (never another
-        // session's raw modes).
-        let cooked = match tcgetattr(self.fds.input()) {
-            Ok(t) => t,
-            Err(e) => {
-                SHARED.lease.release();
-                return Err(e.into());
-            }
-        };
-        let raw = raw_mode(&cooked);
-        // SAFETY: we hold `CLAIMED`: no restore reads the slots until `RAW`.
-        unsafe { SHARED.saved.set(Some(cooked)) };
-        // SAFETY: as above.
-        unsafe { SHARED.restore.set(modes.restore) };
-        SHARED
-            .input
-            .store(self.fds.input().as_raw_fd(), Ordering::Release);
-        SHARED
-            .output
-            .store(self.fds.output().as_raw_fd(), Ordering::Release);
-        WINCH.store(false, Ordering::Relaxed);
-        CONT.store(false, Ordering::Relaxed);
-        install_panic_hook();
-        let _ = SHARED.lease.apply(Op::Publish);
-        self.raw = Some(raw);
-        self.enable = modes.enable;
-        let r = self.install_handlers().and_then(|()| self.apply(true));
-        if r.is_err() {
-            let _ = self.leave_raw();
-        }
-        r
-    }
-
-    pub(crate) fn leave_raw(&mut self) -> io::Result<()> {
-        if self.raw.take().is_none() {
-            return Ok(());
-        }
-        let r = restore(&SHARED);
-        for (sig, old) in self.replaced.drain(..) {
-            // SAFETY: putting back the disposition we replaced.
-            unsafe { libc::sigaction(sig, &raw const old, std::ptr::null_mut()) };
-        }
-        // Release only once no restore on another thread still reads the slots.
-        SHARED.lease.release();
-        // A terminal that hung up has no modes left to restore.
-        if self.closed { Ok(()) } else { r }
-    }
-
     fn install_handlers(&mut self) -> io::Result<()> {
         let wake = on_wake as extern "C" fn(libc::c_int) as libc::sighandler_t;
         let fatal = on_fatal as extern "C" fn(libc::c_int) as libc::sighandler_t;
@@ -613,23 +553,6 @@ impl Console {
         write_all(self.fds.output(), self.enable)
     }
 
-    /// Job-control stop (the app's Ctrl+Z): cooked modes, `SIGTSTP`, and
-    /// raw mode again on `fg`, before this returns; the next
-    /// [`poll_event`](Self::poll_event) reports `Resumed`.
-    pub(crate) fn suspend(&mut self) -> io::Result<()> {
-        if self.raw.is_none() {
-            return Ok(());
-        }
-        let r = restore(&SHARED);
-        // SAFETY: raising a signal at ourselves; the default action (or our
-        // handler, which then finds nothing to restore) stops the process.
-        unsafe { libc::raise(libc::SIGTSTP) };
-        // Also when SIGTSTP is ignored and no SIGCONT comes. (A handler still
-        // to run only applies it again.)
-        CONT.store(true, Ordering::Release);
-        r.and(self.take_back())
-    }
-
     /// Continued after a stop, whoever asked for it: the shell may have reset
     /// the tty, so raw mode goes back on before anything is drawn or read
     /// (after `bg` that stops us again: the screen is the shell's).
@@ -655,7 +578,115 @@ impl Console {
             .ok_or_else(|| os::error(io::ErrorKind::Other, "unreachable"))
     }
 
-    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
+    /// One `read(2)` (poll said it will not block).
+    fn read(&mut self) -> io::Result<Option<TermEvent>> {
+        const CHUNK: usize = 4096;
+        let mut buf = vec![0u8; CHUNK];
+        match rustix::io::read(self.fds.input(), &mut buf) {
+            // EIO: the controlling terminal is gone.
+            Ok(0) | Err(Errno::IO) => {
+                self.closed = true;
+                Ok(Some(TermEvent::Closed))
+            }
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some(TermEvent::Bytes(buf)))
+            }
+            Err(Errno::INTR | Errno::AGAIN) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Terminal for Console {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+
+    fn has_job_control(&self) -> bool {
+        true
+    }
+
+    fn size(&self) -> Size {
+        [self.fds.output(), self.fds.input()]
+            .into_iter()
+            .find_map(|fd| tcgetwinsize(fd).ok().filter(|ws| ws.ws_col > 0))
+            .map_or(Size::FALLBACK, |ws| Size::new(ws.ws_col, ws.ws_row))
+    }
+
+    fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
+        if self.raw.is_some() {
+            return Ok(());
+        }
+        if SHARED.lease.apply(Op::Claim).is_none() {
+            return Err(busy());
+        }
+        // The cooked modes, read while we own the terminal (never another
+        // session's raw modes).
+        let cooked = match tcgetattr(self.fds.input()) {
+            Ok(t) => t,
+            Err(e) => {
+                SHARED.lease.release();
+                return Err(e.into());
+            }
+        };
+        let raw = raw_mode(&cooked);
+        // SAFETY: we hold `CLAIMED`: no restore reads the slots until `RAW`.
+        unsafe { SHARED.saved.set(Some(cooked)) };
+        // SAFETY: as above.
+        unsafe { SHARED.restore.set(modes.restore) };
+        SHARED
+            .input
+            .store(self.fds.input().as_raw_fd(), Ordering::Release);
+        SHARED
+            .output
+            .store(self.fds.output().as_raw_fd(), Ordering::Release);
+        WINCH.store(false, Ordering::Relaxed);
+        CONT.store(false, Ordering::Relaxed);
+        install_panic_hook();
+        let _ = SHARED.lease.apply(Op::Publish);
+        self.raw = Some(raw);
+        self.enable = modes.enable;
+        let r = self.install_handlers().and_then(|()| self.apply(true));
+        if r.is_err() {
+            let _ = self.leave_raw();
+        }
+        r
+    }
+
+    fn leave_raw(&mut self) -> io::Result<()> {
+        if self.raw.take().is_none() {
+            return Ok(());
+        }
+        let r = restore(&SHARED);
+        for (sig, old) in self.replaced.drain(..) {
+            // SAFETY: putting back the disposition we replaced.
+            unsafe { libc::sigaction(sig, &raw const old, std::ptr::null_mut()) };
+        }
+        // Release only once no restore on another thread still reads the slots.
+        SHARED.lease.release();
+        // A terminal that hung up has no modes left to restore.
+        if self.closed { Ok(()) } else { r }
+    }
+
+    /// Job-control stop (the app's Ctrl+Z): cooked modes, `SIGTSTP`, and
+    /// raw mode again on `fg`, before this returns; the next
+    /// [`poll_event`](Self::poll_event) reports `Resumed`.
+    fn suspend(&mut self) -> io::Result<()> {
+        if self.raw.is_none() {
+            return Ok(());
+        }
+        let r = restore(&SHARED);
+        // SAFETY: raising a signal at ourselves; the default action (or our
+        // handler, which then finds nothing to restore) stops the process.
+        unsafe { libc::raise(libc::SIGTSTP) };
+        // Also when SIGTSTP is ignored and no SIGCONT comes. (A handler still
+        // to run only applies it again.)
+        CONT.store(true, Ordering::Release);
+        r.and(self.take_back())
+    }
+
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
         loop {
             if WINCH.swap(false, Ordering::AcqRel) {
                 return Poll::Ready(Ok(TermEvent::Resize(self.size())));
@@ -715,26 +746,7 @@ impl Console {
         }
     }
 
-    /// One `read(2)` (poll said it will not block).
-    fn read(&mut self) -> io::Result<Option<TermEvent>> {
-        const CHUNK: usize = 4096;
-        let mut buf = vec![0u8; CHUNK];
-        match rustix::io::read(self.fds.input(), &mut buf) {
-            // EIO: the controlling terminal is gone.
-            Ok(0) | Err(Errno::IO) => {
-                self.closed = true;
-                Ok(Some(TermEvent::Closed))
-            }
-            Ok(n) => {
-                buf.truncate(n);
-                Ok(Some(TermEvent::Bytes(buf)))
-            }
-            Err(Errno::INTR | Errno::AGAIN) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         // Another thread crashed and is giving the terminal back: nothing may
         // be drawn into or after that. The process ends in a moment.
         while SHARED.lease.get() == FATAL {
@@ -751,27 +763,23 @@ impl Drop for Console {
     }
 }
 
-/// The terminal behind stdin/stdout, or the piped fallback.
-pub(crate) fn open_std() -> io::Result<crate::Inner> {
-    install_fault_handlers()?;
-    Ok(match Console::open(Fds::Std)? {
-        Ok(c) => crate::Inner::Console(c),
-        Err(_) => crate::Inner::Piped(crate::piped::Piped::new(
-            std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdin(), 0)?),
-            std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), 0)?),
-        )),
-    })
+/// stdin/stdout: a terminal if both are one, else the non-interactive
+/// fallback.
+///
+/// # Errors
+/// Setting up the terminal's wake-up machinery failed.
+pub fn open() -> io::Result<Box<dyn Terminal>> {
+    open_on(Fds::Std)
 }
 
-/// The terminal behind caller-owned fds, or the piped fallback over them.
-pub(crate) fn open_fds(input: OwnedFd, output: OwnedFd) -> io::Result<crate::Inner> {
+fn open_on(fds: Fds) -> io::Result<Box<dyn Terminal>> {
     install_fault_handlers()?;
-    Ok(match Console::open(Fds::Owned { input, output })? {
-        Ok(c) => crate::Inner::Console(c),
-        Err(Fds::Owned { input, output }) => {
-            crate::Inner::Piped(crate::piped::Piped::new(input.into(), output.into()))
-        }
-        Err(Fds::Std) => return Err(os::error(io::ErrorKind::Other, "unreachable")),
+    Ok(match Console::open(fds)? {
+        Ok(console) => Box::new(console),
+        Err(fds) => Box::new(Piped::new(
+            fds.input().try_clone_to_owned()?.into(),
+            fds.output().try_clone_to_owned()?.into(),
+        )),
     })
 }
 

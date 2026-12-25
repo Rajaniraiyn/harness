@@ -2,11 +2,11 @@
 //! plus undo / redo identities and history persistence). Each `prop_*` is
 //! the single source of truth; the harnesses below only choose inputs.
 
-use crate::buffer::{Buffer, Token, Unchanged, shell_continuation};
-use crate::editor::{Editor, Outcome, SuggestKey};
+use crate::buffer::{Buffer, Motion, Token, Unchanged, shell_continuation};
+use crate::editor::{Editor, Outcome, Rows, SuggestKey};
 use crate::history::History;
 use crate::keymap::Action;
-use crate::menu::{Menu, Suggestion};
+use crate::menu::{MAX_ROWS, Menu, Suggestion};
 use crate::seg;
 
 // ── buffer ──────────────────────────────────────────────────────────────────
@@ -24,20 +24,20 @@ pub(crate) const ALPHABET: [char; 18] = [
 pub(crate) fn buffer_op(b: &mut Buffer, op: u8, arg: u8, alphabet: &[char]) {
     let ch = alphabet[usize::from(arg) % alphabet.len()];
     match op % BUFFER_OPS {
-        0 => _ = b.move_left(),
-        1 => _ = b.move_right(),
-        2 => _ = b.move_word_left(),
-        3 => _ = b.move_word_right(),
-        4 => _ = b.move_line_start(),
-        5 => _ = b.move_line_end(),
-        6 => _ = b.move_buf_start(),
-        7 => _ = b.move_buf_end(),
-        8 => _ = b.delete_left(),
-        9 => _ = b.delete_right(),
-        10 => _ = b.delete_word_left(),
-        11 => _ = b.delete_word_right(),
-        12 => _ = b.delete_to_line_start(),
-        13 => _ = b.delete_to_line_end(),
+        0 => b.go(Motion::Left),
+        1 => b.go(Motion::Right),
+        2 => b.go(Motion::WordLeft),
+        3 => b.go(Motion::WordRight),
+        4 => b.go(Motion::LineStart),
+        5 => b.go(Motion::LineEnd),
+        6 => b.go(Motion::BufStart),
+        7 => b.go(Motion::BufEnd),
+        8 => b.delete_left(),
+        9 => _ = b.delete(Motion::Right),
+        10 => _ = b.delete(Motion::WordLeft),
+        11 => _ = b.delete(Motion::WordRight),
+        12 => _ = b.delete(Motion::LineStart),
+        13 => _ = b.delete(Motion::LineEnd),
         14 => _ = b.transpose(),
         15 => b.insert(ch),
         16 => {
@@ -47,7 +47,7 @@ pub(crate) fn buffer_op(b: &mut Buffer, op: u8, arg: u8, alphabet: &[char]) {
             b.insert_str(&s);
         }
         17 => _ = b.take_shell_continuation(),
-        18 => _ = b.set_cursor(usize::from(arg)),
+        18 => b.set_cursor(usize::from(arg)),
         19 => {
             let start = usize::from(arg % 8);
             _ = b.add_token(start..start + 1 + usize::from(arg / 8 % 4), "@t".into());
@@ -133,7 +133,7 @@ pub(crate) fn prop_backspace_untokens(b: &mut Buffer) {
         return;
     }
     let (text, n) = (b.text().to_owned(), b.tokens().len());
-    ck!(b.delete_left(), "backspace after a token does something");
+    b.delete_left();
     ck!(b.text() == text, "backspace after a token keeps the text");
     ck!(b.tokens().len() + 1 == n, "exactly the token goes");
     b.check();
@@ -231,25 +231,25 @@ pub(crate) fn prop_history_from_bytes(bytes: &[u8]) {
 
 /// Invariant 18 under any step / resize sequence.
 pub(crate) fn prop_menu(n: usize, ops: &[u8]) {
-    let mut m = Menu::default();
-    m.open(
-        SuggestKey { rev: 0, cursor: 0 },
-        0,
-        (0..n).map(|_| Suggestion::default()).collect(),
-    );
-    m.check();
+    let key = SuggestKey { rev: 0, cursor: 0 };
+    let items = (0..n).map(|_| Suggestion::default()).collect();
+    let Some(mut m) = Menu::new(key, 0, items) else {
+        assert_eq!(n, 0, "open while it has items");
+        return;
+    };
+    let mut rows = MAX_ROWS;
+    m.check(rows);
     for &op in ops {
-        match op % 3 {
-            0 => m.step(true),
-            1 => m.step(false),
-            _ => m.set_rows(usize::from(op / 3)),
+        match op % 4 {
+            0 => m.step(true, rows),
+            1 => m.step(false, rows),
+            2 => m.select(usize::from(op / 4), rows),
+            _ => {
+                rows = usize::from(op / 4).clamp(1, MAX_ROWS);
+                m.follow(rows);
+            }
         }
-        m.check();
-        assert!(m.visible().count() <= m.rows(), "visible rows");
-        assert!(
-            !m.is_open() || m.visible().any(|(_, sel)| sel),
-            "selection visible"
-        );
+        m.check(rows);
     }
 }
 
@@ -268,23 +268,23 @@ fn action(code: u8, arg: u8) -> Option<Action> {
         10 => Action::Accept,
         11 => Action::Interrupt,
         12 => Action::Eof,
-        13 => Action::MoveLeft,
-        14 => Action::MoveRight,
-        15 => Action::MoveWordLeft,
-        16 => Action::MoveWordRight,
-        17 => Action::MoveLineStart,
-        18 => Action::MoveLineEnd,
+        13 => Action::Move(Motion::Left),
+        14 => Action::Move(Motion::Right),
+        15 => Action::Move(Motion::WordLeft),
+        16 => Action::Move(Motion::WordRight),
+        17 => Action::Move(Motion::LineStart),
+        18 => Action::Move(Motion::LineEnd),
         19 => Action::MoveUp,
         20 => Action::MoveDown,
         21 => Action::PageUp,
-        22 => Action::MoveBufStart,
-        23 => Action::MoveBufEnd,
+        22 => Action::Move(Motion::BufStart),
+        23 => Action::Move(Motion::BufEnd),
         24 => Action::DeleteLeft,
         25 => Action::DeleteRight,
-        26 => Action::KillWordLeft,
-        27 => Action::KillWordRight,
-        28 => Action::KillToLineStart,
-        29 => Action::KillToLineEnd,
+        26 => Action::Kill(Motion::WordLeft),
+        27 => Action::Kill(Motion::WordRight),
+        28 => Action::Kill(Motion::LineStart),
+        29 => Action::Kill(Motion::LineEnd),
         30 => Action::Yank,
         31 => Action::YankPop,
         32 => Action::Undo,
@@ -319,6 +319,18 @@ pub(crate) fn provide(ed: &mut Editor, key: SuggestKey, arg: u8) {
     ];
     let items = all.into_iter().take(usize::from(arg % 4)).collect();
     ed.set_suggestions(key, row + at, items);
+}
+
+/// A row above that has the cursor here.
+struct At(usize);
+
+impl Rows for At {
+    fn move_rows(&mut self, _: &str, _: &[Token], _: usize, _: usize, _: bool) -> Option<usize> {
+        Some(self.0)
+    }
+    fn page_rows(&self) -> usize {
+        1
+    }
 }
 
 type State = (String, Vec<Token>);
@@ -541,7 +553,7 @@ mod tests {
                     }
                     let mut ed = Editor::new();
                     ed.apply(Action::InsertText(text.into()));
-                    ed.set_cursor(cur);
+                    ed.apply_with(Action::MoveUp, &mut At(cur));
                     ed.take_unchanged();
                     let (t, tok, rev) = (ed.text().to_owned(), ed.tokens().to_vec(), ed.rev());
                     if let Some(a) = action(code, arg) {
@@ -580,21 +592,28 @@ mod tests {
         let mut b = Buffer::with_text("a @x/y.rs b");
         assert!(b.add_token(2..9, "@y.rs".into()));
         b.set_cursor(9);
-        b.move_left();
+        b.go(Motion::Left);
         assert_eq!(b.cursor(), 2, "left jumps over the token");
-        b.move_right();
+        b.go(Motion::Right);
         assert_eq!(b.cursor(), 9, "right jumps over it");
-        assert!(b.delete_left(), "backspace un-tokens");
-        assert_eq!((b.text(), tok(&b).len()), ("a @x/y.rs b", 0));
+        b.delete_left();
+        assert_eq!(
+            (b.text(), tok(&b).len()),
+            ("a @x/y.rs b", 0),
+            "backspace un-tokens"
+        );
         let mut b = Buffer::with_text("a @x/y.rs b");
         b.add_token(2..9, "@y.rs".into());
         b.set_cursor(2);
-        assert!(b.delete_right(), "delete takes the whole token");
+        assert!(
+            b.delete(Motion::Right).is_some(),
+            "delete takes the whole token"
+        );
         assert_eq!((b.text(), b.cursor()), ("a  b", 2));
         let mut b = Buffer::with_text("a @x/y.rs b");
         b.add_token(2..9, "@y.rs".into());
         b.set_cursor(10);
-        assert_eq!(b.delete_word_left().as_deref(), Some("@x/y.rs "));
+        assert_eq!(b.delete(Motion::WordLeft).as_deref(), Some("@x/y.rs "));
         assert_eq!((b.text(), b.cursor()), ("a b", 2));
         assert!(!b.add_token(1..1, "x".into()), "empty refused");
         b.set_cursor(5);
@@ -644,7 +663,7 @@ mod tests {
         b.set_cursor(1);
         assert!(b.transpose());
         assert_eq!((b.text(), b.cursor()), ("bac", 2));
-        b.move_buf_end();
+        b.go(Motion::BufEnd);
         assert!(b.transpose(), "at the end: the two before");
         assert_eq!((b.text(), b.cursor()), ("bca", 3));
         b.set_cursor(0);
@@ -675,7 +694,7 @@ mod tests {
         ed.apply(Action::Redo);
         assert_eq!(ed.text(), "hello world");
         assert_eq!(ed.apply(Action::Redo), Outcome::Bell);
-        ed.apply(Action::MoveLeft);
+        ed.apply(Action::Move(Motion::Left));
         ed.apply(Action::Insert('x'));
         ed.apply(Action::Insert('y'));
         assert_eq!(ed.text(), "hello worlxyd");
@@ -715,13 +734,13 @@ mod tests {
     #[test]
     fn kill_ring_and_yank() {
         let mut ed = ed_with("one two three");
-        ed.apply(Action::KillWordLeft);
-        ed.apply(Action::KillWordLeft);
+        ed.apply(Action::Kill(Motion::WordLeft));
+        ed.apply(Action::Kill(Motion::WordLeft));
         assert_eq!(ed.text(), "one ");
-        ed.apply(Action::MoveBufStart);
+        ed.apply(Action::Move(Motion::BufStart));
         ed.apply(Action::Yank);
         assert_eq!(ed.text(), "two threeone ", "consecutive kills joined");
-        ed.apply(Action::KillToLineEnd);
+        ed.apply(Action::Kill(Motion::LineEnd));
         ed.apply(Action::Yank);
         ed.apply(Action::YankPop);
         assert_eq!(ed.text(), "two threetwo three", "yank-pop: older kill");
@@ -729,7 +748,7 @@ mod tests {
         assert_eq!(ed.text(), "two threeone ", "wraps");
         ed.apply(Action::Undo);
         assert_eq!(ed.text(), "two threetwo three", "undo the pop");
-        ed.apply(Action::MoveLeft);
+        ed.apply(Action::Move(Motion::Left));
         assert_eq!(
             ed.apply(Action::YankPop),
             Outcome::Bell,
@@ -828,8 +847,8 @@ mod tests {
         assert!(ed.menu().is_some());
         assert_eq!(ed.apply(Action::Dismiss), Outcome::Changed);
         assert!(ed.menu().is_none());
-        ed.apply(Action::MoveLeft);
-        ed.apply(Action::MoveRight);
+        ed.apply(Action::Move(Motion::Left));
+        ed.apply(Action::Move(Motion::Right));
         files(&mut ed);
         assert!(ed.menu().is_none(), "motion keeps it hidden");
         ed.apply(Action::Insert('s'));
@@ -907,7 +926,7 @@ mod tests {
         let mut ed = Editor::new();
         assert_eq!(ed.apply(Action::Eof), Outcome::Eof);
         let mut ed = ed_with("ab");
-        ed.apply(Action::MoveLeft);
+        ed.apply(Action::Move(Motion::Left));
         assert_eq!(ed.apply(Action::Eof), Outcome::Changed);
         assert_eq!(ed.text(), "a");
         assert_eq!(
@@ -924,7 +943,7 @@ mod tests {
         assert_eq!(ed.cursor(), 6, "short row: its end");
         ed.apply(Action::MoveUp);
         assert_eq!(ed.cursor(), 1);
-        ed.apply(Action::MoveBufEnd);
+        ed.apply(Action::Move(Motion::BufEnd));
         ed.apply(Action::PageUp);
         assert_eq!(ed.cursor(), 4, "page: as far as possible, column kept");
     }
@@ -957,8 +976,14 @@ mod tests {
             assert_eq!(act(KeyCode::Enter, m), Action::Newline);
         }
         assert_eq!(act(KeyCode::Char('j'), Mods::CTRL), Action::Newline);
-        assert_eq!(act(KeyCode::Char('w'), Mods::CTRL), Action::KillWordLeft);
-        assert_eq!(act(KeyCode::Char('k'), Mods::CTRL), Action::KillToLineEnd);
+        assert_eq!(
+            act(KeyCode::Char('w'), Mods::CTRL),
+            Action::Kill(Motion::WordLeft)
+        );
+        assert_eq!(
+            act(KeyCode::Char('k'), Mods::CTRL),
+            Action::Kill(Motion::LineEnd)
+        );
         assert_eq!(act(KeyCode::Char('y'), Mods::CTRL), Action::Yank);
         assert_eq!(act(KeyCode::Char('y'), Mods::ALT), Action::YankPop);
         assert_eq!(act(KeyCode::Char('t'), Mods::CTRL), Action::Transpose);
@@ -974,7 +999,10 @@ mod tests {
             Action::Redo
         );
         assert_eq!(act(KeyCode::Char('z'), Mods::SUPER), Action::Undo);
-        assert_eq!(act(KeyCode::Backspace, Mods::ALT), Action::KillWordLeft);
+        assert_eq!(
+            act(KeyCode::Backspace, Mods::ALT),
+            Action::Kill(Motion::WordLeft)
+        );
         assert_eq!(act(KeyCode::Char('A'), Mods::SHIFT), Action::Insert('A'));
         assert_eq!(act(KeyCode::Tab, Mods::SHIFT), Action::CompletePrev);
         assert_eq!(act(KeyCode::F(5), Mods::NONE), Action::Ignore);

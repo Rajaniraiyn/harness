@@ -12,8 +12,8 @@ use rustix::fs::{Mode, OFlags};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{InputModes, LocalModes, OutputModes, Winsize, tcgetattr, tcsetwinsize};
 
+use super::{Fds, open_on};
 use super::{Shared, fatal_restore, raw_mode, restore};
-use crate::Tty;
 use crate::lease::{FATAL, Op};
 
 /// The lease and the signal flags are process-wide: one pty test at a time.
@@ -43,10 +43,14 @@ fn pty() -> Pty {
 }
 
 impl Pty {
-    fn tty(&self) -> Tty {
+    fn tty(&self) -> Box<dyn Terminal> {
         let a = self.slave.try_clone().unwrap();
         let b = self.slave.try_clone().unwrap();
-        Tty::from_fds(a, b).unwrap()
+        open_on(Fds::Owned {
+            input: a,
+            output: b,
+        })
+        .unwrap()
     }
 
     /// Everything the slave side wrote within `ms`.
@@ -81,7 +85,7 @@ fn modes() -> Modes {
     }
 }
 
-fn next(tty: &mut Tty) -> TermEvent {
+fn next(tty: &mut dyn Terminal) -> TermEvent {
     rt::run(async {
         rt::timeout(Duration::from_secs(5), poll_fn(|cx| tty.poll_event(cx)))
             .await
@@ -153,7 +157,7 @@ fn session_reads_resizes_and_restores() {
     p.type_in(b"ab\r\x03");
     let mut got = Vec::new();
     while got.len() < 4 {
-        match next(&mut tty) {
+        match next(&mut *tty) {
             TermEvent::Bytes(b) => got.extend(b),
             ev => panic!("unexpected {ev:?}"),
         }
@@ -174,13 +178,13 @@ fn session_reads_resizes_and_restores() {
     .unwrap();
     // SAFETY: our SIGWINCH handler is installed (raw session).
     unsafe { libc::raise(libc::SIGWINCH) };
-    assert_eq!(next(&mut tty), TermEvent::Resize(Size::new(120, 40)));
+    assert_eq!(next(&mut *tty), TermEvent::Resize(Size::new(120, 40)));
 
     // Continued without a restore: raw mode, and the modes undone and set.
     let _ = rustix::termios::tcsetattr(&p.slave, rustix::termios::OptionalActions::Now, &cooked);
     // SAFETY: our SIGCONT handler is installed.
     unsafe { libc::raise(libc::SIGCONT) };
-    assert_eq!(next(&mut tty), TermEvent::Resumed);
+    assert_eq!(next(&mut *tty), TermEvent::Resumed);
     assert!(is_raw(&p.slave), "re-applied on resume");
     assert_eq!(p.output(50), b"\x1b[?2004l\x1b[?25h\x1b[?2004h");
 
@@ -266,8 +270,8 @@ fn hangup_is_closed() {
     let mut tty = p.tty();
     tty.enter_raw(Modes::default()).unwrap();
     drop(p.master);
-    assert_eq!(next(&mut tty), TermEvent::Closed);
-    assert_eq!(next(&mut tty), TermEvent::Closed, "stays closed");
+    assert_eq!(next(&mut *tty), TermEvent::Closed);
+    assert_eq!(next(&mut *tty), TermEvent::Closed, "stays closed");
     tty.leave_raw().unwrap();
 }
 
@@ -275,16 +279,20 @@ fn hangup_is_closed() {
 fn piped_fallback() {
     let (r, w) = rustix::pipe::pipe().unwrap();
     let (_out_r, out_w) = rustix::pipe::pipe().unwrap();
-    let mut tty = Tty::from_fds(r, out_w).unwrap();
+    let mut tty = open_on(Fds::Owned {
+        input: r,
+        output: out_w,
+    })
+    .unwrap();
     assert!(!tty.is_interactive());
     assert_eq!(tty.size(), Size::FALLBACK);
     tty.enter_raw(modes()).unwrap(); // no-op
     tty.leave_raw().unwrap();
     rustix::io::write(&w, b"line\n").unwrap();
-    assert_eq!(next(&mut tty), TermEvent::Bytes(b"line\n".to_vec()));
+    assert_eq!(next(&mut *tty), TermEvent::Bytes(b"line\n".to_vec()));
     drop(w);
-    assert_eq!(next(&mut tty), TermEvent::Closed);
-    assert_eq!(next(&mut tty), TermEvent::Closed);
+    assert_eq!(next(&mut *tty), TermEvent::Closed);
+    assert_eq!(next(&mut *tty), TermEvent::Closed);
 }
 
 /// A pending poll that is dropped loses nothing (cancel safety).
@@ -299,7 +307,7 @@ fn cancelled_poll_loses_nothing() {
     });
     assert!(r.is_err(), "nothing typed yet");
     p.type_in(b"z");
-    assert_eq!(next(&mut tty), TermEvent::Bytes(b"z".to_vec()));
+    assert_eq!(next(&mut *tty), TermEvent::Bytes(b"z".to_vec()));
     tty.leave_raw().unwrap();
 }
 
@@ -315,7 +323,7 @@ fn crash_child() {
         maximum: Some(1),
     };
     rustix::process::setrlimit(rustix::process::Resource::Core, core).unwrap();
-    let mut tty = Tty::open().unwrap();
+    let mut tty = crate::open().unwrap();
     tty.enter_raw(modes()).unwrap();
     match how.to_str().unwrap() {
         "abort" => std::process::abort(),

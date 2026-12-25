@@ -45,9 +45,7 @@ impl Picker {
         self.narrow();
         let Question { choices, now, .. } = &self.question;
         let now = choices.iter().position(|c| c.value == *now);
-        for _ in 0..now.unwrap_or(0) {
-            self.editor.apply(Action::MoveDown);
-        }
+        self.editor.select(now.unwrap_or(0));
     }
 
     /// The list is another now; what was typed stays.

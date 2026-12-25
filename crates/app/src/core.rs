@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use proto::{Ask, Event, Link, Model, Open, Tell};
 
-/// How long the hub may take to end a session.
-const GOODBYE: Duration = Duration::from_secs(2);
+/// How long the hub may take to end a session, and to answer once the
+/// terminal is gone.
+pub(crate) const GOODBYE: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 #[expect(clippy::struct_excessive_bools, reason = "they are independent")]

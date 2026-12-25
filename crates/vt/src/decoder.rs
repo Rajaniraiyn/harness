@@ -68,14 +68,13 @@ struct Core {
     buf: Vec<u8>,
     /// Start of the next undecoded item.
     pos: usize,
-    /// Uncommitted bytes at the end of `buf` (from `spare`).
-    spare: usize,
     /// The last decode ran out of bytes.
     stall: Option<Stall>,
     /// An expired wait: reads of byte `gap` time out (the bytes stopped there).
     gap: Option<usize>,
-    /// A bracketed paste body starts at `pos`.
-    paste: Option<Paste>,
+    /// A bracketed paste body starts at `pos`; so much of it was scanned for
+    /// the end marker.
+    paste: Option<usize>,
     max_paste: usize,
 }
 
@@ -84,27 +83,6 @@ struct Stall {
     /// `buf.len()` when the decode stalled (no new bytes: still stalled).
     len: usize,
     deadline: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Paste {
-    /// Body bytes (from `pos`) already scanned for the end marker.
-    scanned: usize,
-}
-
-/// What [`Core::step`] found.
-enum CoreStep {
-    /// An item and its length, not yet consumed.
-    Item(Item, usize),
-    /// A finished paste: its kept body `buf[start..end]`; consume `used`
-    /// bytes (body and end marker) with [`Core::consume_paste`].
-    Paste {
-        start: usize,
-        end: usize,
-        used: usize,
-    },
-    /// Out of bytes, or stalled.
-    NeedMore,
 }
 
 /// Replays buffered bytes: past the end the decode stalls (noting the wait
@@ -142,16 +120,11 @@ impl Core {
         Core {
             buf: Vec::new(),
             pos: 0,
-            spare: 0,
             stall: None,
             gap: None,
             paste: None,
             max_paste,
         }
-    }
-
-    fn len(&self) -> usize {
-        self.buf.len() - self.spare
     }
 
     /// Drop consumed bytes once they are at least half the buffer.
@@ -171,34 +144,17 @@ impl Core {
         }
     }
 
-    fn spare(&mut self, n: usize) -> &mut [u8] {
-        self.commit(0);
-        self.compact();
-        let len = self.buf.len();
-        self.buf.resize(len + n, 0);
-        self.spare = n;
-        &mut self.buf[len..]
-    }
-
-    fn commit(&mut self, n: usize) {
-        let keep = n.min(self.spare);
-        let len = self.buf.len() - self.spare + keep;
-        self.buf.truncate(len);
-        self.spare = 0;
-    }
-
     fn extend(&mut self, bytes: &[u8]) {
-        self.commit(0);
         self.compact();
         self.buf.extend_from_slice(bytes);
     }
 
     fn ready(&self) -> bool {
-        let len = self.len();
-        if let Some(p) = self.paste {
-            return len - self.pos > p.scanned;
+        let len = self.buf.len();
+        match self.paste {
+            Some(scanned) => len - self.pos > scanned,
+            None => self.pos < len && self.stall.is_none_or(|s| s.len != len),
         }
-        self.pos < len && self.stall.is_none_or(|s| s.len != len)
     }
 
     fn deadline(&self) -> Option<Duration> {
@@ -220,30 +176,20 @@ impl Core {
         }
     }
 
-    /// Decode the item at `pos` without consuming it (a finished paste is
-    /// returned as a range, see [`CoreStep::Paste`]).
-    fn step(&mut self, now: Duration) -> CoreStep {
-        self.commit(0);
-        if self.paste.is_some() {
-            return match self.scan_paste() {
-                Some((end, used)) => CoreStep::Paste {
-                    start: self.pos,
-                    end: self.pos + end,
-                    used,
-                },
-                None => CoreStep::NeedMore,
-            };
-        }
+    /// Decode the item at `pos`, and how long it is, without consuming it.
+    /// `None`: out of bytes, or stalled.
+    fn step(&mut self, now: Duration) -> Option<(Item, usize)> {
         if !self.ready() {
-            return CoreStep::NeedMore;
+            return None;
+        }
+        if let Some(scanned) = self.paste {
+            return self.scan_paste(scanned);
         }
         let first = self.buf[self.pos];
         // ASCII fast path: one byte, one key, nothing to replay.
         if (0x20..0x7f).contains(&first) {
-            return CoreStep::Item(
-                Item::Input(Input::Key(KeyEvent::plain(KeyCode::Char(first as char)))),
-                1,
-            );
+            let key = KeyEvent::plain(KeyCode::Char(first as char));
+            return Some((Item::Input(Input::Key(key)), 1));
         }
         let mut src = Replay {
             bytes: &self.buf[self.pos + 1..],
@@ -256,15 +202,9 @@ impl Core {
                 len: self.buf.len(),
                 deadline: now.saturating_add(src.wanted),
             });
-            return CoreStep::NeedMore;
+            return None;
         };
-        CoreStep::Item(item, 1 + src.used)
-    }
-
-    /// Consume a finished paste (see [`CoreStep::Paste`]).
-    fn consume_paste(&mut self, used: usize) {
-        self.pos += used;
-        self.paste = None;
+        Some((item, 1 + src.used))
     }
 
     /// Consume the `used` bytes of the item [`step`](Self::step) returned.
@@ -274,23 +214,21 @@ impl Core {
         if self.gap.is_some_and(|g| g <= self.pos) {
             self.gap = None;
         }
-        if *item == Item::PasteStart {
-            self.paste = Some(Paste { scanned: 0 });
-        }
+        self.paste = (*item == Item::PasteStart).then_some(0);
     }
 
     /// In a paste: look for the end marker in the new bytes only (it may
     /// straddle reads, so the last 5 scanned bytes are looked at again).
     /// Over budget, the body's middle is cut in place, keeping its first
     /// `max_paste` bytes and the last 5 (a marker's possible start).
-    fn scan_paste(&mut self) -> Option<(usize, usize)> {
-        let p = self.paste?;
+    fn scan_paste(&mut self, scanned: usize) -> Option<(Item, usize)> {
         let tail = PASTE_END.len() - 1;
         let body = &self.buf[self.pos..];
-        let from = p.scanned.saturating_sub(tail);
+        let from = scanned.saturating_sub(tail);
         if let Some(i) = decode::paste_end(&body[from..]) {
             let end = from + i;
-            return Some((end.min(self.max_paste), end + PASTE_END.len()));
+            let text = decode::normalize_newlines(&body[..end.min(self.max_paste)]);
+            return Some((Item::Input(Input::Paste(text)), end + PASTE_END.len()));
         }
         let len = body.len();
         let keep = self.pos + self.max_paste;
@@ -299,20 +237,12 @@ impl Core {
             self.buf.copy_within(end.., keep);
             self.buf.truncate(keep + tail);
         }
-        self.paste = Some(Paste {
-            scanned: self.buf.len() - self.pos,
-        });
+        self.paste = Some(self.buf.len() - self.pos);
         None
     }
 
     fn check(&self) {
-        assert!(
-            self.spare <= self.buf.len(),
-            "spare {} > len {}",
-            self.spare,
-            self.buf.len()
-        );
-        let len = self.len();
+        let len = self.buf.len();
         assert!(self.pos <= len, "pos {} > len {len}", self.pos);
         if let Some(s) = self.stall {
             assert!(
@@ -330,16 +260,15 @@ impl Core {
             );
             assert!(self.stall.is_none(), "an expired wait is not also stalled");
         }
-        if let Some(p) = self.paste {
+        if let Some(scanned) = self.paste {
             assert!(
                 self.stall.is_none() && self.gap.is_none(),
                 "a paste waits untimed"
             );
-            assert!(p.scanned <= len - self.pos, "scanned past the body");
+            assert!(scanned <= len - self.pos, "scanned past the body");
             assert!(
-                p.scanned < self.max_paste + PASTE_END.len(),
-                "paste over budget: {}",
-                p.scanned
+                scanned < self.max_paste + PASTE_END.len(),
+                "paste over budget: {scanned}"
             );
         }
     }
@@ -369,36 +298,19 @@ impl Decoder {
         }
     }
 
-    /// Room for `n` more bytes: read into the returned slice, then
-    /// [`commit`](Self::commit) how many arrived (zero-copy reads).
-    pub fn spare(&mut self, n: usize) -> &mut [u8] {
-        self.main.spare(n)
-    }
-
-    /// Keep `n` of the bytes [`spare`](Self::spare) made room for (at most
-    /// all of them); the rest are discarded.
-    pub fn commit(&mut self, n: usize) {
-        self.main.commit(n);
-    }
-
     /// Append bytes that arrived.
     pub fn extend(&mut self, bytes: &[u8]) {
         self.main.extend(bytes);
     }
 
-    /// Bytes buffered and not yet decoded (diagnostics, tests).
-    pub fn buffered(&self) -> usize {
-        self.main.len() - self.main.pos
-    }
-
     /// [`next`](Self::next) can make progress without new input or expiry.
-    /// When false, `next` returns the same `NeedMore` and changes nothing.
-    pub fn ready(&self) -> bool {
+    #[cfg(any(test, kani))]
+    pub(crate) fn ready(&self) -> bool {
         self.held.is_some() || self.main.ready() || self.synth.as_ref().is_some_and(Core::ready)
     }
 
     /// When the earliest unfinished item stops waiting, if any does.
-    pub fn deadline(&self) -> Option<Duration> {
+    pub(crate) fn deadline(&self) -> Option<Duration> {
         let synth = self.synth.as_ref().and_then(Core::deadline);
         match (self.main.deadline(), synth) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -433,33 +345,24 @@ impl Decoder {
                 self.held = (n > 1).then_some((key, n - 1));
                 return Step::Input(Input::Key(key));
             }
-            match self.main.step(now) {
-                CoreStep::Paste { start, end, used } => {
-                    let text = decode::normalize_newlines(&self.main.buf[start..end]);
-                    self.main.consume_paste(used);
-                    return Step::Input(Input::Paste(text));
-                }
-                CoreStep::NeedMore => {
-                    if let Some(input) = self.synth_input(now) {
-                        return Step::Input(input);
-                    }
-                    return Step::NeedMore {
+            let Some((item, used)) = self.main.step(now) else {
+                return match self.synth_input(now) {
+                    Some(input) => Step::Input(input),
+                    None => Step::NeedMore {
                         deadline: self.deadline(),
-                    };
-                }
-                CoreStep::Item(item, used) => {
-                    // Synthesized text typed before this item goes first.
-                    let synthesized = matches!(&item, Item::Record(r) if r.virtual_key == 0);
-                    if !synthesized && let Some(input) = self.synth_input(now) {
-                        return Step::Input(input);
-                    }
-                    self.main.consume(used, &item);
-                    match item {
-                        Item::Input(input) => return Step::Input(input),
-                        Item::Record(rec) => self.record(&rec),
-                        Item::Nothing | Item::PasteStart => {}
-                    }
-                }
+                    },
+                };
+            };
+            // Synthesized text typed before this item goes first.
+            let synthesized = matches!(&item, Item::Record(r) if r.virtual_key == 0);
+            if !synthesized && let Some(input) = self.synth_input(now) {
+                return Step::Input(input);
+            }
+            self.main.consume(used, &item);
+            match item {
+                Item::Input(input) => return Step::Input(input),
+                Item::Record(rec) => self.record(&rec),
+                Item::Nothing | Item::PasteStart => {}
             }
         }
     }
@@ -469,22 +372,10 @@ impl Decoder {
     fn synth_input(&mut self, now: Duration) -> Option<Input> {
         let synth = self.synth.as_mut()?;
         loop {
-            if !synth.ready() {
-                return None;
-            }
-            match synth.step(now) {
-                CoreStep::Paste { start, end, used } => {
-                    let text = decode::normalize_newlines(&synth.buf[start..end]);
-                    synth.consume_paste(used);
-                    return Some(Input::Paste(text));
-                }
-                CoreStep::NeedMore => return None,
-                CoreStep::Item(item, used) => {
-                    synth.consume(used, &item);
-                    if let Item::Input(input) = item {
-                        return Some(input);
-                    }
-                }
+            let (item, used) = synth.step(now)?;
+            synth.consume(used, &item);
+            if let Item::Input(input) = item {
+                return Some(input);
             }
         }
     }
@@ -543,7 +434,7 @@ impl Decoder {
     /// The undecoded bytes.
     #[cfg(any(test, kani))]
     pub(crate) fn rest(&self) -> &[u8] {
-        &self.main.buf[self.main.pos..self.main.len()]
+        &self.main.buf[self.main.pos..]
     }
 
     /// A paste is waiting for its end marker.

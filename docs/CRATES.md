@@ -156,7 +156,7 @@ Also `term::RealFs` implementing `os::Fs` over `rt::spawn_blocking`.
 ## vt
 
 Reference §2. A non-blocking `Decoder` (the reference's `Pending`):
-`extend(&[u8])` / `spare`+`commit`, `next(now) -> Step { Input(vt::Input) | NeedMore { deadline: Option<Duration> } }`,
+`extend(&[u8])`, `next(now) -> Step { Input(vt::Input) | NeedMore { deadline: Option<Duration> } }`,
 `expire(now)`. Plus `vt::win32`: pure decoding of console key records (a plain
 struct mirror of `KEY_EVENT_RECORD`, no windows-sys) and paste coalescing.
 Deliberate changes: decode kitty keyboard `CSI u` fully (Shift kept, event

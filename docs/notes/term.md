@@ -15,7 +15,7 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
 * **A panic of a release build** is one trap instruction (SIGILL on x86, SIGTRAP
   on Arm, an exception on Windows; `panic=immediate-abort`): no panic hook, no
   message. The fault handler (Windows: the unhandled-exception filter), there from
-  `Tty::open` on, gives the terminal back and says that it was a bug. Debug
+  `term::open` on, gives the terminal back and says that it was a bug. Debug
   builds say which.
 * **Unix input fd stays blocking.** `O_NONBLOCK` is a property of the open file
   description shared with the shell; reads happen only after a zero-timeout
@@ -49,7 +49,7 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
   pool cost each key a thread switch more. So `poll_event` is for the future that
   `rt::run` drives, not for a task; a debug build checks it.
 * **Non-interactive.** stdin read on `rt::spawn_blocking` (64 KiB), cancel-safe
-  (the in-flight read stays in the `Tty`); `Closed` at EOF; no escapes written.
+  (the in-flight read stays in it); `Closed` at EOF; no escapes written.
 * **`RealFs::write_atomic`** creates missing parent dirs (fresh state dir), then
   temp file `.<name>.<pid>.<n>.tmp` + `sync_all` + rename.
 

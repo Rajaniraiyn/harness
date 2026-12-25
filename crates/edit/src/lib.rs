@@ -44,7 +44,7 @@ mod undo;
 mod verify;
 
 pub use buffer::{
-    Buffer, Token, Unchanged, line_end, line_start, next_word, prev_word, row_ranges,
+    Buffer, Motion, Token, Unchanged, line_end, line_start, next_word, prev_word, row_ranges,
     shell_continuation,
 };
 pub use editor::{BufferRows, Editor, Outcome, Rows, SuggestKey};

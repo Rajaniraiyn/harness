@@ -7,7 +7,6 @@
 
 use alloc::borrow::ToOwned as _;
 use alloc::string::String;
-use alloc::string::ToString as _;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -54,12 +53,44 @@ impl Token {
     }
 }
 
-/// One recorded text replacement (for undo): `removed` at `at` became `inserted`.
+/// What is not the rest of the text, on one side of a change.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Splice {
+pub(crate) struct Side {
+    /// What the change replaces, or replaces it with.
+    pub(crate) text: String,
+    /// All of them.
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) cursor: usize,
+}
+
+/// The latest change, for undo: `was.text` at `at` became `inserted`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
     pub(crate) at: usize,
-    pub(crate) removed: String,
+    pub(crate) was: Side,
     pub(crate) inserted: String,
+}
+
+/// Where the cursor goes, or how far from it a deletion reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "a keymap may name any")]
+pub enum Motion {
+    /// One grapheme (or token) left.
+    Left,
+    /// One right.
+    Right,
+    /// To the start of the previous word.
+    WordLeft,
+    /// To the end of the next word.
+    WordRight,
+    /// To the start of the row.
+    LineStart,
+    /// To the end of the row.
+    LineEnd,
+    /// To the start of the buffer.
+    BufStart,
+    /// To the end of the buffer.
+    BufEnd,
 }
 
 /// Editable (multi-line) text plus cursor and atomic tokens.
@@ -75,8 +106,8 @@ pub struct Buffer {
     rev: u64,
     /// Sorted, disjoint.
     tokens: Vec<Token>,
-    /// Splices since the last [`Buffer::take_journal`], when recording.
-    journal: Option<Vec<Splice>>,
+    /// The change since the last [`Buffer::take_change`].
+    change: Option<Change>,
 }
 
 fn has_cr(s: &str) -> bool {
@@ -279,10 +310,6 @@ impl Buffer {
         self.is_boundary(pos) && self.inside(pos).is_none()
     }
 
-    fn snap_start(&self, pos: usize) -> usize {
-        self.inside(pos).map_or(pos, |t| t.range.start)
-    }
-
     fn snap_end(&self, pos: usize) -> usize {
         self.inside(pos).map_or(pos, |t| t.range.end)
     }
@@ -314,15 +341,14 @@ impl Buffer {
     }
 
     /// Move the cursor to `pos` (clamped to a grapheme boundary), outside
-    /// any token: to the nearer edge (ties to the start). Returns whether it moved.
-    pub fn set_cursor(&mut self, pos: usize) -> bool {
+    /// any token: to the nearer edge (ties to the start).
+    pub fn set_cursor(&mut self, pos: usize) {
         let pos = seg::grapheme_start(&self.text, pos.min(self.text.len()));
-        let to = match self.inside(pos) {
+        self.cursor = match self.inside(pos) {
             Some(t) if pos - t.range.start > t.range.end - pos => t.range.end,
             Some(t) => t.range.start,
             None => pos,
         };
-        core::mem::replace(&mut self.cursor, to) != to
     }
 
     /// Paint `range` as `label`. Refused (returns false) unless non-empty,
@@ -337,6 +363,7 @@ impl Buffer {
         if !ok {
             return false;
         }
+        self.note(range.start..range.start, "");
         self.touch(range.clone());
         self.bump();
         let at = self.tokens.partition_point(|t| t.range.start < range.start);
@@ -344,6 +371,23 @@ impl Buffer {
         // The cursor may now be strictly inside it.
         self.cursor = self.snap_end(self.cursor);
         true
+    }
+
+    /// Before `range` becomes `with`, or the tokens change next to it: keep
+    /// what undoes that. (Of one operation only the first is noted, as a
+    /// token is made of what was just inserted.)
+    fn note(&mut self, range: Range<usize>, with: &str) {
+        if self.change.is_none() {
+            self.change = Some(Change {
+                at: range.start,
+                was: Side {
+                    text: self.text[range].to_owned(),
+                    tokens: self.tokens.clone(),
+                    cursor: self.cursor,
+                },
+                inserted: with.to_owned(),
+            });
+        }
     }
 
     /// Replace `range` with `with`. The cursor lands after `with` (moved on
@@ -355,15 +399,9 @@ impl Buffer {
             self.cursor = self.snap_end(seg::grapheme_end(&self.text, end));
             return;
         }
+        self.note(range.clone(), &with);
         self.touch(range.clone());
         self.bump();
-        if let Some(j) = &mut self.journal {
-            j.push(Splice {
-                at: range.start,
-                removed: self.text[range.clone()].to_owned(),
-                inserted: with.to_string(),
-            });
-        }
         let grow = with.len();
         self.tokens
             .retain_mut(|t| match shift_range(&t.range, &range, grow) {
@@ -418,6 +456,7 @@ impl Buffer {
             && tokens == self.tokens
         {
             self.rev = rev;
+            self.change = None;
         }
         true
     }
@@ -428,118 +467,61 @@ impl Buffer {
         self.cursor = self.text.len();
     }
 
-    /// Move the text out, leaving an empty buffer (a new line starts).
-    pub fn take(&mut self) -> String {
-        if !self.text.is_empty() || !self.tokens.is_empty() {
-            self.bump();
+    /// Empty again (a new line starts).
+    pub fn clear(&mut self) {
+        let changed = !self.text.is_empty() || !self.tokens.is_empty();
+        *self = Self {
+            rev: self.rev + u64::from(changed),
+            ..Self::default()
+        };
+    }
+
+    /// Where `motion` ends: outside of any token.
+    fn target(&self, motion: Motion) -> usize {
+        let (s, at) = (&*self.text, self.cursor);
+        let to = match motion {
+            Motion::Left => seg::prev_boundary(s, at),
+            Motion::Right => seg::next_boundary(s, at),
+            Motion::WordLeft => prev_word(s, at),
+            Motion::WordRight => next_word(s, at),
+            Motion::LineStart => line_start(s, at),
+            Motion::LineEnd => line_end(s, at),
+            Motion::BufStart => 0,
+            Motion::BufEnd => s.len(),
+        };
+        match self.inside(to) {
+            Some(t) if to < at => t.range.start,
+            Some(t) => t.range.end,
+            None => to,
         }
-        self.cursor = 0;
-        self.tokens.clear();
-        self.unchanged = Unchanged::NONE;
-        if let Some(j) = &mut self.journal {
-            j.clear();
-        }
-        core::mem::take(&mut self.text)
     }
 
-    fn move_to(&mut self, to: usize) -> bool {
-        core::mem::replace(&mut self.cursor, to) != to
+    /// Move the cursor.
+    pub fn go(&mut self, motion: Motion) {
+        self.cursor = self.target(motion);
     }
 
-    /// One grapheme (or token) left. Returns whether the cursor moved.
-    pub fn move_left(&mut self) -> bool {
-        let to = self.snap_start(seg::prev_boundary(&self.text, self.cursor));
-        self.move_to(to)
-    }
-
-    /// One grapheme (or token) right.
-    pub fn move_right(&mut self) -> bool {
-        let to = self.snap_end(seg::next_boundary(&self.text, self.cursor));
-        self.move_to(to)
-    }
-
-    /// To the start of the previous word.
-    pub fn move_word_left(&mut self) -> bool {
-        let to = self.snap_start(prev_word(&self.text, self.cursor));
-        self.move_to(to)
-    }
-
-    /// To the end of the next word.
-    pub fn move_word_right(&mut self) -> bool {
-        let to = self.snap_end(next_word(&self.text, self.cursor));
-        self.move_to(to)
-    }
-
-    /// To the start of the current row.
-    pub fn move_line_start(&mut self) -> bool {
-        self.move_to(line_start(&self.text, self.cursor))
-    }
-
-    /// To the end of the current row.
-    pub fn move_line_end(&mut self) -> bool {
-        self.move_to(line_end(&self.text, self.cursor))
-    }
-
-    /// To the start of the buffer.
-    pub fn move_buf_start(&mut self) -> bool {
-        self.move_to(0)
-    }
-
-    /// To the end of the buffer.
-    pub fn move_buf_end(&mut self) -> bool {
-        self.move_to(self.text.len())
-    }
-
-    /// Remove `start..end`; the removed text, or `None` when empty.
-    fn delete(&mut self, start: usize, end: usize) -> Option<String> {
-        if start >= end {
-            return None;
-        }
-        let removed = self.text[start..end].to_owned();
-        self.splice(start..end, "");
-        Some(removed)
+    /// Delete from the cursor to where `motion` ends (a token there goes as a
+    /// whole); the removed text, if there is any.
+    pub fn delete(&mut self, motion: Motion) -> Option<String> {
+        let to = self.target(motion);
+        let range = to.min(self.cursor)..to.max(self.cursor);
+        let removed = self.text[range.clone()].to_owned();
+        self.splice(range, "");
+        (!removed.is_empty()).then_some(removed)
     }
 
     /// Backspace. Right after a token it removes only the token (the text
-    /// stays and becomes editable); else the previous grapheme. Returns
-    /// whether anything changed.
-    pub fn delete_left(&mut self) -> bool {
-        if let Some(i) = self.token_ending_at(self.cursor) {
-            let t = self.tokens.remove(i);
-            self.touch(t.range);
-            self.bump();
-            return true;
-        }
-        let start = seg::prev_boundary(&self.text, self.cursor);
-        self.delete(start, self.cursor).is_some()
-    }
-
-    /// Delete forward; a token at the cursor goes as a whole.
-    pub fn delete_right(&mut self) -> bool {
-        let end = self.snap_end(seg::next_boundary(&self.text, self.cursor));
-        self.delete(self.cursor, end).is_some()
-    }
-
-    /// Delete back to the start of the previous word; the removed text.
-    pub fn delete_word_left(&mut self) -> Option<String> {
-        let start = self.snap_start(prev_word(&self.text, self.cursor));
-        self.delete(start, self.cursor)
-    }
-
-    /// Delete forward to the end of the next word; the removed text.
-    pub fn delete_word_right(&mut self) -> Option<String> {
-        let end = self.snap_end(next_word(&self.text, self.cursor));
-        self.delete(self.cursor, end)
-    }
-
-    /// Delete back to the start of the row; the removed text.
-    pub fn delete_to_line_start(&mut self) -> Option<String> {
-        self.delete(line_start(&self.text, self.cursor), self.cursor)
-    }
-
-    /// Delete forward to the end of the row; the removed text.
-    pub fn delete_to_line_end(&mut self) -> Option<String> {
-        self.delete(self.cursor, line_end(&self.text, self.cursor))
+    /// stays and becomes editable); else the previous grapheme.
+    pub fn delete_left(&mut self) {
+        let Some(i) = self.token_ending_at(self.cursor) else {
+            self.delete(Motion::Left);
+            return;
+        };
+        self.note(self.cursor..self.cursor, "");
+        let t = self.tokens.remove(i);
+        self.touch(t.range);
+        self.bump();
     }
 
     /// Emacs `transpose-chars` on graphemes: swap the grapheme before the
@@ -548,28 +530,20 @@ impl Buffer {
     /// with fewer than two graphemes, or when a token is involved.
     pub fn transpose(&mut self) -> bool {
         let (c, len) = (self.cursor, self.text.len());
-        if c == 0 {
+        let end = c == len || self.text.as_bytes()[c] == b'\n';
+        let (mid, b) = if end {
+            (seg::prev_boundary(&self.text, c), c)
+        } else {
+            (c, seg::next_boundary(&self.text, c))
+        };
+        if mid == 0 {
             return false;
         }
-        let (a, mid, b) = if c == len || self.text.as_bytes()[c] == b'\n' {
-            let mid = seg::prev_boundary(&self.text, c);
-            if mid == 0 {
-                return false;
-            }
-            (seg::prev_boundary(&self.text, mid), mid, c)
-        } else {
-            (
-                seg::prev_boundary(&self.text, c),
-                c,
-                seg::next_boundary(&self.text, c),
-            )
-        };
+        let a = seg::prev_boundary(&self.text, mid);
         if self.overlaps(&(a..b)) {
             return false;
         }
-        let mut swapped = String::with_capacity(b - a);
-        swapped.push_str(&self.text[mid..b]);
-        swapped.push_str(&self.text[a..mid]);
+        let swapped = [&self.text[mid..b], &self.text[a..mid]].concat();
         self.splice(a..b, &swapped);
         true
     }
@@ -586,55 +560,20 @@ impl Buffer {
 
     // ── undo support ───────────────────────────────────────────────────────
 
-    /// Start (or stop) recording splices for undo.
-    pub(crate) fn set_journal(&mut self, on: bool) {
-        self.journal = on.then(Vec::new);
+    /// The change since the last call. One operation makes one at most.
+    pub(crate) fn take_change(&mut self) -> Option<Change> {
+        self.change.take()
     }
 
-    /// Splices since the last call (empty when not recording).
-    pub(crate) fn take_journal(&mut self) -> Vec<Splice> {
-        self.journal.as_mut().map_or_default(core::mem::take)
-    }
-
-    /// No recorded splices are waiting.
-    pub(crate) fn journal_is_empty(&self) -> bool {
-        self.journal.as_ref().is_none_or(Vec::is_empty)
-    }
-
-    /// Replay `splices` backwards (undo) or forwards (redo), then set the
-    /// tokens (when `tokens` is given) and the cursor. The caller guarantees
-    /// the buffer is in the state the splices lead from.
-    pub(crate) fn rewind(
-        &mut self,
-        splices: &[Splice],
-        forward: bool,
-        tokens: Option<&[Token]>,
-        cursor: usize,
-    ) {
-        if tokens.is_some() {
-            self.touch_tokens();
-        }
-        let mut apply = |s: &Splice| {
-            let (old, new) = if forward {
-                (&s.removed, &s.inserted)
-            } else {
-                (&s.inserted, &s.removed)
-            };
-            let range = s.at..s.at + old.len();
-            self.touch(range.clone());
-            self.text.replace_range(range, new);
-        };
-        if forward {
-            splices.iter().for_each(&mut apply);
-        } else {
-            splices.iter().rev().for_each(&mut apply);
-        }
-        if let Some(t) = tokens {
-            self.tokens.clear();
-            self.tokens.extend_from_slice(t);
-            self.touch_tokens();
-        }
-        self.cursor = cursor.min(self.text.len());
+    /// Undo or redo: what differs at `at` is `from`, and becomes `to`.
+    pub(crate) fn turn(&mut self, at: usize, from: &Side, to: &Side) {
+        self.touch_tokens();
+        let range = at..at + from.text.len();
+        self.touch(range.clone());
+        self.text.replace_range(range, &to.text);
+        self.tokens.clone_from(&to.tokens);
+        self.touch_tokens();
+        self.cursor = to.cursor;
         self.bump();
     }
 
@@ -683,11 +622,6 @@ impl Buffer {
                 "token {r:?} spans a line break"
             );
             prev_end = r.end;
-        }
-        if let Some(j) = &self.journal {
-            for s in j {
-                ck!(!has_cr(&s.inserted), "journal holds \\r");
-            }
         }
     }
 }

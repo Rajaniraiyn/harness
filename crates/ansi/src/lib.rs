@@ -44,17 +44,11 @@ pub enum Mode {
     Win32Input = 9001,
 }
 
-/// A color.
+/// One of the terminal's own 16 colors (`0..=7` normal, `8..=15` bright): the
+/// user chose them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Color {
-    /// The 16 palette colors (`0..=7` normal, `8..=15` bright).
-    Ansi(u8),
-    /// The 256-color palette.
-    Indexed(u8),
-    /// Truecolor.
-    Rgb(u8, u8, u8),
-}
+#[expect(clippy::exhaustive_structs, reason = "a number")]
+pub struct Color(pub u8);
 
 /// A text attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,12 +64,8 @@ pub enum Sgr {
     Italic,
     /// Underlined.
     Underline,
-    /// Foreground and background swapped.
-    Reverse,
     /// Foreground.
     Fg(Color),
-    /// Background.
-    Bg(Color),
 }
 
 /// A shell integration mark (OSC 133): terminals jump between prompts and
@@ -135,14 +125,10 @@ pub enum Seq<'a> {
     PushKeys(u8),
     /// Pop the kitty keyboard stack.
     PopKeys,
-    /// Ask for the kitty keyboard flags.
-    AskKeys,
     /// xterm's modifyOtherKeys level.
     OtherKeys(u8),
     /// Ask what the terminal is (DA1); every one answers.
     AskDevice,
-    /// Ask where the cursor is.
-    AskCursor,
     /// A shell integration mark.
     Mark(Mark),
 }
@@ -226,10 +212,8 @@ impl Buf {
             Seq::Style(attributes) => self.style(attributes),
             Seq::PushKeys(flags) => self.csi(b">", flags as usize, b"u"),
             Seq::PopKeys => self.text(b"\x1b[<u"),
-            Seq::AskKeys => self.text(b"\x1b[?u"),
             Seq::OtherKeys(level) => self.csi(b">4;", level as usize, b"m"),
             Seq::AskDevice => self.text(b"\x1b[c"),
-            Seq::AskCursor => self.text(b"\x1b[6n"),
             Seq::Mark(mark) => self.mark(mark),
         }
     }
@@ -261,9 +245,8 @@ impl Buf {
                 Sgr::Dim => self.text(b"2"),
                 Sgr::Italic => self.text(b"3"),
                 Sgr::Underline => self.text(b"4"),
-                Sgr::Reverse => self.text(b"7"),
-                Sgr::Fg(color) => self.color(color, 0),
-                Sgr::Bg(color) => self.color(color, 10),
+                Sgr::Fg(Color(n @ 0..8)) => self.num(30 + n as usize),
+                Sgr::Fg(Color(n)) => self.num(90 + (n % 8) as usize),
             }
             if !more.is_empty() {
                 self.text(b";");
@@ -271,28 +254,6 @@ impl Buf {
             rest = more;
         }
         self.text(b"m");
-    }
-
-    /// `ground` is what a background's codes are ahead of a foreground's.
-    const fn color(&mut self, color: Color, ground: usize) {
-        match color {
-            Color::Ansi(n @ 0..8) => self.num(30 + ground + n as usize),
-            Color::Ansi(n @ 8..16) => self.num(90 - 8 + ground + n as usize),
-            Color::Ansi(n) | Color::Indexed(n) => {
-                self.num(38 + ground);
-                self.text(b";5;");
-                self.num(n as usize);
-            }
-            Color::Rgb(r, g, b) => {
-                self.num(38 + ground);
-                self.text(b";2;");
-                self.num(r as usize);
-                self.text(b";");
-                self.num(g as usize);
-                self.text(b";");
-                self.num(b as usize);
-            }
-        }
     }
 
     /// `CSI <lead> <n> <end>`.
@@ -339,14 +300,7 @@ mod tests {
     /// Against the bytes the standards name, spelled out once, here.
     #[test]
     fn sequences() {
-        let style = [
-            Sgr::Reset,
-            Sgr::Bold,
-            Sgr::Dim,
-            Sgr::Italic,
-            Sgr::Underline,
-            Sgr::Reverse,
-        ];
+        let style = [Sgr::Reset, Sgr::Bold, Sgr::Dim, Sgr::Italic, Sgr::Underline];
         for (seq, bytes) in [
             (Seq::NewLine, "\r\n"),
             (Seq::Return, "\r"),
@@ -364,11 +318,9 @@ mod tests {
             (Seq::AskMode(Mode::Win32Input), "\x1b[?9001$p"),
             (Seq::PushKeys(1), "\x1b[>1u"),
             (Seq::PopKeys, "\x1b[<u"),
-            (Seq::AskKeys, "\x1b[?u"),
             (Seq::OtherKeys(2), "\x1b[>4;2m"),
             (Seq::AskDevice, "\x1b[c"),
-            (Seq::AskCursor, "\x1b[6n"),
-            (Seq::Style(&style), "\x1b[0;1;2;3;4;7m"),
+            (Seq::Style(&style), "\x1b[0;1;2;3;4m"),
             (Seq::Style(&[]), "\x1b[m"),
             (Seq::Mark(Mark::Prompt), "\x1b]133;A;cl=line\x07"),
             (Seq::Mark(Mark::PromptRows), "\x1b]133;A;cl=w\x07"),
@@ -388,33 +340,21 @@ mod tests {
 
     #[test]
     fn colors() {
-        for (color, fg, bg) in [
-            (Color::Ansi(0), "30", "40"),
-            (Color::Ansi(7), "37", "47"),
-            (Color::Ansi(8), "90", "100"),
-            (Color::Ansi(15), "97", "107"),
-            (Color::Ansi(16), "38;5;16", "48;5;16"),
-            (Color::Indexed(3), "38;5;3", "48;5;3"),
-            (Color::Rgb(1, 22, 255), "38;2;1;22;255", "48;2;1;22;255"),
-        ] {
-            let both = alloc::format!("\x1b[{fg};{bg}m");
-            let got = wrote(Seq::Style(&[Sgr::Fg(color), Sgr::Bg(color)]));
-            assert_eq!(got, both.as_bytes());
+        for (n, code) in [(0, 30), (7, 37), (8, 90), (15, 97)] {
+            let got = wrote(Seq::Style(&[Sgr::Fg(Color(n))]));
+            assert_eq!(got, alloc::format!("\x1b[{code}m").as_bytes());
         }
     }
 
     #[test]
     fn the_longest_have_room() {
-        let white = Color::Rgb(255, 255, 255);
         let all = [
             Sgr::Reset,
             Sgr::Bold,
             Sgr::Dim,
             Sgr::Italic,
             Sgr::Underline,
-            Sgr::Reverse,
-            Sgr::Fg(white),
-            Sgr::Bg(white),
+            Sgr::Fg(Color(15)),
         ];
         assert!(wrote(Seq::Style(&all)).len() < super::ROOM);
         assert_eq!(wrote(Seq::Up(usize::MAX)).len(), 23);
@@ -424,7 +364,7 @@ mod tests {
     fn joined_while_compiling() {
         const JOINED: &[u8] = seq![
             Seq::Set(Mode::Paste),
-            Seq::Style(&[Sgr::Bold, Sgr::Fg(Color::Ansi(6))]),
+            Seq::Style(&[Sgr::Bold, Sgr::Fg(Color(6))]),
         ];
         assert_eq!(JOINED, b"\x1b[?2004h\x1b[1;36m");
     }

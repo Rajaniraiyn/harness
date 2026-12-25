@@ -101,21 +101,6 @@ fn expire_waits_for_its_own_deadline() {
 }
 
 #[test]
-fn spare_and_commit() {
-    let mut d = Decoder::new();
-    let buf = d.spare(16);
-    buf[..3].copy_from_slice(b"ab\x1b");
-    d.commit(3);
-    assert_eq!(d.buffered(), 3);
-    assert_eq!(d.next(T0), Step::Input(c('a')));
-    assert_eq!(d.next(T0), Step::Input(c('b')));
-    // An uncommitted spare is discarded, never decoded.
-    let _ = d.spare(8);
-    assert!(matches!(d.next(T0), Step::NeedMore { deadline: Some(_) }));
-    d.check();
-}
-
-#[test]
 fn compacts_consumed_bytes() {
     let mut d = Decoder::new();
     for _ in 0..if cfg!(miri) { 500 } else { 10_000 } {

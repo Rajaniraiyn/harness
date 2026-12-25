@@ -7,7 +7,7 @@ use std::future::Future as _;
 use std::io::{self, Read, Write};
 use std::task::{Context, Poll};
 
-use os::TermEvent;
+use os::{TermEvent, Terminal};
 
 /// One blocking read's size.
 const CHUNK: usize = 64 << 10;
@@ -53,10 +53,16 @@ impl Piped {
             out,
         }
     }
+}
+
+impl Terminal for Piped {
+    fn is_interactive(&self) -> bool {
+        false
+    }
 
     /// Cancel-safe: a read in flight stays in `self` and is picked up by the
     /// next poll.
-    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
         loop {
             match std::mem::replace(&mut self.state, State::Closed) {
                 State::Closed => return Poll::Ready(Ok(TermEvent::Closed)),
@@ -97,7 +103,7 @@ impl Piped {
         }
     }
 
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.out.write_all(bytes)?;
         self.out.flush()
     }
