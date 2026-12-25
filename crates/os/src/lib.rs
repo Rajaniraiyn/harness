@@ -67,24 +67,32 @@ pub struct Modes {
     pub restore: &'static [u8],
 }
 
-/// The interactive terminal (or console).
+/// The terminal (or console), or what stdin and stdout are instead: that has
+/// no size and no modes.
 ///
 /// Poll-style so it is object-safe without boxing per event.
 pub trait Terminal: Send {
     /// stdin and stdout are both a terminal.
     fn is_interactive(&self) -> bool;
     /// The current window size (0×0 if unknown, e.g. piped).
-    fn size(&self) -> Size;
+    fn size(&self) -> Size {
+        Size::FALLBACK
+    }
     /// Enter raw mode and write `modes.enable`. Idempotent.
     ///
     /// # Errors
     /// The OS refused the mode change, or another editor holds the terminal.
-    fn enter_raw(&mut self, modes: Modes) -> io::Result<()>;
+    fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
+        let _ = modes;
+        Ok(())
+    }
     /// Write `restore` and return to cooked mode. Idempotent.
     ///
     /// # Errors
     /// The OS refused the mode change.
-    fn leave_raw(&mut self) -> io::Result<()>;
+    fn leave_raw(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Wait for the next event. Cancel-safe: no bytes are lost if the caller
     /// stops polling.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>>;

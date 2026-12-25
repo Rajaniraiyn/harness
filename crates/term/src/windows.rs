@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use os::{Modes, Size, TermEvent};
+use os::{Modes, Size, TermEvent, Terminal};
 use vt::Input;
 use vt::win32::{KeyRecord, Records, coalesce_paste, wants_more};
 use windows_sys::Win32::Foundation::{
@@ -55,6 +55,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::core::BOOL;
 
 use crate::lease::{Lease, Op, Slot};
+use crate::piped::Piped;
 use crate::probe;
 
 /// How long the probe waits for the host's replies.
@@ -316,61 +317,61 @@ impl std::fmt::Debug for Console {
     }
 }
 
-/// The console behind the standard handles, or the piped fallback.
-pub(crate) fn open_std() -> io::Result<crate::Inner> {
+/// stdin/stdout: the console if both are one, else the non-interactive
+/// fallback.
+///
+/// # Errors
+/// Another session holds the console, or it refuses its own mode.
+pub fn open() -> io::Result<Box<dyn Terminal>> {
     // SAFETY: a filter that is safe from any thread.
     unsafe { SetUnhandledExceptionFilter(Some(on_fault)) };
-    let piped = || {
-        crate::Inner::Piped(crate::piped::Piped::new(
-            std::io::stdin(),
-            std::io::stdout(),
-        ))
-    };
-    let (Some(hin), Some(hout)) = (
-        Handle::std(STD_INPUT_HANDLE),
-        Handle::std(STD_OUTPUT_HANDLE),
-    ) else {
-        return Ok(piped());
-    };
-    let (Some(_), Some(out_mode)) = (hin.mode(), hout.mode()) else {
-        return Ok(piped());
-    };
-    // Probe VT output once, under the lease (a raw session elsewhere must not
-    // lose its modes; while one is raw, VT output is on already).
-    if out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
-        if SHARED.lease.apply(Op::Claim).is_none() {
-            return Err(busy());
-        }
-        let probed = hout.set_mode(vt_out(out_mode));
-        let back = hout.set_mode(out_mode);
-        SHARED.lease.release();
-        if probed.is_err() {
-            // Pre-Windows 10 console: no VT output, so no editor.
-            return Ok(piped());
-        }
-        back?;
-    }
-    Ok(crate::Inner::Console(Console {
-        hin,
-        hout,
-        raw: false,
-        vt: false,
-        probe: Probe::Unknown,
-        records: Records::new(),
-        queue: VecDeque::new(),
-        wide: Vec::new(),
-        size: Size::FALLBACK,
-        whole: false,
-        sized: None,
-    }))
+    Ok(match Console::open()? {
+        Some(console) => Box::new(console),
+        None => Box::new(Piped::new(std::io::stdin(), std::io::stdout())),
+    })
 }
 
 impl Console {
-    pub(crate) fn size(&self) -> Size {
-        match self.sized {
-            Some(at) if rt::now() < at + FRESH => self.size,
-            _ => self.ask_size().0,
+    /// The one behind the standard handles, if they are one that can show an
+    /// editor.
+    fn open() -> io::Result<Option<Self>> {
+        let (Some(hin), Some(hout)) = (
+            Handle::std(STD_INPUT_HANDLE),
+            Handle::std(STD_OUTPUT_HANDLE),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(_), Some(out_mode)) = (hin.mode(), hout.mode()) else {
+            return Ok(None);
+        };
+        // Probe VT output once, under the lease (a raw session elsewhere must not
+        // lose its modes; while one is raw, VT output is on already).
+        if out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+            if SHARED.lease.apply(Op::Claim).is_none() {
+                return Err(busy());
+            }
+            let probed = hout.set_mode(vt_out(out_mode));
+            let back = hout.set_mode(out_mode);
+            SHARED.lease.release();
+            if probed.is_err() {
+                // Pre-Windows 10 console: no VT output, so no editor.
+                return Ok(None);
+            }
+            back?;
         }
+        Ok(Some(Self {
+            hin,
+            hout,
+            raw: false,
+            vt: false,
+            probe: Probe::Unknown,
+            records: Records::new(),
+            queue: VecDeque::new(),
+            wide: Vec::new(),
+            size: Size::FALLBACK,
+            whole: false,
+            sized: None,
+        }))
     }
 
     /// Columns = buffer width (where the console wraps), rows = window
@@ -386,39 +387,6 @@ impl Console {
         let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
         let size = Size::new(info.dwSize.X as u16, u16::try_from(rows).unwrap_or(0));
         (size, rows == i32::from(info.dwSize.Y))
-    }
-
-    pub(crate) fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
-        if self.raw {
-            return Ok(());
-        }
-        if SHARED.lease.apply(Op::Claim).is_none() {
-            return Err(busy());
-        }
-        // Modes read while we own the console: never another session's raw modes.
-        let (Some(in_mode), Some(out_mode)) = (self.hin.mode(), self.hout.mode()) else {
-            let e = io::Error::last_os_error();
-            SHARED.lease.release();
-            return Err(e);
-        };
-        SHARED.in_h.store(self.hin.0, Ordering::Release);
-        SHARED.out_h.store(self.hout.0, Ordering::Release);
-        SHARED.in_mode.store(in_mode, Ordering::Release);
-        SHARED.out_mode.store(out_mode, Ordering::Release);
-        let restore: Vec<u16> = String::from_utf8_lossy(modes.restore)
-            .encode_utf16()
-            .collect();
-        // SAFETY: we hold `CLAIMED`: no restore reads the slot until `RAW`.
-        unsafe { SHARED.restore.set(restore) };
-        install_handlers();
-        let _ = SHARED.lease.apply(Op::Publish);
-        self.raw = true;
-        (self.size, self.whole) = self.ask_size();
-        let r = self.apply(in_mode, out_mode, modes.enable);
-        if r.is_err() {
-            let _ = self.leave_raw();
-        }
-        r
     }
 
     fn apply(&mut self, in_mode: u32, out_mode: u32, enable: &[u8]) -> io::Result<()> {
@@ -442,20 +410,6 @@ impl Console {
             self.write(vt::modes::PROBE_WIN32_INPUT)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn leave_raw(&mut self) -> io::Result<()> {
-        if !self.raw {
-            return Ok(());
-        }
-        self.raw = false;
-        // An unanswered probe is asked again next session.
-        if matches!(self.probe, Probe::Probing { .. }) {
-            self.probe = Probe::Unknown;
-        }
-        let r = restore();
-        SHARED.lease.release();
-        r
     }
 
     /// The host cannot serialize records: plain records for good. Bytes
@@ -482,28 +436,6 @@ impl Console {
         }
         if !inputs.is_empty() {
             self.queue.push_back(TermEvent::Inputs(inputs));
-        }
-    }
-
-    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
-        loop {
-            if let Some(ev) = self.queue.pop_front() {
-                return Poll::Ready(Ok(ev));
-            }
-            if let Probe::Probing { bytes, deadline } = &mut self.probe
-                && std::pin::Pin::new(deadline).poll(cx).is_ready()
-            {
-                let bytes = std::mem::take(bytes);
-                self.records_only(&bytes);
-                continue;
-            }
-            // SAFETY: the standard input handle stays open for the process.
-            let hin = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
-            ready!(rt::windows::poll_signaled(hin, cx));
-            // (Of key-ups and focus records nothing comes.)
-            if let Err(e) = self.fill() {
-                return Poll::Ready(Err(e));
-            }
         }
     }
 
@@ -607,8 +539,90 @@ impl Console {
             self.records_only(&seen);
         }
     }
+}
 
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+impl Terminal for Console {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+
+    fn size(&self) -> Size {
+        match self.sized {
+            Some(at) if rt::now() < at + FRESH => self.size,
+            _ => self.ask_size().0,
+        }
+    }
+
+    fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
+        if self.raw {
+            return Ok(());
+        }
+        if SHARED.lease.apply(Op::Claim).is_none() {
+            return Err(busy());
+        }
+        // Modes read while we own the console: never another session's raw modes.
+        let (Some(in_mode), Some(out_mode)) = (self.hin.mode(), self.hout.mode()) else {
+            let e = io::Error::last_os_error();
+            SHARED.lease.release();
+            return Err(e);
+        };
+        SHARED.in_h.store(self.hin.0, Ordering::Release);
+        SHARED.out_h.store(self.hout.0, Ordering::Release);
+        SHARED.in_mode.store(in_mode, Ordering::Release);
+        SHARED.out_mode.store(out_mode, Ordering::Release);
+        let restore: Vec<u16> = String::from_utf8_lossy(modes.restore)
+            .encode_utf16()
+            .collect();
+        // SAFETY: we hold `CLAIMED`: no restore reads the slot until `RAW`.
+        unsafe { SHARED.restore.set(restore) };
+        install_handlers();
+        let _ = SHARED.lease.apply(Op::Publish);
+        self.raw = true;
+        (self.size, self.whole) = self.ask_size();
+        let r = self.apply(in_mode, out_mode, modes.enable);
+        if r.is_err() {
+            let _ = self.leave_raw();
+        }
+        r
+    }
+
+    fn leave_raw(&mut self) -> io::Result<()> {
+        if !self.raw {
+            return Ok(());
+        }
+        self.raw = false;
+        // An unanswered probe is asked again next session.
+        if matches!(self.probe, Probe::Probing { .. }) {
+            self.probe = Probe::Unknown;
+        }
+        let r = restore();
+        SHARED.lease.release();
+        r
+    }
+
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
+        loop {
+            if let Some(ev) = self.queue.pop_front() {
+                return Poll::Ready(Ok(ev));
+            }
+            if let Probe::Probing { bytes, deadline } = &mut self.probe
+                && std::pin::Pin::new(deadline).poll(cx).is_ready()
+            {
+                let bytes = std::mem::take(bytes);
+                self.records_only(&bytes);
+                continue;
+            }
+            // SAFETY: the standard input handle stays open for the process.
+            let hin = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
+            ready!(rt::windows::poll_signaled(hin, cx));
+            // (Of key-ups and focus records nothing comes.)
+            if let Err(e) = self.fill() {
+                return Poll::Ready(Err(e));
+            }
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.wide.clear();
         self.wide
             .extend(String::from_utf8_lossy(bytes).encode_utf16());
@@ -632,7 +646,7 @@ mod tests {
     #[test]
     #[ignore = "crashes"]
     fn crash_child() {
-        let _ = super::open_std();
+        let _ = super::open();
         crate::trap();
     }
 

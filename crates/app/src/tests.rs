@@ -441,6 +441,18 @@ fn an_unknown_size_is_80_by_24() {
 }
 
 #[test]
+fn up_keeps_to_its_column_across_a_shorter_row() {
+    let term = ScriptTerm::new(60, 12)
+        .bytes(5 * MS, b"abcdef\nx\nabcdef")
+        .bytes(5 * MS, b"\x1b[A")
+        .bytes(5 * MS, b"\x1b[A")
+        .bytes(5 * MS, b"Z\r")
+        .bytes(Duration::from_secs(1), b"\x04");
+    let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config());
+    assert!(r.has("\u{203a} abcdefZ"), "{:?}", r.lines());
+}
+
+#[test]
 fn history_is_recalled_from_the_state_dir() {
     let fs = Arc::new(MemFs::new());
     let mut h = edit::History::new();
