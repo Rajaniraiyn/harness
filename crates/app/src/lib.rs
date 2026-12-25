@@ -21,7 +21,6 @@
 #![forbid(unsafe_code)]
 
 mod core;
-mod look;
 mod picker;
 mod piped;
 mod session;

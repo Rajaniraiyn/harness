@@ -409,7 +409,7 @@ fn a_reply_streams_above_the_prompt() {
         let r = session(seed, term, Arc::clone(&fs), &Arc::default(), config());
         assert_eq!(r.status, 0);
         let banner = r.line_index("harness \u{b7} anthropic/claude-opus-5-6");
-        let input = r.line_index("\u{203a} hello big world");
+        let input = r.line_index("> hello big world");
         let reply = r
             .lines()
             .iter()
@@ -437,7 +437,7 @@ fn an_unknown_size_is_80_by_24() {
         .bytes(Duration::from_secs(1), b"\x04");
     let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert_eq!(r.status, 0);
-    assert!(r.has("\u{203a} hi there"), "{:?}", r.lines());
+    assert!(r.has("> hi there"), "{:?}", r.lines());
 }
 
 #[test]
@@ -449,7 +449,7 @@ fn up_keeps_to_its_column_across_a_shorter_row() {
         .bytes(5 * MS, b"Z\r")
         .bytes(Duration::from_secs(1), b"\x04");
     let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config());
-    assert!(r.has("\u{203a} abcdefZ"), "{:?}", r.lines());
+    assert!(r.has("> abcdefZ"), "{:?}", r.lines());
 }
 
 #[test]
@@ -478,13 +478,13 @@ fn first_message_and_typing_during_the_reply() {
         .bytes(Duration::from_secs(2), b"\x04");
     let fs = Arc::new(MemFs::new());
     let r = saying(3, term, fs, &Arc::default(), config(), Some(long));
-    let echo = r.line_index(&format!("\u{203a} {long}"));
+    let echo = r.line_index(&format!("> {long}"));
     let reply = r.lines().iter().rposition(|l| l == long).expect("reply");
     assert!(echo < reply);
     // What was typed while streaming is still in the input (Ctrl+D on a
     // non-empty line deletes forward, it does not exit) — the session ended
     // at the close of input instead.
-    assert!(r.has("\u{203a} abc"), "{:?}", r.lines());
+    assert!(r.has("> abc"), "{:?}", r.lines());
 }
 
 #[test]
@@ -549,7 +549,7 @@ fn mention_attaches_a_file_token() {
             .bytes(Duration::from_secs(1), b"\x04");
         let r = session(seed, term, repo(), &Arc::default(), config());
         // The finished input shows the token label, the reply the full path.
-        assert!(r.has("\u{203a} see @main.rs"), "{:?}", r.lines());
+        assert!(r.has("> see @main.rs"), "{:?}", r.lines());
         assert!(
             r.lines().iter().any(|l| l == "see @src/main.rs"),
             "{:?}",
@@ -665,7 +665,7 @@ fn errors_are_shown_and_passing_ones_retried() {
         .typed(Duration::from_secs(2), "again\r")
         .bytes(Duration::from_secs(1), b"\x04");
     let r = session(9, term, Arc::default(), &server, config());
-    let busy = r.line_index("HTTP 529: busy; trying again in 0.5s");
+    let busy = r.line_index("HTTP 529: busy; trying again in 0.5 s");
     assert!(busy < r.line_index("made it"));
     assert!(r.has("error: HTTP 401: bad key"), "{:?}", r.lines());
 }
@@ -686,8 +686,7 @@ fn tools_run_and_the_model_goes_on() {
         assert_eq!(asked.len(), 2);
         let want = ["counted to 14", "nothing to count", "counted to 2"];
         assert_eq!(asked[1].1.results, want);
-        // One tool after the other, each cut to its start and its end. None
-        // took a second.
+        // One tool after the other, each cut to its start and its end.
         let lines = r.lines();
         let from = r.line_index("Let me count.");
         let to = r.line_index("Done.");
@@ -695,15 +694,19 @@ fn tools_run_and_the_model_goes_on() {
         let want = [
             "Let me count.",
             "",
-            "\u{2713} count {\"to\":14}",
+            "count {\"to\":14}",
             "  line 1",
             "  line 2",
-            "  \u{2026} 9 more lines",
+            "  line 3",
+            "  \u{2026} 8 more lines",
             "  line 12",
             "  line 13",
             "  line 14",
-            "\u{2717} count {}  nothing to count",
-            "\u{2713} count {\"to\":2}",
+            "",
+            "count {}",
+            "  nothing to count",
+            "",
+            "count {\"to\":2}",
             "  line 1",
             "  line 2",
             "",
@@ -722,7 +725,7 @@ fn a_cancelled_tool_leaves_a_conversation_that_goes_on() {
         .bytes(Duration::from_secs(2), b"\x04");
     let r = session(5, term, Arc::default(), &server, config());
     let cancelled = r.line_index("cancelled");
-    assert!(r.line_index("line 2") < cancelled && cancelled < r.line_index("Fine."));
+    assert!(r.line_index("line 3") < cancelled && cancelled < r.line_index("Fine."));
     let asked = server.asked.lock().unwrap();
     assert_eq!(asked[1].1.users, ["count", "stop"]);
 }
@@ -894,10 +897,10 @@ fn a_session_goes_on_from_disk() {
     let r = kept(&disk, 2, term, &server, config());
     assert!(r.showed("ago") && !r.has(&id), "{:?}", r.lines());
     for want in [
-        "\u{203a} count to two",
+        "> count to two",
         "count {",
         "two it is",
-        "\u{203a} and on",
+        "> and on",
         "no session nope",
     ] {
         assert!(r.has(want), "{want}: {:?}", r.lines());
@@ -946,13 +949,7 @@ fn a_fork_of_a_summary_goes_on_from_disk() {
         "{users:?}"
     );
     assert_eq!(users[1..], ["second", "third", "fourth"]);
-    for want in [
-        "\u{203a} first",
-        "one",
-        "compacted",
-        "\u{203a} second",
-        "\u{203a} third",
-    ] {
+    for want in ["> first", "one", "compacted", "> second", "> third"] {
         assert!(r.has(want), "{want}: {:?}", r.lines());
     }
 }
@@ -1025,7 +1022,7 @@ fn a_reply_goes_on_in_the_background() {
         assert!(has(&one, "still running in the background"), "{one:?}");
         assert!(!one.iter().any(|l| l == LONG), "it left before the end");
         assert!(has(&two, "another session is still here"), "{two:?}");
-        assert!(has(&two, &format!("\u{203a} {LONG}")), "{two:?}");
+        assert!(has(&two, &format!("> {LONG}")), "{two:?}");
         let whole = two.iter().filter(|l| *l == LONG).count();
         assert_eq!(whole, 1, "the whole reply, once: {two:?}");
         let asked = server.asked.lock().unwrap();
@@ -1054,7 +1051,7 @@ fn terminals_on_one_session_see_the_same() {
             let said = ["one two three", "four five six"];
             let at: Vec<_> = said
                 .iter()
-                .flat_map(|t| [at(&format!("\u{203a} {t}")), at(t)])
+                .flat_map(|t| [at(&format!("> {t}")), at(t)])
                 .collect();
             assert!(
                 at.iter().all(Option::is_some) && at.is_sorted(),
@@ -1203,7 +1200,7 @@ fn a_message_queued_during_a_reply_never_splits_it() {
         .iter()
         .position(|l| l == long)
         .expect("whole reply line");
-    let echoed = r.line_index("\u{203a} next");
+    let echoed = r.line_index("> next");
     assert!(reply < echoed, "{lines:?}");
     assert!(lines.iter().any(|l| l == "next"), "{lines:?}");
     assert!(!r.has("to edit what waits"), "{lines:?}");
@@ -1228,12 +1225,7 @@ fn messages_steer_a_running_turn() {
         let asked = server.asked.lock().unwrap();
         assert_eq!(asked.len(), 2, "no turn of its own");
         assert_eq!(asked[1].1.users, ["count", "only odd onesand slowly"]);
-        let at = [
-            "line 99",
-            "\u{203a} only odd ones",
-            "\u{203a} and slowly",
-            "Fine.",
-        ];
+        let at = ["line 99", "> only odd ones", "> and slowly", "Fine."];
         assert!(at.map(|l| r.line_index(l)).is_sorted(), "{:?}", r.lines());
         assert_eq!(r.lines().iter().filter(|l| l.contains("slowly")).count(), 1);
         assert!(!r.has("Esc to"));
@@ -1257,7 +1249,7 @@ fn up_takes_back_what_waits() {
             .bytes(Duration::from_secs(5), b"\x04");
         let r = session(seed, term, Arc::default(), &server, config());
         let raw = String::from_utf8_lossy(&r.seen.lock().unwrap().bytes).into_owned();
-        let waits = "\u{203a} only odd ones\x1b[0m\r\n\x1b[2m\u{203a} /usage\x1b[0m";
+        let waits = "> \x1b[0m\x1b[2monly odd ones\x1b[0m\r\n\x1b[2m> \x1b[0m\x1b[2m/usage\x1b[0m";
         assert!(raw.contains(waits), "{raw:?}");
         let asked = server.asked.lock().unwrap();
         assert_eq!(asked[1].1.users, ["count"], "it was not heard");
@@ -1281,12 +1273,7 @@ fn esc_sends_what_waits() {
     let asked = server.asked.lock().unwrap();
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].1.users.last().unwrap(), "only odd onesand slowly");
-    let at = [
-        "cancelled",
-        "\u{203a} only odd ones",
-        "\u{203a} and slowly",
-        "Fine.",
-    ];
+    let at = ["cancelled", "> only odd ones", "> and slowly", "Fine."];
     assert!(at.map(|l| r.line_index(l)).is_sorted(), "{:?}", r.lines());
 }
 
@@ -1302,7 +1289,7 @@ fn a_message_can_be_stopped_right_away() {
         .bytes(Duration::from_secs(5), b"\x04");
     let r = session(3, term, Arc::default(), &server, config());
     assert!(
-        r.line_index("cancelled") < r.line_index("\u{203a} again"),
+        r.line_index("cancelled") < r.line_index("> again"),
         "{:?}",
         r.lines()
     );
@@ -1439,7 +1426,7 @@ fn news_from_the_background_are_heard() {
         let last = asked.last().unwrap().1.users.join("|");
         assert_eq!(last, "go|one is over\nand done", "{:?}", r.lines());
         assert_eq!(asked.len(), 3);
-        assert!(r.has("one is over") && !r.has("\u{203a} one is over"));
+        assert!(r.has("one is over") && !r.has("> one is over"));
         assert!(r.has("no message 2"));
     }
 }
@@ -1550,7 +1537,7 @@ fn compact_sums_the_conversation_up() {
         assert!(r.showed("compacting"));
         assert!(!r.has("THE GIST"), "it is the model's own");
         let done = r.line_index("compacted: 120.0k tokens \u{2192} about ");
-        assert!(done < r.line_index("\u{203a} go on"), "{:?}", r.lines());
+        assert!(done < r.line_index("> go on"), "{:?}", r.lines());
         assert!(r.has("360.0k in"), "all of it counts: {:?}", r.lines());
         let asked = server.asked.lock().unwrap();
         let users: Vec<_> = asked.iter().map(|a| &a.1.users[..]).collect();
