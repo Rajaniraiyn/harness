@@ -156,7 +156,7 @@ impl Last {
 impl Stream {
     pub(crate) fn new(protocol: &'static dyn Protocol, base: &str) -> Self {
         let mut draft = Draft::default();
-        draft.reply.protocol = protocol.name();
+        draft.reply.protocol = protocol.about().name;
         base.clone_into(&mut draft.reply.server);
         Self {
             protocol,

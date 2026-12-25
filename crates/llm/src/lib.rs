@@ -56,5 +56,5 @@ pub use anthropic::Anthropic;
 pub use catalog::{Efforts, Facts, Long, Price, Rates};
 pub use message::{Block, Call, Image, Message, Part, Reply, Stop, Tool, ToolResult, Usage};
 pub use openai::OpenAi;
-pub use provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, Request};
+pub use provider::{About, Error, Model, ModelPage, Prompt, Protocol, Provider, Request};
 pub use stream::{Delta, Draft, Stream};

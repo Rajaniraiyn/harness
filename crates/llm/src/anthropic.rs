@@ -7,7 +7,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, list, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
-use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
+use crate::provider::{About, Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
 use crate::socket::Follows;
 use crate::stream::{Draft, Show};
 
@@ -15,7 +15,16 @@ use crate::stream::{Draft, Show};
 #[derive(Clone, Copy, Debug)]
 pub struct Anthropic;
 
-const NAME: &str = "anthropic";
+const ABOUT: About = About {
+    name: "anthropic",
+    home: Anthropic::BASE,
+    // (What `cache_control` asks for without a `ttl`.)
+    keeps: Duration::from_mins(5),
+    // (Nothing else: zstd and Brotli are refused.)
+    packs: "gzip",
+    sockets: false,
+    whole: ("message_start", "message"),
+};
 
 // ── what is sent ────────────────────────────────────────────────────────────
 
@@ -417,22 +426,8 @@ impl Anthropic {
 }
 
 impl Protocol for Anthropic {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
-    fn home(&self) -> &'static str {
-        Self::BASE
-    }
-
-    fn keeps(&self) -> Duration {
-        // (What `cache_control` asks for without a `ttl`.)
-        Duration::from_mins(5)
-    }
-
-    fn packs(&self) -> &'static str {
-        // (Nothing else: zstd and Brotli are refused.)
-        "gzip"
+    fn about(&self) -> &'static About {
+        const { &ABOUT }
     }
 
     fn serves(&self, model: &str) -> bool {
@@ -493,10 +488,6 @@ impl Protocol for Anthropic {
 
     fn warms(&self, _: &str) -> bool {
         true
-    }
-
-    fn whole(&self) -> (&'static str, &'static str) {
-        ("message_start", "message")
     }
 
     fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error> {

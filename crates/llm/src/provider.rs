@@ -13,10 +13,31 @@ use crate::socket::Follows;
 use crate::stream::{Draft, Show, Stream};
 use crate::{Anthropic, OpenAi};
 
+/// What there is to know of a [`Protocol`] and its inventor's server.
+#[derive(Clone, Copy, Debug)]
+#[expect(clippy::exhaustive_structs, reason = "a protocol fills in all of it")]
+pub struct About {
+    /// Its name, kept in each [`Reply`](crate::Reply).
+    pub name: &'static str,
+    /// The first-party server's base URL; empty if there is none.
+    pub home: &'static str,
+    /// How long that server keeps a prompt in its cache after a request that
+    /// began with it.
+    pub keeps: Duration,
+    /// How it takes compressed requests: a `Content-Encoding`; empty: it does
+    /// not.
+    pub packs: &'static str,
+    /// Whether it also takes prompts over a [`socket`](crate::socket).
+    pub sockets: bool,
+    /// The type of the streamed event, and its member, that says what a
+    /// whole reply does.
+    pub whole: (&'static str, &'static str),
+}
+
 /// A wire format. Implementations hold no state: they map data to data.
 pub trait Protocol: fmt::Debug + Sync {
-    /// Its name, kept in each [`Reply`](crate::Reply).
-    fn name(&self) -> &'static str;
+    /// What it is.
+    fn about(&self) -> &'static About;
 
     /// The headers every request carries, the key's among them.
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>);
@@ -35,47 +56,13 @@ pub trait Protocol: fmt::Debug + Sync {
 
     /// Whether `model` sounds like one of its own: which of several
     /// providers to ask when the user names only the model.
-    fn serves(&self, _model: &str) -> bool {
-        false
-    }
-
-    /// The first-party server's base URL; empty if there is none.
-    fn home(&self) -> &'static str {
-        ""
-    }
-
-    /// How long that server keeps a prompt in its cache after a request that
-    /// began with it.
-    fn keeps(&self) -> Duration {
-        Duration::ZERO
-    }
-
-    /// How that server takes compressed requests: a `Content-Encoding`;
-    /// empty: it does not.
-    fn packs(&self) -> &'static str {
-        ""
-    }
-
-    /// Whether that server also takes prompts over a [`socket`](crate::socket).
-    fn sockets(&self) -> bool {
-        false
-    }
+    fn serves(&self, model: &str) -> bool;
 
     /// Whether that server takes a [`Prompt::warm`] for `model`.
-    fn warms(&self, _model: &str) -> bool {
-        false
-    }
-
-    /// The type of the streamed event, and its member, that says what a
-    /// whole reply does.
-    fn whole(&self) -> (&'static str, &'static str) {
-        ("", "")
-    }
+    fn warms(&self, model: &str) -> bool;
 
     /// Whether its requests ask `model` to think, by the sound of its name.
-    fn thinks(&self, _model: &str) -> bool {
-        false
-    }
+    fn thinks(&self, model: &str) -> bool;
 
     /// Where the models are listed (below the base URL), after a page's
     /// [`ModelPage::next`].
@@ -336,14 +323,15 @@ impl Provider {
             url.push_str("https://");
         }
         url.push_str(base);
-        let first_party = url == protocol.home();
+        let about = protocol.about();
+        let first_party = url == about.home;
         Self {
             protocol,
-            name: protocol.name().to_owned(),
-            keeps: first_party.then(|| protocol.keeps()),
+            name: about.name.to_owned(),
+            keeps: first_party.then_some(about.keeps),
             warms: first_party,
-            packs: if first_party { protocol.packs() } else { "" },
-            sockets: first_party && protocol.sockets(),
+            packs: if first_party { about.packs } else { "" },
+            sockets: first_party && about.sockets,
             base: url,
             key: key.to_owned(),
             bearer: false,
@@ -363,7 +351,7 @@ impl Provider {
     /// Whether `model` sounds like one of its own. (Another vendor who only
     /// speaks the protocol goes by another name.)
     pub fn serves(&self, model: &str) -> bool {
-        self.name == self.protocol.name() && self.protocol.serves(model)
+        self.name == self.protocol.about().name && self.protocol.serves(model)
     }
 
     /// What is known of `model` here, without asking the server.
@@ -404,7 +392,7 @@ impl Provider {
     /// Whether it is the server of the protocol's inventor: it knows more
     /// than the others, and refuses more.
     pub(crate) fn is_first_party(&self) -> bool {
-        self.base == self.protocol.home()
+        self.base == self.protocol.about().home
     }
 
     /// The request that continues a conversation; its response goes to a
@@ -428,7 +416,7 @@ impl Provider {
     /// It did not work.
     pub fn warmed(&self, body: &[u8]) -> Result<Usage, Error> {
         let body = core::str::from_utf8(body).map_err(|_| Error::protocol("not UTF-8"))?;
-        let (event, member) = self.protocol.whole();
+        let (event, member) = self.protocol.about().whole;
         let mut stream = self.stream();
         let event = alloc::format!(r#"{{"type":"{event}","{member}":{body}}}"#);
         stream.event(&event, &mut |_| {})?;

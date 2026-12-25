@@ -36,14 +36,14 @@ impl Script {
 }
 
 /// `script` as the events of a streamed reply in `protocol`
-/// ([`Protocol::name`](crate::Protocol::name)): each a JSON document.
+/// ([`About::name`](crate::About::name)): each a JSON document.
 /// `quote` writes string literals, however it likes to escape them.
 pub fn events(
     protocol: &str,
     script: &Script,
     quote: &mut dyn FnMut(&str) -> String,
 ) -> Vec<String> {
-    if protocol == Anthropic.name() {
+    if protocol == Anthropic.about().name {
         anthropic(script, quote)
     } else {
         openai(script, quote)
@@ -58,7 +58,7 @@ pub fn body(events: &[String]) -> String {
 
 /// The response to a prompt that is only to be kept warm.
 pub fn warmed(protocol: &str, cached: u64) -> String {
-    if protocol == Anthropic.name() {
+    if protocol == Anthropic.about().name {
         format!(
             r#"{{"id":"msg_1","type":"message","role":"assistant","model":"sim","content":[],"stop_reason":"max_tokens","usage":{{"input_tokens":12,"cache_read_input_tokens":{cached},"cache_creation_input_tokens":0,"output_tokens":0}}}}"#
         )

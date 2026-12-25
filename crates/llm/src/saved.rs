@@ -201,7 +201,7 @@ impl<'a> Decode<'a> for Message {
                     };
                     // Of a protocol this version does not have, what it says
                     // goes to other servers all the same: it needs no name.
-                    let known = [Anthropic.name(), OpenAi.name()];
+                    let known = [Anthropic.about().name, OpenAi.about().name];
                     let known = known.into_iter().find(|name| *name == protocol);
                     Self::from(Reply {
                         protocol: known.unwrap_or_default(),
