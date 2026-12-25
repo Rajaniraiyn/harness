@@ -1,18 +1,21 @@
 use alloc::borrow::{Cow, ToOwned as _};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::time::Duration;
 
 use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
-use crate::message::{Block, Image, Message, Part, Stop};
+use crate::message::{Block, Image, Message, Part, Reply, Stop};
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
+use crate::socket::{Follows, Heard};
 use crate::stream::{Draft, Show};
 
 /// OpenAI's Responses API, which other servers speak too (vLLM, Ollama,
 /// OpenRouter, …). Nothing is stored on the server: the whole conversation
-/// goes along each time, with the reasoning encrypted.
+/// goes along each time, with the reasoning encrypted; over a
+/// [`socket`](crate::socket), which the first-party server has, only once.
 ///
 /// [`Prompt::max_output`] is not sent; the models' own limits apply.
 #[derive(Clone, Copy, Debug)]
@@ -24,8 +27,9 @@ const NAME: &str = "openai";
 
 #[derive(Encode)]
 struct Body<'a, M> {
-    model: &'a str,
+    /// First: over a socket something else is there ([`HTTP`](crate::socket::HTTP)).
     stream: bool,
+    model: &'a str,
     store: bool,
     /// Servers other than the first want to be asked for it.
     include: [&'a str; 1],
@@ -37,6 +41,7 @@ struct Body<'a, M> {
     prompt_cache_key: String,
     /// Claude behind a gateway caches only if asked to.
     cache_control: Option<Ephemeral>,
+    /// Last, as each request only adds to the one before.
     input: M,
 }
 
@@ -181,9 +186,31 @@ fn sealed(item: &str) -> bool {
     )
 }
 
+/// Whether the server remembers the reply at `at`, its own, just as it is
+/// sent back: whole, with nothing left out, renamed or repaired. (Of a kind of
+/// block that is not known here, nobody knows.)
+fn remembered(reply: &Reply, at: usize, to: &Provider) -> bool {
+    let same = |(call_id, block): &(Cow<'_, str>, &Block)| match block {
+        Block::Text { native, .. } => json::decode::<Identity<'_>>(native).is_ok(),
+        Block::Thinking { native, .. } => sealed(native),
+        Block::ToolCall {
+            id,
+            name,
+            input: json,
+            native,
+        } => !native.is_empty() && call_id == id && input(name, json) == **json,
+        Block::Raw { .. } => false,
+    };
+    reply.is_from(to)
+        && !reply.id.is_empty()
+        && matches!(reply.stop, Stop::End | Stop::Tools)
+        && items(reply, at, to).filter(same).count() == reply.content.len()
+}
+
 /// The first-party server takes only reasoning it can [read](sealed), and
-/// caches `system` where it is the first message.
-fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
+/// caches `system` where it is the first message. The last reply, if it is
+/// [`remembered`].
+fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) -> Option<Follows> {
     let first_party = to.is_first_party();
     let message = |role, content| Input::Message {
         role,
@@ -193,6 +220,8 @@ fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
         content,
     };
     w.lit("[");
+    let begin = w.written();
+    let mut follows = None;
     if first_party && !p.system.is_empty() {
         message("developer", Content::Text(p.system)).encode(w);
     }
@@ -200,6 +229,7 @@ fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
         match turn {
             Turn::User(parts) => message("user", Content::Parts(parts)).encode(w),
             Turn::Assistant(reply, at) => {
+                let from = w.written();
                 let own = reply.is_from(to) && reply.stop != Stop::Unfinished;
                 for (call_id, block) in items(reply, at, to) {
                     match block {
@@ -235,6 +265,12 @@ fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
                         .encode(w),
                     }
                 }
+                follows = remembered(reply, at, to).then(|| Follows {
+                    id: reply.id.clone(),
+                    input: begin,
+                    from,
+                    to: w.written(),
+                });
             }
             Turn::Tools(results, reply, at) => {
                 for (call_id, r) in answers(results, reply, at, to) {
@@ -248,6 +284,7 @@ fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
         }
     }
     w.lit("]");
+    follows
 }
 
 /// Models that reason, by name; others refuse to be asked about it.
@@ -311,11 +348,13 @@ enum Event<'a> {
     Incomplete { response: Response<'a> },
     #[json(name = "response.failed")]
     Failed { response: Response<'a> },
+    /// The stream's has the failure's members; a socket's has the failure,
+    /// and the status a request would have got.
     Error {
-        #[json(default)]
-        code: Cow<'a, str>,
-        #[json(default)]
-        message: String,
+        status: Option<u64>,
+        error: Option<Failure<'a>>,
+        code: Option<Cow<'a, str>>,
+        message: Option<String>,
     },
     #[json(other)]
     Other,
@@ -361,10 +400,15 @@ struct Written {
 
 #[derive(Decode)]
 struct Failure<'a> {
-    #[json(default)]
-    code: Cow<'a, str>,
-    #[json(default)]
-    message: String,
+    code: Option<Cow<'a, str>>,
+    message: Option<String>,
+    headers: Option<Headers<'a>>,
+}
+
+#[derive(Decode)]
+struct Headers<'a> {
+    #[json(name = "retry-after")]
+    retry_after: Option<Cow<'a, str>>,
 }
 
 #[derive(Decode)]
@@ -412,15 +456,35 @@ struct Listed {
     max_model_len: Option<u64>,
 }
 
-fn failure(code: &str, message: String) -> Error {
+/// What a socket says that is too old, or does not know the reply.
+const STALE: [&str; 2] = [
+    "previous_response_not_found",
+    "websocket_connection_limit_reached",
+];
+
+fn failure(code: Option<&str>, message: Option<String>) -> Error {
+    let code = code.unwrap_or_default();
+    let message = message.unwrap_or_default();
     Error {
         transient: code.is_empty()
+            || STALE.contains(&code)
             || ["server", "overloaded", "rate_limit", "timeout"]
                 .iter()
                 .any(|k| code.contains(k)),
         too_long: is_too_long(code) || is_too_long(&message),
         message,
         retry_after: None,
+    }
+}
+
+/// An `event` that says so: with a status it is what a request would have got.
+fn refusal(status: Option<u64>, e: Failure<'_>, event: &str) -> Error {
+    match status {
+        Some(status) if !e.code.as_deref().is_some_and(|code| STALE.contains(&code)) => {
+            let after = e.headers.and_then(|h| h.retry_after);
+            Error::status(status as u16, after.as_deref(), event.as_bytes())
+        }
+        _ => failure(e.code.as_deref(), e.message),
     }
 }
 
@@ -459,6 +523,20 @@ fn finish(item: Raw<'_>, block: &mut Block) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn heard(message: &str) -> Heard {
+    // (Nearly all are more of a text: their type is enough.)
+    let kind = json::Reader::new(message).open_tagged("type");
+    match kind.as_deref() {
+        Ok("response.completed") => match json::decode(message) {
+            Ok(Event::Completed { response }) => Heard::Reply(response.id.into_owned()),
+            _ => Heard::End,
+        },
+        Ok("error") if STALE.iter().any(|code| message.contains(code)) => Heard::Stale,
+        Ok("response.incomplete" | "response.failed" | "error") => Heard::End,
+        _ => Heard::More,
+    }
+}
+
 impl OpenAi {
     /// The first-party server.
     pub const BASE: &'static str = "https://api.openai.com/v1";
@@ -494,7 +572,11 @@ impl Protocol for OpenAi {
         headers.extend(to.bearer_header());
     }
 
-    fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
+    fn sockets(&self) -> bool {
+        true
+    }
+
+    fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String, Option<Follows>) {
         let first_party = to.is_first_party();
         let tools = p.tools.iter().map(|t| Function {
             name: &t.name,
@@ -504,9 +586,10 @@ impl Protocol for OpenAi {
         });
         let summary = reasons(p.model).then_some("auto");
         let mut w = Writer::with_capacity(capacity(p.messages) + p.system.len());
+        let follows = Cell::new(None);
         Body {
-            model: p.model,
             stream: !p.warm,
+            model: p.model,
             store: false,
             include: ["reasoning.encrypted_content"],
             reasoning: (summary.is_some() || p.effort.is_some()).then_some(Reasoning {
@@ -518,10 +601,10 @@ impl Protocol for OpenAi {
             prompt_cache_options: p.warm.then_some(CacheOptions { prewarm: true }),
             prompt_cache_key: cache_key(p),
             cache_control: p.model.starts_with("anthropic/").then_some(Ephemeral {}),
-            input: With(|w: &mut Writer| write_input(p, to, w)),
+            input: With(|w: &mut Writer| follows.set(write_input(p, to, w))),
         }
         .encode(&mut w);
-        ("/responses", w.finish())
+        ("/responses", w.finish(), follows.into_inner())
     }
 
     /// From GPT-5.6 on.
@@ -618,11 +701,21 @@ impl Protocol for OpenAi {
             }
             Event::Failed { response } => {
                 return Err(match response.error {
-                    Some(e) => failure(&e.code, e.message),
-                    None => failure("server", "the response failed".to_owned()),
+                    Some(e) => failure(e.code.as_deref(), e.message),
+                    None => failure(None, Some("the response failed".to_owned())),
                 });
             }
-            Event::Error { code, message } => return Err(failure(&code, message)),
+            Event::Error {
+                status,
+                error,
+                code,
+                message,
+            } => {
+                return Err(match error {
+                    Some(e) => refusal(status, e, event),
+                    None => failure(code.as_deref(), message),
+                });
+            }
             Event::Other => {}
         }
         Ok(())

@@ -44,6 +44,7 @@ mod openai;
 mod price;
 mod provider;
 mod saved;
+pub mod socket;
 mod stream;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
