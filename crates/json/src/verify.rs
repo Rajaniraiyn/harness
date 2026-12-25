@@ -291,6 +291,22 @@ mod tests {
             decode::<Word>("\"x\"").map_err(|e| e.what),
             Err("expected one of: first, second_one")
         );
+        // Members may come in any order, and what is malformed behind those
+        // that are wanted still counts. Of two, the last is taken.
+        let any = |order: [&str; 4]| format!("[{{{}}},{{\"must\":false}}]", order.join(","));
+        let (n, text, must) = (r#""n":5"#, r#""text":"a""#, r#""must":true"#);
+        for text in [
+            any([n, text, must, r#""x":1"#]),
+            any([must, r#""x":[{"n":7}]"#, text, n]),
+            any([text, r#""n":7"#, must, n]),
+            any([r#""must":7"#, must, n, text]),
+        ] {
+            let got = decode::<Vec<Lenient<'_>>>(&text).expect("all of it is there");
+            assert_eq!((got[0].n, &*got[0].text, got[0].must), (5, "a", true));
+            assert_eq!((got.len(), got[1].must), (2, false), "{text}");
+        }
+        assert!(read(r#"{"n":1,"text":"","must":true,"x":}"#).is_err());
+        assert!(read(r#"{"n":1,"text":"","must":true"#).is_err());
         // The tag may come last.
         let got = decode::<Tagged>(r#"{"type2":7,"b":[],"type":"x.y"}"#);
         assert_eq!(

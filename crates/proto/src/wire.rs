@@ -5,7 +5,7 @@
 
 /// What is left to read of a message. Once it is not what was expected,
 /// nothing more is in it, and what it made of that is of no use
-/// ([`read`]): only the end asks, not each step.
+/// (`read`): only the end asks, not each step.
 #[derive(Debug)]
 pub struct Rest<'a> {
     bytes: &'a [u8],
