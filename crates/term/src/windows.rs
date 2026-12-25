@@ -41,6 +41,7 @@ use vt::win32::{KeyRecord, Records, coalesce_paste, wants_more};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION, HANDLE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Globalization::{CP_UTF8, MultiByteToWideChar};
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
@@ -223,6 +224,21 @@ impl Handle {
         }
         Ok(())
     }
+}
+
+/// `bytes`, which are UTF-8, as the console takes them; U+FFFD for what is not.
+/// (By the system: `encode_utf16`, a unit at a time, was a third of what a
+/// streamed reply costs its terminal.)
+fn widen(bytes: &[u8], wide: &mut Vec<u16>) {
+    wide.clear();
+    // No byte makes more than one unit.
+    wide.reserve(bytes.len());
+    let room = bytes.len() as i32;
+    // SAFETY: valid for `room` bytes, and for `room` units.
+    let n =
+        unsafe { MultiByteToWideChar(CP_UTF8, 0, bytes.as_ptr(), room, wide.as_mut_ptr(), room) };
+    // SAFETY: so many were written.
+    unsafe { wide.set_len(n as usize) };
 }
 
 fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
@@ -570,9 +586,8 @@ impl Terminal for Console {
         SHARED.out_h.store(self.hout.0, Ordering::Release);
         SHARED.in_mode.store(in_mode, Ordering::Release);
         SHARED.out_mode.store(out_mode, Ordering::Release);
-        let restore: Vec<u16> = String::from_utf8_lossy(modes.restore)
-            .encode_utf16()
-            .collect();
+        let mut restore = Vec::new();
+        widen(modes.restore, &mut restore);
         // SAFETY: we hold `CLAIMED`: no restore reads the slot until `RAW`.
         unsafe { SHARED.restore.set(restore) };
         install_handlers();
@@ -623,9 +638,7 @@ impl Terminal for Console {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.wide.clear();
-        self.wide
-            .extend(String::from_utf8_lossy(bytes).encode_utf16());
+        widen(bytes, &mut self.wide);
         let written = write_console(self.hout.0, &self.wide);
         // (A long session is painted at once when it is opened.)
         self.wide.clear();
