@@ -42,9 +42,12 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+#[cfg(not(windows))]
+use std::thread;
 
 use crate::loom::{AtomicU32, UnsafeCell, update_u32};
+#[cfg(windows)]
+use crate::platform::windows::thread;
 use crate::waker::AtomicWaker;
 
 pub(crate) type Panic = Box<dyn Any + Send + 'static>;
@@ -735,6 +738,12 @@ pub(crate) fn off_turn<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread polls a task just now (not from a [`crate::run`] in it).
+#[cfg(windows)]
+pub(crate) fn in_turn() -> bool {
+    !matches!(SLOT.get(), Slot::Off)
+}
+
 /// `f` as a single-poll future (blocking lane).
 pub(crate) struct Blocking<F>(Option<F>);
 
@@ -764,7 +773,7 @@ impl<F: FnOnce() -> R, R> Future for Blocking<F> {
 
 /// Unparks one thread; `woken` filters spurious unparks and coalesces wakes.
 pub(crate) struct ThreadWaker {
-    thread: Thread,
+    thread: thread::Thread,
     woken: AtomicBool,
 }
 

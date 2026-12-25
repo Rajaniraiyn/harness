@@ -44,6 +44,10 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
   says that nothing is left, and the size is not asked again right after a read
   that brought no size record (only where the window shows the whole buffer: a
   window that is a part of it changes without a record).
+* **Windows waits for the console** on the thread that runs the program, in the
+  same call as for wakes (`rt::windows::poll_signaled`): a wait in the thread
+  pool cost each key a thread switch more. So `poll_event` is for the future that
+  `rt::run` drives, not for a task; a debug build checks it.
 * **Non-interactive.** stdin read on `rt::spawn_blocking` (64 KiB), cancel-safe
   (the in-flight read stays in the `Tty`); `Closed` at EOF; no escapes written.
 * **`RealFs::write_atomic`** creates missing parent dirs (fresh state dir), then

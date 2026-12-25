@@ -21,8 +21,9 @@
 //! Inside `block_on`, [`crate::now`], [`crate::sleep`], [`crate::timeout`],
 //! [`crate::spawn`], [`crate::spawn_blocking`] (the closure runs as a task)
 //! and [`crate::random_u64`] go to the simulation; [`crate::Registration`]
-//! and `HandleWait` fail with `Unsupported` (simulated worlds use channels);
-//! [`crate::os_callback`] just calls its closure; [`crate::run`] panics.
+//! fails with `Unsupported` (simulated worlds use channels);
+//! [`crate::os_callback`] just calls its closure; [`crate::run`] and
+//! `rt::windows::poll_signaled` panic.
 //! Waking a simulated task from another thread is a bug and panics.
 
 use std::cell::RefCell;

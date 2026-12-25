@@ -63,7 +63,7 @@ pub mod linux {
 /// Windows-only API.
 #[cfg(windows)]
 pub mod windows {
-    pub use crate::platform::windows::HandleWait;
+    pub use crate::platform::windows::poll_signaled;
 }
 
 use std::future::Future;

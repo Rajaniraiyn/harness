@@ -215,14 +215,6 @@ fn registration_is_unsupported() {
         std::io::ErrorKind::Unsupported,
         "sim worlds use channels"
     );
-    let stdin: &'static std::io::Stdin = Box::leak(Box::new(std::io::stdin()));
-    let stdin = std::os::windows::io::AsHandle::as_handle(stdin);
-    let w = Sim::new(0).block_on(async { rt::windows::HandleWait::new(stdin) });
-    assert_eq!(
-        w.unwrap_err().kind(),
-        std::io::ErrorKind::Unsupported,
-        "no OS waits in sim"
-    );
 }
 
 #[cfg(unix)]

@@ -14,8 +14,8 @@
 //! switches to records for good (bytes read meanwhile are decoded here with
 //! a time-out and delivered as inputs).
 //!
-//! Waiting is a Thread Pool wait on the console input handle
-//! ([`rt::windows::HandleWait`]); no thread of ours blocks. Each call to the
+//! The thread that runs the program waits for the console input handle itself
+//! ([`rt::windows::poll_signaled`]). Each call to the
 //! console asks another process, which is most of what a key costs: so one
 //! read tells too that nothing is left, and that the size is what it was.
 //! Output is UTF-16 through `WriteConsoleW` (the code page is never touched).
@@ -32,7 +32,7 @@ use std::io::{self, Write as _};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle as _;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use os::{Modes, Size, TermEvent};
@@ -284,7 +284,6 @@ enum Probe {
     Off,
 }
 
-#[expect(clippy::struct_excessive_bools, reason = "they are independent")]
 pub(crate) struct Console {
     hin: Handle,
     hout: Handle,
@@ -295,10 +294,6 @@ pub(crate) struct Console {
     records: Records,
     /// Events read but not yet returned.
     queue: VecDeque<TermEvent>,
-    /// Thread Pool wait on the input handle, created on the first wait.
-    wait: Option<rt::windows::HandleWait>,
-    /// The last read left something: no need to wait.
-    more: bool,
     /// UTF-16 output scratch, reused across frames.
     wide: Vec<u16>,
     /// The size last reported (resize events are deduplicated).
@@ -363,8 +358,6 @@ pub(crate) fn open_std() -> io::Result<crate::Inner> {
         probe: Probe::Unknown,
         records: Records::new(),
         queue: VecDeque::new(),
-        wait: None,
-        more: false,
         wide: Vec::new(),
         size: Size::FALLBACK,
         whole: false,
@@ -504,21 +497,9 @@ impl Console {
                 self.records_only(&bytes);
                 continue;
             }
-            if self.wait.is_none() {
-                // SAFETY: the standard input handle stays open for the process;
-                // the wait never closes it.
-                let h = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
-                match rt::windows::HandleWait::new(h) {
-                    Ok(w) => self.wait = Some(w),
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
-            }
-            if let Some(w) = &self.wait
-                && !self.more
-                && w.poll_signaled(cx).is_pending()
-            {
-                return Poll::Pending;
-            }
+            // SAFETY: the standard input handle stays open for the process.
+            let hin = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
+            ready!(rt::windows::poll_signaled(hin, cx));
             // (Of key-ups and focus records nothing comes.)
             if let Err(e) = self.fill() {
                 return Poll::Ready(Err(e));
@@ -531,6 +512,7 @@ impl Console {
         let mut recs = [INPUT_RECORD::default(); RECORDS];
         let mut inputs = Vec::new();
         let mut bytes = Vec::new();
+        let mut drained;
         loop {
             let mut n = 0u32;
             // SAFETY: `recs` is valid for `RECORDS` records, `n` a valid
@@ -547,7 +529,7 @@ impl Console {
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
-            self.more = n as usize >= RECORDS;
+            drained = (n as usize) < RECORDS;
             for rec in &recs[..(n as usize).min(RECORDS)] {
                 match u32::from(rec.EventType) {
                     KEY_EVENT => {
@@ -592,7 +574,7 @@ impl Console {
                 break;
             }
         }
-        self.sized = (self.whole && !self.more).then(rt::now);
+        self.sized = (self.whole && drained).then(rt::now);
         self.flush(&mut inputs, &mut bytes);
         Ok(())
     }

@@ -60,7 +60,7 @@ pub fn spawn<F: Future + Send + 'static>(f: F) -> JoinHandle<F::Output>;
 pub fn spawn_blocking<F: FnOnce() -> R + Send + 'static, R: Send + 'static>(f: F) -> JoinHandle<R>;
 pub fn os_callback<R>(f: impl FnOnce() -> R) -> Option<R>;
 pub struct JoinHandle<T>;                          // Future + Unpin + Send + Sync; abort(), is_finished()
-// io (readiness, sticky) — Unix fds, Windows sockets; Windows HandleWait for kernel objects
+// io (readiness, sticky) — Unix fds, Windows sockets; Windows `poll_signaled` for a kernel object, in what `run` polls itself
 pub struct Interest; pub struct ReadyEvent; pub struct Registration;
 // sync
 pub mod sync { pub struct AtomicWaker; pub mod oneshot; }
@@ -81,7 +81,7 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
   (`Policy::Random`, default) or FIFO (`Policy::Fifo`). Timers firing at the
   same instant fire in arm order. Same seed ⇒ same poll order, byte for byte.
 * `spawn_blocking` runs the closure as a task on the sim thread.
-  `Registration` / `HandleWait` return `Unsupported` under sim (the world uses
+  `Registration` returns `Unsupported` under sim (the world uses
   channels, not fds). `os_callback` just calls `f`.
 * `rt::now()`, `sleep`, `timeout`, `spawn`, `random_u64` dispatch to the sim
   when called inside `Sim::block_on` (thread-local), otherwise to the
@@ -143,7 +143,7 @@ Reference: [input-and-repl.md §6](reference/input-and-repl.md). Implements
 readiness through `rt::Registration`, restore on panic and fatal signals,
 `Modes::restore` written from the handler) and Windows (console modes,
 `ReadConsoleInputExW` records decoded with `vt::win32` → `TermEvent::Inputs`, or
-VT input → `TermEvent::Bytes`; `rt::windows::HandleWait`; console-close
+VT input → `TermEvent::Bytes`; `rt::windows::poll_signaled`; console-close
 restore). Non-interactive stdin yields `TermEvent::Bytes` of whatever arrives.
 Also `term::RealFs` implementing `os::Fs` over `rt::spawn_blocking`.
 
