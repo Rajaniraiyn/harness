@@ -314,7 +314,7 @@ mod tests {
             let find = |dir| rt::sim::Sim::new(seed).block_on(hub::discover(&fs, dir));
             let src = root.join("src");
             let repo = find(&src).expect("repo found");
-            assert_eq!(repo.work_tree, root);
+            assert_eq!(repo.index, root.join(".git").join("index"));
             let bytes = fs.get(&repo.index).expect("index");
             let mut files = find::Files::parse(&bytes, repo.hash, &repo.prefix).expect("parses");
             let m = files.search("", 1000);

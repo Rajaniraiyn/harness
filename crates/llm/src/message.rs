@@ -154,7 +154,7 @@ impl ToolResult {
 /// Everything one response said, complete or not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reply {
-    /// [`Protocol::name`](crate::Protocol::name) it came through.
+    /// The [name](crate::About::name) of the protocol it came through.
     pub protocol: &'static str,
     /// The server it came from ([`Provider::base`]).
     pub server: String,
@@ -336,7 +336,7 @@ impl Reply {
     /// Whether `to` said it: only that server knows its ids, signatures and
     /// sealed reasoning.
     pub(crate) fn is_from(&self, to: &Provider) -> bool {
-        self.protocol == to.protocol.name() && self.server == to.base
+        self.protocol == to.protocol.about().name && self.server == to.base
     }
 
     /// The blocks to send back to `to`.

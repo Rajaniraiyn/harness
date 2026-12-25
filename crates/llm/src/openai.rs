@@ -8,7 +8,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
 use crate::message::{Block, Image, Message, Part, Reply, Stop};
-use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
+use crate::provider::{About, Error, Model, ModelPage, Prompt, Protocol, Provider, is_too_long};
 use crate::socket::{Follows, Heard};
 use crate::stream::{Draft, Show};
 
@@ -21,7 +21,14 @@ use crate::stream::{Draft, Show};
 #[derive(Clone, Copy, Debug)]
 pub struct OpenAi;
 
-const NAME: &str = "openai";
+const ABOUT: About = About {
+    name: "openai",
+    home: OpenAi::BASE,
+    keeps: Duration::from_mins(30),
+    packs: "zstd",
+    sockets: true,
+    whole: ("response.completed", "response"),
+};
 
 // ── what is sent ────────────────────────────────────────────────────────────
 
@@ -543,20 +550,8 @@ impl OpenAi {
 }
 
 impl Protocol for OpenAi {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
-    fn home(&self) -> &'static str {
-        Self::BASE
-    }
-
-    fn keeps(&self) -> Duration {
-        Duration::from_mins(30)
-    }
-
-    fn packs(&self) -> &'static str {
-        "zstd"
+    fn about(&self) -> &'static About {
+        const { &ABOUT }
     }
 
     fn serves(&self, model: &str) -> bool {
@@ -570,10 +565,6 @@ impl Protocol for OpenAi {
 
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
         headers.extend(to.bearer_header());
-    }
-
-    fn sockets(&self) -> bool {
-        true
     }
 
     fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String, Option<Follows>) {
@@ -613,10 +604,6 @@ impl Protocol for OpenAi {
         let mut parts = version.split(['.', '-']).map(|n| n.parse().ok());
         let mut part = || parts.next().flatten().unwrap_or(0_u32);
         (part(), part()) >= (5, 6)
-    }
-
-    fn whole(&self) -> (&'static str, &'static str) {
-        ("response.completed", "response")
     }
 
     fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error> {

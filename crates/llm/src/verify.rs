@@ -1120,7 +1120,7 @@ mod tests {
             ),
         ] {
             let reply = |from: &Provider| Reply {
-                protocol: from.protocol.name(),
+                protocol: from.protocol.about().name,
                 server: from.base.clone(),
                 content: vec![
                     Block::Thinking {
