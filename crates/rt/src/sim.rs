@@ -30,6 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::future::Future;
+use std::mem::DropGuard;
 use std::panic::{self, AssertUnwindSafe, Location};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -617,14 +618,6 @@ impl Sim {
     /// the simulation, or nested in another `block_on`. A panic of `future`
     /// itself propagates.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        /// Leaves the simulation (also on unwind).
-        struct Leave<'a>(&'a Shared);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                CURRENT.set(None);
-                self.0.running.store(false, Ordering::Release);
-            }
-        }
         let sim = &self.shared;
         sim.check_thread("Sim::block_on");
         assert!(
@@ -632,7 +625,11 @@ impl Sim {
             "rt::sim: Sim::block_on does not nest"
         );
         CURRENT.set(Some(Arc::clone(sim)));
-        let _leave = Leave(sim);
+        // Also on unwind.
+        let _leave = DropGuard::new(sim, |sim| {
+            CURRENT.set(None);
+            sim.running.store(false, Ordering::Release);
+        });
         {
             let mut s = sim.lock();
             s.still = 0;

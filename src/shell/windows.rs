@@ -201,10 +201,8 @@ fn limit(job: &OwnedHandle, flags: JOB_OBJECT_LIMIT) -> io::Result<()> {
 fn set<T>(job: &OwnedHandle, what: JOBOBJECTINFOCLASS, to: &T) -> io::Result<()> {
     let (to, size) = (std::ptr::from_ref(to).cast(), size_of::<T>() as u32);
     // SAFETY: the handle is open, and so many bytes are there.
-    if unsafe { SetInformationJobObject(job.as_raw_handle(), what, to, size) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let done = unsafe { SetInformationJobObject(job.as_raw_handle(), what, to, size) };
+    (done != 0).ok_or_else(io::Error::last_os_error)
 }
 
 /// Where jobs tell of each new process in them, which is to [`hurry`]: it is

@@ -57,8 +57,7 @@ const END: &str = "]}";
 impl Request {
     /// All it says, but for how it ends: what the server remembers of it.
     pub fn says(&self) -> &str {
-        let body = self.body.as_deref().unwrap_or_default();
-        body.strip_suffix(END).unwrap_or(body)
+        self.body.as_deref().unwrap_or_default().trim_suffix(END)
     }
 
     /// The last reply's id, and what the request [said](Self::says) that it
@@ -83,7 +82,7 @@ impl Request {
                 &id,
                 ",",
                 how,
-                new.strip_prefix(',').unwrap_or(new),
+                new.trim_prefix(','),
             ]
             .concat(),
         )

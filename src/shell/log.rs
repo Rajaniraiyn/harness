@@ -66,10 +66,10 @@ impl Ends {
         let from = self.head.len().saturating_sub(LAST);
         let mut last = &self.head[from..];
         if from > 0
-            && let Some(line) = last.iter().position(|b| *b == b'\n')
-            && line + 1 < last.len()
+            && let Some((_, rest)) = last.split_once(|b| *b == b'\n')
+            && !rest.is_empty()
         {
-            last = &last[line + 1..];
+            last = rest;
         }
         String::from_utf8_lossy(last).trim_end().to_owned()
     }

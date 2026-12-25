@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 
-use crate::loom::{AtomicU64, update_u64};
+use crate::loom::AtomicU64;
 use crate::platform::{self, IoSource as _};
 use crate::task::contain;
 use crate::waker::AtomicWaker;
@@ -109,6 +109,11 @@ pub(crate) struct RegReady {
 }
 
 impl RegReady {
+    fn update(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+        let (set, fetch) = (Ordering::AcqRel, Ordering::Acquire);
+        self.state.try_update(set, fetch, f)
+    }
+
     pub(crate) fn new(armed: Interest) -> Self {
         Self {
             read: AtomicWaker::new(),
@@ -119,7 +124,7 @@ impl RegReady {
 
     /// OS event: `ready` bits observed; `disarmed` directions need a re-arm.
     pub(crate) fn mark(&self, ready: u8, disarmed: u8) {
-        let _ = update_u64(&self.state, |s| Some(mark_state(s, ready, disarmed)));
+        let _ = self.update(|s| Some(mark_state(s, ready, disarmed)));
         // A direction that became ready, or was disarmed (its waiter must
         // re-arm through a fresh poll), wakes that direction's waiter. Each
         // wake is contained on its own.
@@ -156,7 +161,7 @@ impl RegReady {
 
     /// Mark `interest` armed; returns every armed direction if any was new.
     pub(crate) fn arm(&self, interest: Interest) -> Option<Interest> {
-        let prev = update_u64(&self.state, |s| arm_state(s, interest)).ok()?;
+        let prev = self.update(|s| arm_state(s, interest)).ok()?;
         let armed = (prev >> ARMED_SHIFT) as u8 | interest.0;
         Some(Interest(armed & Interest::READ_WRITE.0))
     }
@@ -168,16 +173,14 @@ impl RegReady {
     }
 
     pub(crate) fn disarm(&self, interest: Interest) {
-        let _ = update_u64(&self.state, |s| {
-            Some(s & !(u64::from(interest.0) << ARMED_SHIFT))
-        });
+        let _ = self.update(|s| Some(s & !(u64::from(interest.0) << ARMED_SHIFT)));
     }
 
     /// Clear each direction of `ev` unless readiness of that direction
     /// arrived since `ev` was taken. An event of another cell clears nothing.
     pub(crate) fn clear(&self, ev: ReadyEvent) {
         if ev.cell == ptr::from_ref(self).addr() {
-            let _ = update_u64(&self.state, |s| clear_state(s, ev.state));
+            let _ = self.update(|s| clear_state(s, ev.state));
         }
     }
 }

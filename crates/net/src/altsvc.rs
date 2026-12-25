@@ -129,9 +129,8 @@ pub(crate) fn serialize(advert: Advert, port: u16) -> Option<String> {
 }
 
 fn split_authority(a: &[u8]) -> Option<(&[u8], u16)> {
-    let i = a.iter().rposition(|&b| b == b':')?;
-    let port = parse_u64(&a[i + 1..]).and_then(|p| u16::try_from(p).ok())?;
-    Some((&a[..i], port))
+    let (host, port) = a.rsplit_once(|&b| b == b':')?;
+    Some((host, parse_u64(port)?.try_into().ok()?))
 }
 
 fn same_host(alt: &[u8], host: &str) -> bool {
@@ -139,8 +138,8 @@ fn same_host(alt: &[u8], host: &str) -> bool {
 }
 
 fn split_eq(s: &[u8]) -> Option<(&[u8], &[u8])> {
-    let i = s.iter().position(|&b| b == b'=')?;
-    Some((s[..i].trim_ascii(), s[i + 1..].trim_ascii()))
+    let (name, value) = s.split_once(|&b| b == b'=')?;
+    Some((name.trim_ascii(), value.trim_ascii()))
 }
 
 /// `s` split at `sep` outside quoted strings (in which `\` escapes the

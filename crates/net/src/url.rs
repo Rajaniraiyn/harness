@@ -68,39 +68,20 @@ pub(crate) fn authority(authority: &[u8]) -> Result<((usize, usize), Option<u16>
                     | b'='
             )
     }
-    let start = match authority.iter().position(|&b| b == b'@') {
-        Some(at) => {
-            if !authority[..at]
-                .iter()
-                .all(|&b| plain(b) || matches!(b, b':' | b'%'))
-            {
-                return Err(Malformed("invalid userinfo"));
-            }
-            at + 1
-        }
-        None => 0,
-    };
-    let rest = &authority[start..];
-    let len = if rest.first() == Some(&b'[') {
-        let Some(close) = rest.iter().position(|&b| b == b']') else {
-            return Err(Malformed("unclosed '[' in the host"));
-        };
-        if close == 1
-            || !rest[1..close]
-                .iter()
-                .all(|&b| plain(b) || matches!(b, b':' | b'%'))
-        {
-            return Err(Malformed("invalid IP literal"));
-        }
-        close + 1
+    let more = |part: &[u8]| part.iter().all(|&b| plain(b) || matches!(b, b':' | b'%'));
+    let (user, rest) = (authority.split_once(|&b| b == b'@')).unwrap_or((&[], authority));
+    more(user).ok_or(Malformed("invalid userinfo"))?;
+    let start = authority.len() - rest.len();
+    let len = if let [b'[', ip @ ..] = rest {
+        let end = ip.split_once(|&b| b == b']');
+        let (ip, _) = end.ok_or(Malformed("unclosed '[' in the host"))?;
+        (!ip.is_empty() && more(ip)).ok_or(Malformed("invalid IP literal"))?;
+        ip.len() + 2
     } else {
         let len = rest.iter().position(|&b| b == b':').unwrap_or(rest.len());
-        if len == 0 {
-            return Err(Malformed("no host"));
-        }
-        if !rest[..len].iter().all(|&b| plain(b)) {
-            return Err(Malformed("invalid host"));
-        }
+        (len > 0).ok_or(Malformed("no host"))?;
+        let host = rest[..len].iter().all(|&b| plain(b));
+        host.ok_or(Malformed("invalid host"))?;
         len
     };
     let port = match &rest[len..] {

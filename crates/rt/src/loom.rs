@@ -42,29 +42,3 @@ impl<T> UnsafeCell<T> {
         f(self.0.get())
     }
 }
-
-/// Read-modify-write `a` with `f` until it sticks (`AcqRel`), or until `f`
-/// declines (`None`). Returns the previous value either way, `Err` if
-/// declined. One CAS loop for std and loom atomics alike.
-macro_rules! update_fn {
-    ($name:ident, $atomic:ty, $int:ty) => {
-        #[inline]
-        pub(crate) fn $name(
-            a: &$atomic,
-            mut f: impl FnMut($int) -> Option<$int>,
-        ) -> Result<$int, $int> {
-            use std::sync::atomic::Ordering::{AcqRel, Acquire};
-            let mut cur = a.load(Acquire);
-            loop {
-                let Some(next) = f(cur) else { return Err(cur) };
-                match a.compare_exchange_weak(cur, next, AcqRel, Acquire) {
-                    Ok(prev) => return Ok(prev),
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-    };
-}
-
-update_fn!(update_u32, AtomicU32, u32);
-update_fn!(update_u64, AtomicU64, u64);

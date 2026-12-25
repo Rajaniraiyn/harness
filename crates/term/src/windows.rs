@@ -219,10 +219,8 @@ impl Handle {
 
     fn set_mode(self, mode: u32) -> io::Result<()> {
         // SAFETY: a console handle and a mode mask; failure is reported.
-        if unsafe { SetConsoleMode(self.0, mode) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        let done = unsafe { SetConsoleMode(self.0, mode) };
+        (done != 0).ok_or_else(io::Error::last_os_error)
     }
 }
 
@@ -255,12 +253,8 @@ fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
                 std::ptr::null(),
             )
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if written == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
+        (ok != 0).ok_or_else(io::Error::last_os_error)?;
+        (written != 0).ok_or(io::ErrorKind::WriteZero)?;
         wide = &wide[(written as usize).min(n)..];
     }
     Ok(())
@@ -474,9 +468,7 @@ impl Console {
                     CONSOLE_READ_NOWAIT,
                 )
             };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            (ok != 0).ok_or_else(io::Error::last_os_error)?;
             drained = (n as usize) < RECORDS;
             for rec in &recs[..(n as usize).min(RECORDS)] {
                 match u32::from(rec.EventType) {

@@ -32,12 +32,8 @@ pub(crate) type Bound = OwnedSocket;
 
 /// The result of a call that says 0 when it worked.
 fn check(result: i32) -> io::Result<()> {
-    if result == 0 {
-        Ok(())
-    } else {
-        // (`WSAGetLastError` is the same.)
-        Err(io::Error::last_os_error())
-    }
+    // (`WSAGetLastError` is the same.)
+    (result == 0).ok_or_else(io::Error::last_os_error)
 }
 
 /// Every process says so before its first call on a socket, whether it made

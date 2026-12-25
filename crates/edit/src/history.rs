@@ -162,7 +162,7 @@ impl History {
             let (escape, plain): (&[u8], _) = match run {
                 [plain @ .., b'\\'] => (b"\\\\", plain),
                 [plain @ .., b'\n'] => (b"\\n", plain),
-                _ => (b"", run.strip_suffix(b"\r").unwrap_or(run)),
+                _ => (b"", run.trim_suffix(b"\r")),
             };
             out.extend_from_slice(plain);
             out.extend_from_slice(escape);
@@ -181,7 +181,7 @@ impl History {
     }
 
     fn decode_line(line: &[u8]) -> Option<String> {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_suffix(b"\r");
         if line.is_empty() || line[0] == b'#' {
             return None;
         }

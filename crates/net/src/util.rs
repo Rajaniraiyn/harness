@@ -91,17 +91,15 @@ pub(crate) fn try_append_header_bytes(
     expect(dead_code, reason = "Apple parses heads natively")
 )]
 pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) -> Result<(), NetError> {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
+    let line = line.trim_suffix(b"\n").trim_suffix(b"\r");
+    let Some((name, value)) = line.split_once(|&b| b == b':') else {
         return Ok(());
     };
-    let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
     // RFC 9112 §5.1: no whitespace between the field name and the colon.
     if name.is_empty() || name.last().is_some_and(u8::is_ascii_whitespace) {
         return Ok(());
     }
-    try_append_header_bytes(map, name, value)
+    try_append_header_bytes(map, name, value.trim_ascii())
 }
 
 /// Text that is not known to be fit for a terminal: what is not printable

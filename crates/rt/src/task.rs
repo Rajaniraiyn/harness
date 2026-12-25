@@ -35,7 +35,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem::{self, ManuallyDrop};
+use std::mem::{self, DropGuard, ManuallyDrop};
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::ptr::NonNull;
@@ -45,7 +45,7 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(not(windows))]
 use std::thread;
 
-use crate::loom::{AtomicU32, UnsafeCell, update_u32};
+use crate::loom::{AtomicU32, UnsafeCell};
 #[cfg(windows)]
 use crate::platform::windows::thread;
 use crate::waker::AtomicWaker;
@@ -267,7 +267,8 @@ where
     }
 
     fn update(&self, f: impl FnMut(u32) -> Option<u32>) -> Result<u32, u32> {
-        update_u32(&self.header.state, f)
+        let (set, fetch) = (Ordering::AcqRel, Ordering::Acquire);
+        self.header.state.try_update(set, fetch, f)
     }
 
     /// Drop the future, publish `out`, and hand the output to whoever is last.
@@ -665,7 +666,14 @@ pub(crate) fn run_turn(task: Runnable, pool: &'static dyn WorkerPool) {
     SLOT.with(|slot| {
         slot.set(Slot::Empty);
         POOL.set(Some(pool));
-        let end = EndTurn(slot);
+        // Close the turn, also on unwind: a task still in the slot (only
+        // after a panic) goes back to its scheduler.
+        let end = DropGuard::new(slot, |slot| {
+            POOL.set(None);
+            if let Slot::Full(p) = slot.replace(Slot::Off) {
+                Runnable(p).requeue();
+            }
+        });
         // Each run hands over the slot's task, if any; one still there
         // after the budget is the rest.
         let rest = (0..TURN_BUDGET).try_fold(task, |task, _| {
@@ -679,38 +687,12 @@ pub(crate) fn run_turn(task: Runnable, pool: &'static dyn WorkerPool) {
     });
 }
 
-/// Closes a worker turn, also on unwind: clears [`POOL`] and turns the slot off,
-/// returning a task still in it (only after a panic) to its scheduler.
-struct EndTurn<'a>(&'a cell::Cell<Slot>);
-
-impl Drop for EndTurn<'_> {
-    fn drop(&mut self) {
-        POOL.set(None);
-        if let Slot::Full(p) = self.0.replace(Slot::Off) {
-            Runnable(p).requeue();
-        }
-    }
-}
-
-/// Reports the end of a [`block_turn`] to the turn's pool.
-struct Unblock(Option<&'static dyn WorkerPool>);
-
-impl Drop for Unblock {
-    fn drop(&mut self) {
-        if let Some(pool) = self.0 {
-            pool.unblock();
-        }
-    }
-}
-
 /// This worker is about to park (its slot is already off: [`off_turn`]):
 /// inside a turn, tell the pool until the guard drops.
-fn block_turn() -> Unblock {
-    let pool = POOL.get();
-    if let Some(pool) = pool {
-        pool.block();
-    }
-    Unblock(pool)
+fn block_turn() -> Option<impl Sized> {
+    let pool = POOL.get()?;
+    pool.block();
+    Some(DropGuard::new(pool, WorkerPool::unblock))
 }
 
 /// Run `f`, a blocking [`crate::run`] loop, outside this thread's worker
@@ -719,22 +701,14 @@ fn block_turn() -> Unblock {
 /// the interrupted turn. [`POOL`] stays, so parking still
 /// lends a stand-in.
 pub(crate) fn off_turn<R>(f: impl FnOnce() -> R) -> R {
-    /// Reopens the turn's slot, empty, also on unwind.
-    struct Back(bool);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            if self.0 {
-                SLOT.set(Slot::Empty);
-            }
-        }
-    }
     let on = SLOT.with(|slot| {
         if let Some(t) = take_slot(slot) {
             t.requeue();
         }
         !matches!(slot.replace(Slot::Off), Slot::Off)
     });
-    let _back = Back(on);
+    // Reopen it, empty, also on unwind.
+    let _back = on.then(|| DropGuard::new((), |()| SLOT.set(Slot::Empty)));
     f()
 }
 
