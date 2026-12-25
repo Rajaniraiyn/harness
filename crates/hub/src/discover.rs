@@ -1,11 +1,8 @@
-//! Repository discovery without OS access: a step-wise state machine the
-//! caller drives by answering stat and read requests.
-//!
-//! Walk up from the start directory to the first ancestor with a `.git`
-//! entry. A `.git` directory is the git dir; a `.git` file must start with
-//! `gitdir:` (linked worktrees, submodules) and names it. The object format
-//! (SHA-1 or SHA-256) comes from `extensions.objectFormat` in the config of
-//! the common dir (`commondir`, for a linked worktree) or the git dir.
+//! Which repository a directory is in: up to the first ancestor with a
+//! `.git`. A directory is the git dir; a file (linked worktrees, submodules)
+//! begins with `gitdir:` and names it. The object format (SHA-1 or SHA-256)
+//! is `extensions.objectFormat` in the config of the common dir (`commondir`,
+//! for a linked worktree) or the git dir.
 
 use std::path::{Path, PathBuf};
 
@@ -14,11 +11,7 @@ use find::Hash;
 /// A work tree's index and how its paths relate to the start directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repo {
-    /// The work-tree root (the ancestor holding `.git`).
-    pub work_tree: PathBuf,
-    /// The git dir (`.git`, or what a `.git` file points at).
-    pub git_dir: PathBuf,
-    /// `git_dir/index`: the file to read and to stat for staleness.
+    /// The file to read and to stat for staleness.
     pub index: PathBuf,
     /// Start directory relative to the work tree, `/`-separated with a
     /// trailing `/` (empty at the root). Listed paths have it removed.
@@ -27,193 +20,46 @@ pub struct Repo {
     pub hash: Hash,
 }
 
-/// What a stat found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// A directory.
-    Dir,
-    /// Anything else that exists (a file).
-    File,
-}
-
-/// What [`Discover`] needs next.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    /// Stat this path (following symlinks); answer [`Answer::Stat`].
-    Stat(PathBuf),
-    /// Read this whole file; answer [`Answer::Read`].
-    Read(PathBuf),
-    /// Finished: the repository, or `None` outside a work tree.
-    Done(Option<Repo>),
-}
-
-/// The caller's answer to the previous [`Step`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Answer {
-    /// The first call (no request answered yet).
-    Start,
-    /// Result of a [`Step::Stat`]: `None` when the path does not exist.
-    Stat(Option<Kind>),
-    /// Result of a [`Step::Read`]: `None` when it cannot be read.
-    Read(Option<Vec<u8>>),
-}
-
-#[derive(Clone, Debug)]
-enum State {
-    /// Next: stat `ancestors[i]/.git`.
-    Walk(usize),
-    /// Stat of `ancestors[i]/.git` asked.
-    Statted(usize),
-    /// Read of the `.git` file of `ancestors[i]` asked.
-    Link(usize),
-    /// Read of `git_dir/commondir` asked.
-    Common(Found),
-    /// Read of `common/config` asked.
-    Config(Found),
-    Done,
-}
-
-#[derive(Clone, Debug)]
-struct Found {
-    root: usize,
-    git_dir: PathBuf,
-}
-
-/// Step-wise repository discovery (sans-IO). Construct with an absolute
-/// start directory, then call [`step`](Self::step) with [`Answer::Start`]
-/// and afterwards with the answer to each request until [`Step::Done`].
-///
-/// An answer of the wrong kind counts as "not found" / "unreadable".
-#[derive(Clone, Debug)]
-pub(crate) struct Discover {
-    dir: PathBuf,
-    ancestors: Vec<PathBuf>,
-    state: State,
-}
-
-impl Discover {
-    /// Discovery from `dir`, which should be absolute (the caller resolves
-    /// it: `std::path::absolute` reads the current directory).
-    pub(crate) fn new(dir: &Path) -> Self {
-        Self {
-            dir: dir.to_path_buf(),
-            ancestors: dir.ancestors().map(Path::to_path_buf).collect(),
-            state: State::Walk(0),
-        }
-    }
-
-    /// Advance with the answer to the last request.
-    pub(crate) fn step(&mut self, answer: Answer) -> Step {
-        let state = std::mem::replace(&mut self.state, State::Done);
-        match (state, answer) {
-            (State::Walk(i), _) => self.walk(i),
-            (State::Statted(i), Answer::Stat(Some(Kind::Dir))) => {
-                let git_dir = self.ancestors[i].join(".git");
-                self.found(i, git_dir)
-            }
-            (State::Statted(i), Answer::Stat(Some(Kind::File))) => {
-                self.state = State::Link(i);
-                Step::Read(self.ancestors[i].join(".git"))
-            }
-            (State::Statted(i), _) => self.walk(i + 1),
-            (State::Link(i), Answer::Read(Some(bytes))) => {
-                // `gitdir: <path>`: anything else stops the walk (as git does).
-                let Some(rest) = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|s| s.strip_prefix("gitdir:"))
-                else {
-                    return self.finish(None);
-                };
-                let git_dir = self.ancestors[i].join(rest.trim());
-                self.found(i, git_dir)
-            }
-            (State::Link(_) | State::Done, _) => self.finish(None),
-            (State::Common(f), answer) => {
-                let common = match answer {
-                    Answer::Read(Some(bytes)) => match std::str::from_utf8(&bytes) {
-                        Ok(c) => f.git_dir.join(c.trim()),
-                        Err(_) => f.git_dir.clone(),
-                    },
-                    _ => f.git_dir.clone(),
-                };
-                let config = common.join("config");
-                self.state = State::Config(f);
-                Step::Read(config)
-            }
-            (State::Config(f), answer) => {
-                let sha256 = match answer {
-                    Answer::Read(Some(bytes)) => {
-                        std::str::from_utf8(&bytes).is_ok_and(object_format_sha256)
-                    }
-                    _ => false,
-                };
-                let repo = self.repo(f, if sha256 { Hash::Sha256 } else { Hash::Sha1 });
-                self.finish(repo)
-            }
-        }
-    }
-
-    fn walk(&mut self, i: usize) -> Step {
-        match self.ancestors.get(i) {
-            Some(root) => {
-                let dot = root.join(".git");
-                self.state = State::Statted(i);
-                Step::Stat(dot)
-            }
-            None => self.finish(None),
-        }
-    }
-
-    fn found(&mut self, root: usize, git_dir: PathBuf) -> Step {
-        let commondir = git_dir.join("commondir");
-        self.state = State::Common(Found { root, git_dir });
-        Step::Read(commondir)
-    }
-
-    fn finish(&mut self, repo: Option<Repo>) -> Step {
-        self.state = State::Done;
-        Step::Done(repo)
-    }
-
-    fn repo(&self, f: Found, hash: Hash) -> Option<Repo> {
-        let root = &self.ancestors[f.root];
+/// The repository `cwd` (an absolute path) is in, if it is in one.
+pub async fn discover(fs: &dyn os::Fs, cwd: &Path) -> Option<Repo> {
+    let text = async |path: PathBuf| String::from_utf8(fs.read(&path).await.ok()?).ok();
+    for root in cwd.ancestors() {
+        let dot = root.join(".git");
+        let Ok(meta) = fs.metadata(&dot).await else {
+            continue;
+        };
+        let git_dir = if meta.is_dir {
+            dot
+        } else {
+            // Anything else stops the walk (as git does).
+            let link = text(dot).await?;
+            root.join(link.strip_prefix("gitdir:")?.trim())
+        };
+        let common = text(git_dir.join("commondir")).await;
+        let common = common.map_or_else(|| git_dir.clone(), |to| git_dir.join(to.trim()));
+        let config = text(common.join("config")).await;
         let mut prefix = String::new();
-        for part in self.dir.strip_prefix(root).ok()?.components() {
+        for part in cwd.strip_prefix(root).ok()?.components() {
             prefix.push_str(part.as_os_str().to_str()?);
             prefix.push('/');
         }
-        Some(Repo {
-            work_tree: root.clone(),
-            index: f.git_dir.join("index"),
-            git_dir: f.git_dir,
+        return Some(Repo {
+            index: git_dir.join("index"),
             prefix,
-            hash,
-        })
+            hash: match config {
+                Some(config) if object_format_sha256(&config) => Hash::Sha256,
+                _ => Hash::Sha1,
+            },
+        });
     }
-}
-
-/// The repository `cwd` (an absolute path) is in, if it is in one.
-pub async fn discover(fs: &dyn os::Fs, cwd: &Path) -> Option<Repo> {
-    let mut d = Discover::new(cwd);
-    let mut answer = Answer::Start;
-    loop {
-        answer = match d.step(answer) {
-            Step::Stat(p) => Answer::Stat(match fs.metadata(&p).await {
-                Ok(m) if m.is_dir => Some(Kind::Dir),
-                Ok(_) => Some(Kind::File),
-                Err(_) => None,
-            }),
-            Step::Read(p) => Answer::Read(fs.read(&p).await.ok()),
-            Step::Done(repo) => return repo,
-        };
-    }
+    None
 }
 
 /// `objectFormat` under `[extensions]` is `sha256` in git config text (the
 /// last setting wins; section and key names are case-insensitive, values may
 /// be quoted and followed by a `#` / `;` comment). Subsections, includes and
 /// continuation lines are not handled.
-pub(crate) fn object_format_sha256(config: &str) -> bool {
+fn object_format_sha256(config: &str) -> bool {
     let mut in_extensions = false;
     let mut sha256 = false;
     for line in config.lines() {
@@ -238,51 +84,56 @@ pub(crate) fn object_format_sha256(config: &str) -> bool {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::future::ready;
+    use std::io;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
-    /// An in-memory tree: directories and files by path.
+    /// An in-memory tree: directories (without bytes) and files by path.
     #[derive(Default)]
-    struct Tree {
-        dirs: Vec<PathBuf>,
-        files: BTreeMap<PathBuf, Vec<u8>>,
-    }
+    struct Tree(BTreeMap<PathBuf, Option<Vec<u8>>>);
 
     impl Tree {
         fn dir(mut self, p: &str) -> Self {
-            self.dirs.push(PathBuf::from(p));
+            self.0.insert(p.into(), None);
             self
         }
+
         fn file(mut self, p: &str, body: &str) -> Self {
-            self.files
-                .insert(PathBuf::from(p), body.as_bytes().to_vec());
+            self.0.insert(p.into(), Some(body.into()));
             self
         }
     }
 
-    impl Tree {
-        fn kind(&self, path: &Path) -> Option<Kind> {
-            if self.dirs.iter().any(|d| d == path) {
-                Some(Kind::Dir)
-            } else if self.files.contains_key(path) {
-                Some(Kind::File)
-            } else {
-                None
-            }
+    impl os::Fs for Tree {
+        fn read<'a>(&'a self, path: &'a Path) -> os::BoxFuture<'a, io::Result<Vec<u8>>> {
+            let file = self.0.get(path).cloned().flatten();
+            Box::pin(ready(file.ok_or_else(|| io::ErrorKind::NotFound.into())))
         }
-        fn read(&self, path: &Path) -> Option<Vec<u8>> {
-            self.files.get(path).cloned()
+
+        fn metadata<'a>(&'a self, path: &'a Path) -> os::BoxFuture<'a, io::Result<os::Meta>> {
+            let meta = self.0.get(path).map(|file| os::Meta {
+                len: 0,
+                modified_ns: None,
+                is_dir: file.is_none(),
+            });
+            Box::pin(ready(meta.ok_or_else(|| io::ErrorKind::NotFound.into())))
+        }
+
+        fn write_atomic<'a>(
+            &'a self,
+            _: &'a Path,
+            _: Vec<u8>,
+        ) -> os::BoxFuture<'a, io::Result<()>> {
+            unreachable!("it only looks")
         }
     }
 
-    /// Run [`Discover`] to completion against `probe`. `None` outside a work tree.
-    fn discover(dir: &Path, probe: &Tree) -> Option<Repo> {
-        let mut d = Discover::new(dir);
-        let mut answer = Answer::Start;
-        loop {
-            answer = match d.step(answer) {
-                Step::Stat(p) => Answer::Stat(probe.kind(&p)),
-                Step::Read(p) => Answer::Read(probe.read(&p)),
-                Step::Done(repo) => return repo,
-            };
+    fn discover(dir: &Path, tree: &Tree) -> Option<Repo> {
+        let found = pin!(super::discover(tree, dir));
+        match found.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(found) => found,
+            Poll::Pending => unreachable!("nothing takes time"),
         }
     }
 
@@ -290,7 +141,6 @@ mod tests {
     fn finds_the_nearest_git_dir_and_prefix() {
         let t = Tree::default().dir("/w/.git").dir("/w/a/b");
         let r = discover(Path::new("/w/a/b"), &t).expect("repo");
-        assert_eq!(r.work_tree, Path::new("/w"));
         assert_eq!(r.index, Path::new("/w/.git/index"));
         assert_eq!(r.prefix, "a/b/");
         assert_eq!(r.hash, Hash::Sha1);
@@ -307,7 +157,7 @@ mod tests {
                 "[extensions]\nobjectformat=sha256\n",
             );
         let r = discover(Path::new("/w/sub/x"), &t).expect("submodule");
-        assert_eq!(r.git_dir, Path::new("/w/sub/../.git/modules/sub"));
+        assert_eq!(r.index, Path::new("/w/sub/../.git/modules/sub/index"));
         assert_eq!(r.prefix, "x/");
         assert_eq!(r.hash, Hash::Sha256);
         // A linked worktree: config lives in the common dir.
@@ -324,18 +174,6 @@ mod tests {
         // A `.git` file without `gitdir:` stops the walk.
         let t = Tree::default().dir("/.git").file("/w/.git", "nonsense");
         assert_eq!(discover(Path::new("/w"), &t), None);
-    }
-
-    #[test]
-    fn wrong_answers_are_not_found() {
-        let mut d = Discover::new(Path::new("/w"));
-        assert_eq!(d.step(Answer::Start), Step::Stat(PathBuf::from("/w/.git")));
-        assert_eq!(
-            d.step(Answer::Read(None)),
-            Step::Stat(PathBuf::from("/.git"))
-        );
-        assert_eq!(d.step(Answer::Stat(None)), Step::Done(None));
-        assert_eq!(d.step(Answer::Start), Step::Done(None), "stays done");
     }
 
     #[test]
