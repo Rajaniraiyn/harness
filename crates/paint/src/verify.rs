@@ -371,7 +371,7 @@ mod tests {
         let f = frame(&mut p, &v, Size::new(20, 2));
         assert_eq!(f.matches("\r\n").count(), 1, "{f:?}");
         assert!(
-            f.contains("› c") && f.contains("\x1b[2m 3/3\x1b[0m"),
+            f.contains("› \x1b[0m\x1b[7mc") && f.contains("\x1b[2m 3/3\x1b[0m"),
             "{f:?}"
         );
         let f = frame(&mut Painter::new(STYLED), &v, Size::new(4, 2));
