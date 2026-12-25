@@ -63,7 +63,8 @@ impl Request {
         HeaderValue: TryFrom<V>,
     {
         let name = name.as_ref();
-        let name = HeaderName::try_from(name)
+        let name = name
+            .parse::<HeaderName>()
             .map_err(|_| NetError::Invalid(format!("header name {}", crate::util::Plain(name))))?;
         let mut value = HeaderValue::try_from(value)
             .map_err(|_| NetError::Invalid(format!("header value for {name}")))?;

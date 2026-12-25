@@ -258,7 +258,7 @@ impl HeaderName {
     /// # Errors
     /// Not a token.
     pub fn from_bytes(name: &[u8]) -> Result<Self, Malformed> {
-        std::str::from_utf8(name).map_or(Err(Malformed("not a token")), Self::try_from)
+        std::str::from_utf8(name).map_or(Err(Malformed("not a token")), str::parse)
     }
 
     /// The name, in lowercase.
@@ -267,10 +267,10 @@ impl HeaderName {
     }
 }
 
-impl TryFrom<&str> for HeaderName {
-    type Error = Malformed;
+impl std::str::FromStr for HeaderName {
+    type Err = Malformed;
 
-    fn try_from(name: &str) -> Result<Self, Malformed> {
+    fn from_str(name: &str) -> Result<Self, Malformed> {
         if !is_token(name.as_bytes()) {
             return Err(Malformed("not a token"));
         }
@@ -369,6 +369,10 @@ impl HeaderValue {
     }
 }
 
+#[expect(
+    clippy::try_from_instead_of_from_str,
+    reason = "`Request::header` takes whatever can be tried"
+)]
 impl TryFrom<&str> for HeaderValue {
     type Error = Malformed;
 

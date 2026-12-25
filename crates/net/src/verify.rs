@@ -311,7 +311,7 @@ pub(crate) fn prop_header_map_oracle(ops: &[(u8, u8, u8)]) {
     let mut theirs = http::HeaderMap::new();
     for &(op, name, value) in ops {
         let raw = FIELDS[usize::from(name) % FIELDS.len()];
-        let n = HeaderName::try_from(raw).expect("a field name");
+        let n = raw.parse::<HeaderName>().expect("a field name");
         let t = http::HeaderName::try_from(raw).expect("a field name");
         let digits = value.to_string();
         let v = HeaderValue::try_from(digits.as_str()).expect("digits");
