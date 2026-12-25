@@ -112,7 +112,7 @@ impl Sse {
             }
             let mut line = if whole { part } else { &self.line };
             if !core::mem::replace(&mut self.begun, true) {
-                line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+                line = line.trim_prefix(b"\xef\xbb\xbf");
             }
             if line.is_empty() {
                 if let Some(data) = held.take() {
@@ -124,7 +124,7 @@ impl Sse {
             } else if let Some(value) = data_of(line) {
                 if whole && held.is_none() && self.data.is_empty() {
                     // `line` is a slice of `part`, which outlives this turn.
-                    held = data_of(part.strip_prefix(b"\xef\xbb\xbf").unwrap_or(part));
+                    held = data_of(part.trim_prefix(b"\xef\xbb\xbf"));
                 } else {
                     keep(&mut self.data, held.take());
                     keep(&mut self.data, Some(value));

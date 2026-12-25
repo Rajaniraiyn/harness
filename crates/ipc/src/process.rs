@@ -82,10 +82,7 @@ pub fn hurry_up() {
 }
 
 fn check(done: i32) -> io::Result<()> {
-    if done == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    (done != 0).ok_or_else(io::Error::last_os_error)
 }
 
 /// With the zero at its end that says where that is.

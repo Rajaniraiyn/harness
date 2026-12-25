@@ -37,8 +37,7 @@ const _: () = assert!(crate::MAX_PATH <= u16::MAX as usize, "a length fits");
 
 impl Entry {
     fn new(start: usize, path: &str) -> Self {
-        let trimmed = path.strip_suffix('/').unwrap_or(path);
-        let base = trimmed.rfind('/').map_or(0, |i| i + 1);
+        let base = path.trim_suffix('/').rfind('/').map_or(0, |i| i + 1);
         Self {
             start: start as u32,
             len: path.len() as u16,

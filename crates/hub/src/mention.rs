@@ -64,12 +64,9 @@ pub(crate) fn mention_text(path: &str, quote: &str) -> String {
 /// The path [`mention_text`] inserted, undoing it exactly once (the path
 /// may itself start with `@`).
 pub(crate) fn mentioned_path(insert: &str) -> &str {
-    let text = insert.trim_end();
-    let text = text.strip_prefix('@').unwrap_or(text);
-    match text.strip_prefix('"') {
-        Some(quoted) => quoted.strip_suffix('"').unwrap_or(quoted),
-        None => text,
-    }
+    let text = insert.trim_end().trim_prefix('@');
+    let quoted = text.strip_prefix('"');
+    quoted.map_or(text, |path| path.trim_suffix('"'))
 }
 
 /// What a search hit is as a suggestion.

@@ -11,11 +11,10 @@ use crate::util::parse_u64;
 /// Status code of an `HTTP/x[.y] NNN[ reason]` line: exactly three digits
 /// followed by the end, a space, CR or LF.
 pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
-    let rest = line.strip_prefix(b"HTTP/")?;
-    let sp = rest.iter().position(|&b| b == b' ')?;
-    let code = parse_u64(rest.get(sp + 1..sp + 4)?)?;
-    let ends = matches!(rest.get(sp + 4), None | Some(b' ' | b'\r' | b'\n'));
-    ends.then(|| u16::try_from(code).ok()).flatten()
+    let (_, rest) = line.strip_prefix(b"HTTP/")?.split_once(|&b| b == b' ')?;
+    let (code, rest) = rest.split_first_chunk::<3>()?;
+    let code = parse_u64(code)?.try_into().ok()?;
+    matches!(rest, [] | [b' ' | b'\r' | b'\n', ..]).then_some(code)
 }
 
 /// `true` when the list field `name` names `token` (case-insensitive),
