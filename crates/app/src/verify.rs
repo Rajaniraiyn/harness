@@ -35,7 +35,7 @@ fn shown(events: impl IntoIterator<Item = Event>, color: bool) -> Vec<String> {
 /// However prose was cut on its way, it looks the same. Without colors every
 /// line comes out as it went in: only blank ones at the ends are gone, and
 /// those that follow another (outside of code); and carriage returns before
-/// line ends.
+/// line ends and at the beginning.
 pub(crate) fn prop_prose(pieces: &[String]) {
     let said = |text: &String| Event::Text { text: text.clone() };
     let text = pieces.concat();
@@ -48,7 +48,8 @@ pub(crate) fn prop_prose(pieces: &[String]) {
         }
         // (The first sets the reply apart.)
         assert!(whole.is_empty() || blank(&whole[0]));
-        let mut want = text.split('\n').map(|l| l.trim_end_matches('\r'));
+        let body = text.trim_start_matches(['\n', '\r']);
+        let mut want = body.split('\n').map(|l| l.trim_end_matches('\r'));
         for line in whole.iter().filter(|l| !blank(l)) {
             assert_eq!(want.find(|l| !l.trim().is_empty()), Some(line.text()));
         }
@@ -139,6 +140,7 @@ mod tests {
             .with_type::<Vec<String>>()
             .for_each(|p| prop_prose(p));
         prop_prose(&["\n\na\r".into(), "\n\nb".into()]);
+        prop_prose(&["\r\0".into()]);
     }
 
     /// Text that is mostly line breaks.

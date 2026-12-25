@@ -65,14 +65,17 @@ fn words(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// Every letter and digit is shown, in order: only marks go.
-fn prop_nothing_is_lost(text: &str) {
-    // (But for an address that is its own text.)
-    let own = |(at, _): (usize, &str)| {
+/// Whether an address may be its own text, which is shown once.
+fn has_own_address(text: &str) -> bool {
+    text.match_indices("](").any(|(at, _)| {
         let name = text[..at].rsplit('[').next();
         name.is_some_and(|name| !name.is_empty() && text[at + 2..].starts_with(name))
-    };
-    if text.match_indices("](").any(own) {
+    })
+}
+
+/// Every letter and digit is shown, in order: only marks go.
+fn prop_nothing_is_lost(text: &str) {
+    if has_own_address(text) {
         return;
     }
     let shown = plain(text);
@@ -93,6 +96,9 @@ fn prop_peek_is_a_beginning(text: &str) {
         let same = md;
         md.peek(&last[..end], &mut |s, _| shown.push_str(s));
         assert_eq!(md, same);
+        if has_own_address(&last[..end]) {
+            continue;
+        }
         assert_eq!(words(&shown), words(&last[..end]), "{:?}", &last[..end]);
     }
 }
@@ -104,6 +110,7 @@ const PIECES: [&str; 32] = [
 
 #[test]
 fn any_text() {
+    prop_peek_is_a_beginning("[word](word)");
     bolero::check!().with_type::<Vec<u8>>().for_each(|pieces| {
         let pieces = pieces
             .iter()

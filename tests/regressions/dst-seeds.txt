@@ -994,3 +994,5 @@ hub 105  # panic: assertion `left == right` failed: all see the same  left: [Sai
 hub 130  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 17738160644900933434" }, Text { text: "r00jfvuq stream back\\slash ha
 app 14  # a socket counts whole messages for its silence, the server any byte (world)
 app 21  # the same
+search 1294  # the check: gpt-5 takes no effort max
+search 5876  # the check: a message that has an old one in it may repeat

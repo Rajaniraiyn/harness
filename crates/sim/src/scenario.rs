@@ -524,6 +524,7 @@ impl Gen {
         if !["gpt-5", "gpt-6", "gpt-7"]
             .iter()
             .any(|m| model.ends_with(m))
+            || (model.ends_with("gpt-5") && self.effort == Some("max"))
         {
             self.effort = None;
         }

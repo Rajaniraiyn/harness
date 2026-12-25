@@ -510,11 +510,10 @@ fn transcript(o: &Outcome<'_>, bad: &mut Vec<String>) {
         }
     }
     for t in &turns[..first] {
-        let want = turns
-            .iter()
-            .filter(|u| u.text().contains(t.nonce.as_str()))
-            .count();
-        if tr.count(&t.nonce) > want && !t.may_repeat && bad.strict {
+        let holders = turns.iter().filter(|u| u.text().contains(t.nonce.as_str()));
+        let want = holders.clone().count();
+        let repeats = holders.clone().any(|u| u.may_repeat);
+        if tr.count(&t.nonce) > want && !repeats && bad.strict {
             bad.extra(format!(
                 "message {} (before /clear) shown too often",
                 t.nonce
