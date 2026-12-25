@@ -3,6 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::codec::Decode;
 use crate::write::plain;
 
 /// Containers nested deeper than this are refused (no unbounded recursion on
@@ -136,7 +137,6 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     /// Malformed text.
-    // (One for all types: the derives' code is mostly this.)
     pub fn field(&mut self, names: &[&str]) -> Result<Option<usize>> {
         while let Some(key) = self.key()? {
             let known = names.iter().position(|&n| n == key);
@@ -148,13 +148,76 @@ impl<'a> Reader<'a> {
         Ok(None)
     }
 
-    /// [`open_tagged`](Self::open_tagged), and which of `names` the tag is.
+    /// Pass over the object that is next. Where its members of these `names`
+    /// are goes to `places`, for [`may`](Self::may) and [`must`](Self::must);
+    /// of two with one name, the last is.
+    ///
+    /// # Errors
+    /// Malformed text, or no object.
+    pub fn object(&mut self, names: &[&str], places: &mut [usize]) -> Result<()> {
+        self.open(b'{')?;
+        self.places(names, places)
+    }
+
+    /// [`object`](Self::object), whose string member `key` says which of
+    /// `known` it is, and so its names. `None`: no such; it is still open.
     ///
     /// # Errors
     /// The same.
-    pub fn variant(&mut self, key: &str, names: &[&str]) -> Result<Option<usize>> {
+    pub fn variant(
+        &mut self,
+        key: &str,
+        known: &[(&str, &[&str])],
+        places: &mut [usize],
+    ) -> Result<Option<usize>> {
         let tag = self.open_tagged(key)?;
-        Ok(names.iter().position(|&n| n == tag))
+        let found = known.iter().position(|(name, _)| *name == tag);
+        if let Some(at) = found {
+            self.places(known[at].1, places)?;
+        }
+        Ok(found)
+    }
+
+    // (Members are found first and read then. That passes over them twice,
+    // and spares each type a loop and a place for what it has so far.)
+    fn places(&mut self, names: &[&str], places: &mut [usize]) -> Result<()> {
+        while let Some(at) = self.field(names)? {
+            self.peek();
+            places[at] = self.at;
+            self.skip()?;
+        }
+        Ok(())
+    }
+
+    /// The member at `place` of the object just passed over; `None` if there
+    /// is none (0), or `null`.
+    ///
+    /// # Errors
+    /// It is no `T`.
+    pub fn may<T: Decode<'a>>(&self, place: usize) -> Result<Option<T>> {
+        if place == 0 {
+            return Ok(None);
+        }
+        Option::decode(&mut self.member(place))
+    }
+
+    /// The same, where there has to be one: else it is `missing`.
+    ///
+    /// # Errors
+    /// The same.
+    pub fn must<T: Decode<'a>>(&self, place: usize, missing: &'static str) -> Result<T> {
+        if place == 0 {
+            return self.fail(missing);
+        }
+        T::decode(&mut self.member(place))
+    }
+
+    fn member(&self, place: usize) -> Self {
+        Self {
+            at: place,
+            depth: self.depth + 1,
+            ..*self
+        }
     }
 
     /// Whether the open array has another item, which is next.

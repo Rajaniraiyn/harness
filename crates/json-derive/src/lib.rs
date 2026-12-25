@@ -2,8 +2,8 @@
 //! re-exports them and documents the attributes).
 //!
 //! Each derive writes the code one would write by hand for that one type: a
-//! decoder is a loop over the object's keys with a `match` on their names,
-//! filling the fields in place; an encoder is a run of string literals (keys,
+//! decoder is a list of the fields' names, for one function that finds them,
+//! and reads each where it is; an encoder is a run of string literals (keys,
 //! tags, brackets and commas merged at compile time) and field writes; a
 //! schema is one string constant.
 #![forbid(unsafe_code)]

@@ -2,8 +2,8 @@
 //!
 //! There is no document tree and no generic data model in between. The
 //! derives write, for each type, the code one would write by hand: decoding
-//! is one pass over the text with a `match` on the keys, borrowing strings
-//! where it can; encoding appends string literals and fields to one buffer.
+//! finds an object's members and then reads each, borrowing strings where it
+//! can; encoding appends string literals and fields to one buffer.
 //! Both are strict (RFC 8259; nesting up to [`MAX_DEPTH`]).
 //!
 //! ```
