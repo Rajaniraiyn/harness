@@ -178,45 +178,14 @@ pub struct View<'a> {
     pub unchanged: Option<Unchanged>,
 }
 
-const CYAN: Sgr = Sgr::Fg(Color::Ansi(6));
-const RESET: &[u8] = seq![Seq::Style(&[Sgr::Reset])];
-
-/// The painter's own decorations (empty when color is off).
-#[derive(Clone, Copy, Debug)]
-struct Deco {
-    reset: &'static [u8],
-    dim: &'static [u8],
-    placeholder: &'static [u8],
-    token: &'static [u8],
-    active: &'static [u8],
-    sel: &'static [u8],
-    /// What to look at: a match, the prompt.
-    mark: &'static [u8],
-}
-
-impl Deco {
-    const OFF: Self = Self {
-        reset: b"",
-        dim: b"",
-        placeholder: b"",
-        token: b"",
-        active: b"",
-        sel: b"",
-        mark: b"",
-    };
-    const ON: Self = Self {
-        reset: RESET,
-        dim: seq![Seq::Style(&[Sgr::Dim])],
-        placeholder: seq![Seq::Style(&[Sgr::Dim, Sgr::Italic])],
-        token: seq![Seq::Style(&[Sgr::Bold, CYAN])],
-        active: seq![Seq::Style(&[Sgr::Underline, CYAN])],
-        sel: seq![Seq::Style(&[Sgr::Bold])],
-        mark: seq![Seq::Style(&[Sgr::Bold, CYAN])],
-    };
-}
+const PLAIN: Style = Style::PLAIN;
+/// What to look at: a match, the prompt, a token.
+const MARK: Style = PLAIN.bold().fg(Color(6));
+/// What the menu is about.
+const ACTIVE: Style = PLAIN.underline().fg(Color(6));
 
 /// Gutter marks for hidden rows (above, below): none, `↓`, `↑`, `↕`.
-const HIDDEN: [Option<char>; 4] = [None, Some('↓'), Some('↑'), Some('↕')];
+const HIDDEN: [&str; 4] = ["", "↓", "↑", "↕"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Dim {
@@ -600,7 +569,15 @@ impl Painter {
     /// Final frame: the whole input (no window, menu or placeholder),
     /// then the cursor on a fresh line below it. OSC 133 `C` follows.
     pub fn finish(&mut self, view: &View<'_>, size: Size, out: &mut Vec<u8>) {
-        self.paint(view, Dim::of(size), out, true);
+        let view = View {
+            placeholder: "",
+            menu: None,
+            notes: &[],
+            footer: None,
+            live: None,
+            ..view.clone()
+        };
+        self.paint(&view, Dim::of(size), out, true);
     }
 
     /// Leave the region as it is (minus the menu) and put the cursor
@@ -676,13 +653,10 @@ impl Painter {
         if !moved {
             return None;
         }
-        let r = row_range(view.text, row);
-        let toks = self.toks_in(r.clone());
-        let mut rp = core::mem::take(&mut self.rp);
-        rp.build(view.text, r, &self.toks[toks], view.tokens);
-        let at = offset_at(self.start_of(row, d.w), &rp.s, d.w, Pos { row: srow, col });
-        let pos = rp.buffer_at(view.text, at);
-        self.rp = rp;
+        self.build(view, row_range(view.text, row));
+        let to = Pos { row: srow, col };
+        let at = offset_at(self.start_of(row, d.w), &self.rp.s, d.w, to);
+        let pos = self.rp.buffer_at(view.text, at);
         self.goal = Some((pos, col));
         Some(pos)
     }
@@ -743,10 +717,6 @@ impl Painter {
     fn flush_above(&mut self, out: &mut Vec<u8>) {
         out.append(&mut self.above);
         self.above.shrink_to(KEEP);
-    }
-
-    fn deco(&self) -> Deco {
-        if self.caps.color { Deco::ON } else { Deco::OFF }
     }
 
     /// Recompute the prompt's pieces when it changed.
@@ -819,14 +789,28 @@ impl Painter {
         }
         self.sync_prompt(view.prompt);
         self.validate(view);
+        self.measure(view, w);
         let cursor = self.clamp_cursor(view);
-        let (row, pos) = self.measure(view, cursor, w);
+        let (row, pos) = self.locate(view, cursor, w);
         (cursor, row, pos)
     }
 
-    /// Bring the layout cache up to date; returns the cursor's buffer row and
-    /// its position within that row.
-    fn measure(&mut self, view: &View<'_>, cursor: usize, w: NonZeroUsize) -> (usize, Pos) {
+    /// Make `self.rp` the row `r`.
+    fn build(&mut self, view: &View<'_>, r: Range<usize>) {
+        let toks = self.toks_in(r.clone());
+        self.rp.build(view.text, r, &self.toks[toks], view.tokens);
+    }
+
+    /// The buffer row of offset `at` and the position within that row.
+    fn locate(&mut self, view: &View<'_>, at: usize, w: NonZeroUsize) -> (usize, Pos) {
+        let row = view.text[..at].matches('\n').count();
+        self.build(view, row_range(view.text, row));
+        let at = self.rp.painted_at(view.text, at);
+        (row, cursor_pos(self.start_of(row, w), &self.rp.s, at, w))
+    }
+
+    /// Bring the layout cache up to date.
+    fn measure(&mut self, view: &View<'_>, w: NonZeroUsize) {
         let text = view.text;
         let total = text.bytes().filter(|&b| b == b'\n').count() + 1;
         let cached = self.rows.len();
@@ -842,25 +826,14 @@ impl Painter {
             head..cached - tail,
             core::iter::repeat_n(Pos::ORIGIN, edited),
         );
-        let mut rp = core::mem::take(&mut self.rp);
         let mut at = row_offset(text, head);
         for i in head..head + edited {
             let r = at..text[at..].find('\n').map_or(text.len(), |k| at + k);
             at = r.end + 1;
-            let toks = self.toks_in(r.clone());
-            rp.build(text, r, &self.toks[toks], view.tokens);
-            self.rows[i] = layout(self.start_of(i, w), &rp.s, w);
+            self.build(view, r);
+            self.rows[i] = layout(self.start_of(i, w), &self.rp.s, w);
         }
-        let crow = text[..cursor].matches('\n').count();
-        let r = row_range(text, crow);
-        let toks = self.toks_in(r.clone());
-        rp.build(text, r, &self.toks[toks], view.tokens);
-        let pc = rp.painted_at(text, cursor);
-        let pos = cursor_pos(self.start_of(crow, w), &rp.s, pc, w);
-        self.rp = rp;
-        (crow, pos)
     }
-
     fn row_top(&self, i: usize) -> usize {
         self.rows[..i].iter().map(|&p| rows(p)).sum()
     }
@@ -951,17 +924,12 @@ impl Painter {
         }
         self.dim = d;
         let (cursor, crow, cpos) = self.prepare(view, d.w);
-        let items = if finish {
-            0
-        } else {
-            view.menu.map_or(0, |m| m.items.len())
-        };
         let (input, menu_rows, notes, footer) = budget(
             d.h,
-            if finish { usize::MAX } else { self.max_rows },
-            items,
-            if finish { 0 } else { view.notes.len() },
-            !finish && view.footer.is_some(),
+            self.max_rows,
+            view.menu.map_or(0, |m| m.items.len()),
+            view.notes.len(),
+            view.footer.is_some(),
         );
         let cur = self.row_top(crow) + cpos.row;
         let all = self.row_top(self.rows.len());
@@ -976,11 +944,7 @@ impl Painter {
         let below = menu_rows + footer;
         let room = d.h.get() - (wend - wtop).min(d.h.get()) - notes - below;
         self.take_live(view.live);
-        let tail = if finish {
-            Tail::default()
-        } else {
-            Tail::of(self.live.text(), d.w, room.min(d.h.get() / 2))
-        };
+        let tail = Tail::of(self.live.text(), d.w, room.min(d.h.get() / 2));
         let live_rows = tail.rows;
         let top = live_rows + notes;
         let target = Pos {
@@ -1019,7 +983,17 @@ impl Painter {
             body.extend_from_slice(b"\r\n");
         }
         let end = top + self.body(view, cursor, &mut body, (wtop, wend, all), finish);
-        self.paint_below(&mut body, view, menu_rows, footer);
+        if menu_rows > 0
+            && let Some(menu) = &view.menu
+        {
+            self.paint_menu(&mut body, view, menu, menu_rows);
+        }
+        if footer > 0
+            && let Some(line) = view.footer
+        {
+            body.extend_from_slice(b"\r\n");
+            self.paint_note(&mut body, line);
+        }
         out.extend_from_slice(&body);
         self.body = body;
         if finish {
@@ -1042,21 +1016,6 @@ impl Painter {
             menu: menu_rows,
             footer,
         };
-    }
-
-    /// The menu and the footer, in as many rows as they get.
-    fn paint_below(&mut self, f: &mut Vec<u8>, view: &View<'_>, menu: usize, footer: usize) {
-        if menu > 0
-            && let Some(m) = &view.menu
-        {
-            self.paint_menu(f, view, m, menu);
-        }
-        if footer > 0
-            && let Some(line) = view.footer
-        {
-            f.extend_from_slice(b"\r\n");
-            self.paint_note(f, line);
-        }
     }
 
     /// `line` is the unfinished one now; what it was is kept to compare.
@@ -1140,12 +1099,10 @@ impl Painter {
         let (wtop, wend, all) = win;
         let text = view.text;
         let w = self.dim.w;
-        let deco = self.deco();
-        let active = view.menu.filter(|_| !finish).and_then(|m| {
+        let active = view.menu.and_then(|m| {
             let start = m.start.min(cursor);
             (start < cursor && text.is_char_boundary(start)).then_some(start..cursor)
         });
-        let mut rp = core::mem::take(&mut self.rp);
         let mut gutter_shown = false;
         let (mut from, mut after, mut at) = (0, 0, 0);
         let nrows = self.rows.len();
@@ -1162,8 +1119,7 @@ impl Painter {
             if from >= wend {
                 break;
             }
-            let toks = self.toks_in(r.clone());
-            rp.build(text, r.clone(), &self.toks[toks], view.tokens);
+            self.build(view, r.clone());
             let start = self.start_of(i, w);
             let k0 = wtop.saturating_sub(from);
             let k1 = (wend - from).min(n);
@@ -1173,19 +1129,13 @@ impl Painter {
             let a = if k0 == 0 {
                 let above = wtop > 0 && !gutter_shown;
                 let below = wend < all && to >= wend;
-                self.lead(
-                    f,
-                    i,
-                    text.is_empty() && !finish,
-                    HIDDEN[usize::from(above) << 1 | usize::from(below)],
-                    deco,
-                    view,
-                );
+                let mark = HIDDEN[usize::from(above) << 1 | usize::from(below)];
+                self.lead(f, i, mark, view);
                 gutter_shown = true;
                 0
             } else {
                 // Clipped at the top: start mid-row at the right column.
-                let (a, p) = row_start(start, &rp.s, w, k0);
+                let (a, p) = row_start(start, &self.rp.s, w, k0);
                 for _ in k0..p.row.min(k1 - 1) {
                     f.extend_from_slice(b"\r\n");
                 }
@@ -1195,15 +1145,15 @@ impl Painter {
                 a
             };
             let b = if k1 == n {
-                rp.s.len()
+                self.rp.s.len()
             } else {
-                row_start(start, &rp.s, w, k1).0
+                row_start(start, &self.rp.s, w, k1).0
             };
             let query = active.as_ref().and_then(|q| {
                 let (lo, hi) = (q.start.max(r.start), q.end.min(r.end));
-                (lo < hi).then(|| rp.painted_at(text, lo)..rp.painted_at(text, hi))
+                (lo < hi).then(|| self.rp.painted_at(text, lo)..self.rp.painted_at(text, hi))
             });
-            paint_run(f, &rp, a..b, query.as_ref(), deco);
+            self.paint_run(f, a..b, query.unwrap_or_default());
             let last_row = i + 1 == nrows;
             let exact = k1 == n && end.col == 0 && end.row > k0;
             if exact && !(finish && last_row) {
@@ -1219,21 +1169,12 @@ impl Painter {
             after = from + last - wtop;
             from = to;
         }
-        self.rp = rp;
         after
     }
 
     /// What precedes buffer row `i`: the prompt (and placeholder) or the
     /// gutter (first cell replaced by `mark`), with OSC 133 A/B around it.
-    fn lead(
-        &self,
-        f: &mut Vec<u8>,
-        i: usize,
-        hint: bool,
-        mark: Option<char>,
-        s: Deco,
-        view: &View<'_>,
-    ) {
+    fn lead(&self, f: &mut Vec<u8>, i: usize, mark: &str, view: &View<'_>) {
         let osc = self.caps.osc133 && !self.running;
         if i == 0 {
             if osc {
@@ -1243,31 +1184,23 @@ impl Painter {
                     seq![Seq::Mark(Mark::Prompt)]
                 });
             }
-            f.extend_from_slice(s.mark);
-            f.extend_from_slice(self.prompt_text.as_bytes());
-            f.extend_from_slice(s.reset);
+            self.styled(f, MARK, &self.prompt_text);
             let w = self.dim.w;
             let pe = layout(Pos::ORIGIN, &self.prompt_text, w);
-            if hint && !view.placeholder.is_empty() && pe.col > 0 {
+            if view.text.is_empty() && pe.col > 0 {
                 let room = w.get() - 1 - pe.col;
                 let mut ph = String::new();
                 uni::visible(view.placeholder, &mut ph);
                 let cut = uni::col_to_offset(&ph, room);
-                if cut > 0 {
-                    f.extend_from_slice(s.placeholder);
-                    f.extend_from_slice(&ph.as_bytes()[..cut]);
-                    f.extend_from_slice(s.reset);
-                }
+                self.styled(f, PLAIN.dim().italic(), &ph[..cut]);
             }
         } else {
             if osc {
                 f.extend_from_slice(seq![Seq::Mark(Mark::Continuation)]);
             }
             let mut blank = self.gutter;
-            if let Some(m) = mark.filter(|_| blank > 0) {
-                f.extend_from_slice(s.dim);
-                push_char(f, m);
-                f.extend_from_slice(s.reset);
+            if blank > 0 && !mark.is_empty() {
+                self.styled(f, PLAIN.dim(), mark);
                 blank -= 1;
             }
             f.extend(core::iter::repeat_n(b' ', blank));
@@ -1279,106 +1212,81 @@ impl Painter {
 
     /// Suggestion rows under the input, indented under the query start; every
     /// row stays short of the last column so none wraps.
-    #[expect(
-        clippy::many_single_char_names,
-        reason = "layout math: rows, widths, frames"
-    )]
     fn paint_menu(&mut self, f: &mut Vec<u8>, view: &View<'_>, m: &Menu<'_>, rows: usize) {
-        let s = self.deco();
         let w = self.dim.w;
-        let text = view.text;
-        let start = text.floor_char_boundary(m.start);
-        let row = text[..start].matches('\n').count();
-        let r = row_range(text, row);
-        let toks = self.toks_in(r.clone());
-        let mut rp = core::mem::take(&mut self.rp);
-        rp.build(text, r, &self.toks[toks], view.tokens);
-        let pc = rp.painted_at(text, start);
-        let anchor = cursor_pos(self.start_of(row, w), &rp.s, pc, w).col;
-        let mut scratch = core::mem::take(&mut rp.scratch);
-        self.rp = rp;
-        let indent = anchor.min(w.get() / 2);
-        let room0 = w.get().saturating_sub(indent + 1);
+        let anchor = self
+            .locate(view, view.text.floor_char_boundary(m.start), w)
+            .1;
+        let indent = anchor.col.min(w.get() / 2);
+        let room = w.get().saturating_sub(indent + 1);
         let total = m.items.len();
         let sel = m.selected.min(total - 1);
         let (top, _) = window(m.top, sel, total, rows);
-        let hint = if total > rows {
-            format!(" {}/{total}", sel + 1)
-        } else {
-            String::new()
-        };
-        let hint = if hint.len() > room0 { "" } else { &hint };
-        for (k, item) in m.items[top..top + rows].iter().enumerate() {
-            let selected = top + k == sel;
-            let last = k + 1 == rows;
-            let mut room = room0.saturating_sub(if last { hint.len() } else { 0 });
+        let mut hint = String::new();
+        if total > rows {
+            hint = format!(" {}/{total}", sel + 1);
+        }
+        if hint.len() > room {
+            hint.clear();
+        }
+        let blank = " ".repeat(indent);
+        for (k, item) in (top..top + rows).zip(&m.items[top..]) {
+            let hint = if k + 1 == top + rows { &*hint } else { "" };
+            let room = room - hint.len();
             // (The sign, then the rest.)
-            let (sign, row_style, detail_style) = if selected {
-                ('›', s.sel, &b""[..])
+            let (sign, style, detail) = if k == sel {
+                (("›", MARK), PLAIN.bold(), PLAIN)
             } else {
-                (' ', &b""[..], s.dim)
+                ((" ", PLAIN), PLAIN, PLAIN.dim())
             };
-            f.extend_from_slice(b"\r\n");
-            f.extend(core::iter::repeat_n(b' ', indent));
+            let mut line = Line::new(&blank, PLAIN);
             if room > 0 {
-                if selected {
-                    f.extend_from_slice(s.mark);
-                }
-                push_char(f, sign);
-                if selected {
-                    f.extend_from_slice(s.reset);
-                    f.extend_from_slice(row_style);
-                }
-                room -= 1;
+                line.push(sign.0, sign.1);
             }
-            if room > 0 {
-                f.push(b' ');
-                room -= 1;
+            if room > 1 {
+                line.push(" ", PLAIN);
             }
-            room -= push_marked(
-                f,
-                item.label,
-                item.label_marks,
-                room,
-                s,
-                row_style,
-                &mut scratch,
-            );
+            let room = room.saturating_sub(2);
+            let room = room - push_marked(&mut line, item.label, item.label_marks, room, style);
             if !item.detail.is_empty() && room > 2 {
-                f.extend_from_slice(if selected { s.reset } else { b"" });
-                f.extend_from_slice(b"  ");
-                f.extend_from_slice(detail_style);
-                push_tail(
-                    f,
-                    item.detail,
-                    item.detail_marks,
-                    room - 2,
-                    s,
-                    detail_style,
-                    &mut scratch,
-                );
+                line.push("  ", PLAIN);
+                push_tail(&mut line, item.detail, item.detail_marks, room - 2, detail);
             }
-            f.extend_from_slice(s.reset);
-            if last && !hint.is_empty() {
-                f.extend_from_slice(s.dim);
-                f.extend_from_slice(hint.as_bytes());
-                f.extend_from_slice(s.reset);
+            line.push(hint, PLAIN.dim());
+            f.extend_from_slice(b"\r\n");
+            self.paint_note(f, &line);
+        }
+    }
+
+    /// `rp.s[run]` of a painted row: token labels marked, the query at
+    /// `active` underlined, the rest as is (already sanitized).
+    fn paint_run(&self, f: &mut Vec<u8>, run: Range<usize>, active: Range<usize>) {
+        for seg in &self.rp.segs {
+            let lo = seg.painted.start.max(run.start);
+            let hi = seg.painted.end.min(run.end).max(lo);
+            let (a, b) = (active.start.clamp(lo, hi), active.end.clamp(lo, hi));
+            let (style, within) = if seg.token {
+                (MARK, MARK)
+            } else {
+                (PLAIN, ACTIVE)
+            };
+            for (part, style) in [(lo..a, style), (a..b, within), (b..hi, style)] {
+                self.styled(f, style, &self.rp.s[part]);
             }
         }
-        self.rp.scratch = scratch;
     }
 
     /// `text` in `style`, as far as there are colors. Returns where in `f`
     /// it ends.
     fn styled(&self, f: &mut Vec<u8>, style: Style, text: &str) -> usize {
-        let styled = self.caps.color && style != Style::PLAIN;
+        let styled = self.caps.color && style != PLAIN && !text.is_empty();
         if styled {
             sgr(f, style);
         }
         f.extend_from_slice(text.as_bytes());
         let end = f.len();
         if styled {
-            f.extend_from_slice(RESET);
+            f.extend_from_slice(seq![Seq::Style(&[Sgr::Reset])]);
         }
         end
     }
@@ -1424,54 +1332,13 @@ fn row_range(text: &str, i: usize) -> Range<usize> {
     a..text[a..].find('\n').map_or(text.len(), |k| a + k)
 }
 
-/// `body[run]` of a painted row: token labels in the token style, the open
-/// query underlined, the rest as is (already sanitized).
-fn paint_run(
-    f: &mut Vec<u8>,
-    rp: &RowPaint,
-    run: Range<usize>,
-    active: Option<&Range<usize>>,
-    s: Deco,
-) {
-    let body = rp.s.as_bytes();
-    for seg in &rp.segs {
-        let (lo, hi) = (
-            seg.painted.start.max(run.start),
-            seg.painted.end.min(run.end),
-        );
-        if lo >= hi {
-            continue;
-        }
-        if seg.token {
-            f.extend_from_slice(s.token);
-            f.extend_from_slice(&body[lo..hi]);
-            f.extend_from_slice(s.reset);
-            continue;
-        }
-        match active.map(|a| (a.start.max(lo), a.end.min(hi))) {
-            Some((alo, ahi)) if alo < ahi => {
-                f.extend_from_slice(&body[lo..alo]);
-                f.extend_from_slice(s.active);
-                f.extend_from_slice(&body[alo..ahi]);
-                f.extend_from_slice(s.reset);
-                f.extend_from_slice(&body[ahi..hi]);
-            }
-            _ => f.extend_from_slice(&body[lo..hi]),
-        }
-    }
-}
-
-/// Append `text` sanitized within `room` columns, clusters starting at a byte
-/// in `marks` bold (then `restore`). Returns the columns used.
-fn push_marked(
-    f: &mut Vec<u8>,
-    text: &str,
-    marks: &[usize],
-    room: usize,
-    s: Deco,
-    restore: &[u8],
-    scratch: &mut String,
-) -> usize {
+/// Append what of `text` fits in `room` columns, clusters starting at a byte
+/// in `marks` marked. Returns the columns used.
+fn push_marked(line: &mut Line, text: &str, marks: &[usize], room: usize, style: Style) -> usize {
+    let mark = Style {
+        dim: style.dim,
+        ..MARK
+    };
     let mut used = 0;
     let mut marks = marks.iter().copied().peekable();
     for (i, g) in uni::grapheme_indices(text) {
@@ -1481,16 +1348,7 @@ fn push_marked(
         }
         while marks.next_if(|&m| m < i).is_some() {}
         let hit = marks.next_if(|&m| m < i + g.len()).is_some();
-        if hit {
-            f.extend_from_slice(s.mark);
-        }
-        scratch.clear();
-        uni::visible(g, scratch);
-        f.extend_from_slice(scratch.as_bytes());
-        if hit {
-            f.extend_from_slice(s.reset);
-            f.extend_from_slice(restore);
-        }
+        line.push(g, if hit { mark } else { style });
         used += w;
     }
     used
@@ -1498,44 +1356,22 @@ fn push_marked(
 
 /// [`push_marked`] keeping the end: when too long, the start is dropped for
 /// a leading `…`.
-fn push_tail(
-    f: &mut Vec<u8>,
-    text: &str,
-    marks: &[usize],
-    room: usize,
-    s: Deco,
-    restore: &[u8],
-    scratch: &mut String,
-) -> usize {
+fn push_tail(line: &mut Line, text: &str, marks: &[usize], room: usize, style: Style) {
     let cols = uni::cols(text);
-    if cols <= room {
-        return push_marked(f, text, marks, room, s, restore, scratch);
-    }
-    if room == 0 {
-        return 0;
-    }
-    let cut = cols + 1 - room;
-    let mut dropped = 0;
-    let mut skip = text.len();
-    for (i, g) in uni::grapheme_indices(text) {
-        dropped += uni::grapheme_cols(g);
-        if dropped >= cut {
+    let mut skip = 0;
+    if cols > room {
+        line.push("…", style);
+        let mut dropped = 0;
+        for (i, g) in uni::grapheme_indices(text) {
+            if dropped + room > cols {
+                break;
+            }
+            dropped += uni::grapheme_cols(g);
             skip = i + g.len();
-            break;
         }
     }
-    push_char(f, '…');
-    let shifted: Vec<usize> = marks
-        .iter()
-        .filter(|&&m| m >= skip)
-        .map(|m| m - skip)
-        .collect();
-    1 + push_marked(f, &text[skip..], &shifted, room - 1, s, restore, scratch)
-}
-
-fn push_char(f: &mut Vec<u8>, c: char) {
-    let mut b = [0; 4];
-    f.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+    let marks: Vec<usize> = marks.iter().filter_map(|m| m.checked_sub(skip)).collect();
+    push_marked(line, &text[skip..], &marks, room, style);
 }
 
 /// Vertical motion from row `from` to row `to` (relative rows, no scrolling).

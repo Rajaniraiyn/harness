@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(
             frame(&mut p, &v, size(20)),
             "\x1b[?25l\r\x1b[J\x1b[1;36m> \x1b[0m\x1b[4;36m@s\x1b[0m\
-             \r\n  \x1b[1;36m›\x1b[0m\x1b[1m \x1b[1;36ms\x1b[0m\x1b[1mrc/\x1b[0m\
+             \r\n  \x1b[1;36m›\x1b[0m \x1b[1;36ms\x1b[0m\x1b[1mrc/\x1b[0m\
              \r\n    main.rs  \x1b[2msrc/\x1b[0m\
              \x1b[2A\x1b[5G\x1b[?25h"
         );
@@ -382,7 +382,7 @@ mod tests {
         let f = frame(&mut p, &v, Size::new(20, 2));
         assert_eq!(f.matches("\r\n").count(), 1, "{f:?}");
         assert!(
-            f.contains("›\x1b[0m\x1b[1m c") && f.contains("\x1b[2m 3/3\x1b[0m"),
+            f.contains("›\x1b[0m \x1b[1mc") && f.contains("\x1b[2m 3/3\x1b[0m"),
             "{f:?}"
         );
         let f = frame(&mut Painter::new(STYLED), &v, Size::new(4, 2));
@@ -413,7 +413,7 @@ mod tests {
         assert!(f.contains("see \x1b[4;36m@s\x1b[0m"), "{f:?}");
         assert!(f.contains("\x1b[2m↓\x1b[0m"), "rows below hidden: {f:?}");
         assert!(
-            !f.contains("omega") && f.contains("      \x1b[1;36m›\x1b[0m\x1b[1m \x1b[1;36ms"),
+            !f.contains("omega") && f.contains("      \x1b[1;36m›\x1b[0m \x1b[1;36ms"),
             "{f:?}"
         );
         v.menu = None;
@@ -579,7 +579,7 @@ mod tests {
         let mut p = Painter::new(Caps::PLAIN);
         let v = view("hi", 2);
         frame(&mut p, &v, size(20));
-        let red = Style::PLAIN.fg(crate::Color::Ansi(9)).bold();
+        let red = Style::PLAIN.fg(crate::Color(9)).bold();
         p.print_above(&Line::new("o", Style::PLAIN).with("ne", red));
         p.print_above(&Line::new("two", Style::PLAIN));
         assert_eq!(
@@ -1143,7 +1143,7 @@ mod tests {
                 self.printed += 1;
                 let mut line = format!("#{}:", self.printed);
                 line.extend((0..len).map(|k| char::from(b'a' + ((k + i) % 26) as u8)));
-                let style = Style::PLAIN.fg(crate::Color::Ansi(2));
+                let style = Style::PLAIN.fg(crate::Color(2));
                 self.p.print_above(&Line::new(&line, style));
                 self.expected.push(line);
             }
