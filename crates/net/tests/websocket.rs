@@ -1,7 +1,7 @@
 //! `WebSockets` end to end on the platform's own stack, against a loopback
 //! server written here (`std::net`, one thread per connection). On Linux
 //! each test skips when the host's libcurl is missing or has none.
-#![cfg(all(feature = "ws", not(miri)))]
+#![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
     clippy::cast_possible_truncation,
@@ -82,25 +82,97 @@ fn echo(mut r: Peer) {
 
 #[test]
 fn echo_and_close() {
-    let url = serve(echo);
+    let (tx, rx) = mpsc::channel();
+    let url = serve(move |mut r| {
+        accept(&mut r);
+        while let Some((op, payload)) = read_frame(&mut r) {
+            if op == 0x8 {
+                return tx.send(payload).unwrap();
+            }
+            let _ = write_frame(r.get_mut(), op, &payload);
+        }
+    });
     let c = Client::builder().build().unwrap();
     rt::run(async {
-        let Some(ws) = connect(&c, Request::get(url)).await else {
+        let Some(mut ws) = connect(&c, Request::get(url)).await else {
             return;
         };
-        ws.send(WsMessage::text("hello")).await.unwrap();
-        assert_eq!(ws.recv().await.unwrap(), WsMessage::text("hello"));
-        let big = vec![7u8; 100_000];
-        ws.send(WsMessage::binary(big.clone())).await.unwrap();
-        assert_eq!(ws.recv().await.unwrap(), WsMessage::binary(big));
-        ws.close(1000, "bye").await.unwrap();
-        assert!(ws.send(WsMessage::text("late")).await.is_err(), "closed");
+        // (More than one at once: they go in order.)
+        let big = "7".repeat(100_000);
+        ws.send(big.clone()).unwrap();
+        ws.send("hello").unwrap();
+        assert_eq!(ws.recv().await.unwrap(), text(&big));
+        assert_eq!(ws.recv().await.unwrap(), text("hello"));
+        drop(ws);
+        let close = rx.recv_timeout(Duration::from_secs(5));
+        if !cfg!(target_vendor = "apple") {
+            assert!(
+                matches!(close.unwrap()[..], [0x03, 0xe8 | 0xe9]),
+                "it says so"
+            );
+        }
     });
+}
+
+/// A socket at rest notices its end, and does not take part in the next
+/// request then.
+#[test]
+fn a_resting_socket_notices_the_end() {
+    let (tx, rx) = mpsc::channel::<()>();
+    let rx = std::sync::Mutex::new(rx);
+    let url = serve(move |mut r| {
+        accept(&mut r);
+        let _ = rx.lock().unwrap().recv();
+        // No close frame: the connection is just gone.
+    });
+    let idle = Duration::from_millis(200);
+    let c = Client::builder().idle_timeout(idle).build().unwrap();
+    rt::run(async {
+        let Some(mut ws) = connect(&c, Request::get(url)).await else {
+            return;
+        };
+        assert!(ws.rest(), "open");
+        rt::sleep(2 * idle).await;
+        assert!(ws.rest(), "rest is no silence");
+        drop(tx);
+        rt::sleep(2 * idle).await;
+        assert!(!ws.rest(), "over");
+        assert!(ws.recv().await.is_err());
+    });
+}
+
+#[test]
+fn a_silent_server_is_given_up() {
+    let url = serve(|mut r| {
+        accept(&mut r);
+        let _ = read_frame(&mut r);
+        std::thread::sleep(Duration::from_millis(300));
+        write_frame(r.get_mut(), 0x1, b"late").unwrap();
+        let _ = read_frame(&mut r);
+    });
+    let idle = Duration::from_millis(600);
+    let c = Client::builder().idle_timeout(idle).build().unwrap();
+    rt::run(async {
+        let Some(mut ws) = connect(&c, Request::get(url)).await else {
+            return;
+        };
+        ws.send("hi").unwrap();
+        assert_eq!(ws.recv().await.unwrap(), text("late"));
+        let from = std::time::Instant::now();
+        let silent = NetError::timeout(net::TimeoutPhase::Idle);
+        assert_eq!(ws.recv().await, Err(silent));
+        // (From the last message on.)
+        assert!(from.elapsed() > idle * 8 / 10, "{:?}", from.elapsed());
+    });
+}
+
+fn text(text: &str) -> WsMessage {
+    WsMessage::Text(text.to_owned().into())
 }
 
 /// One request after another on one connection, each answered by many
 /// messages, with a pause longer than the client's idle limit in between:
-/// that limit is a request's, not a socket's.
+/// that limit runs only while an answer is awaited.
 #[test]
 fn streams_one_answer_after_another() {
     const DELTAS: usize = 200;
@@ -118,17 +190,17 @@ fn streams_one_answer_after_another() {
     let c = Client::builder().idle_timeout(idle).build().unwrap();
     rt::run(async {
         let req = Request::get(url).header("authorization", "Bearer k");
-        let Some(ws) = connect(&c, req.unwrap()).await else {
+        let Some(mut ws) = connect(&c, req.unwrap()).await else {
             return;
         };
         for turn in 0..3 {
             if turn == 2 {
                 rt::sleep(Duration::from_secs(6)).await;
             }
-            ws.send(WsMessage::text(format!("t{turn}"))).await.unwrap();
+            ws.send(format!("t{turn}")).unwrap();
             for i in 0..DELTAS {
-                let got = ws.recv().await.unwrap().into_text().unwrap();
-                assert_eq!(got, format!("t{turn}:{i}"));
+                let got = ws.recv().await.unwrap();
+                assert_eq!(got, text(&format!("t{turn}:{i}")));
             }
         }
     });
@@ -140,16 +212,16 @@ fn a_dropped_receive_loses_no_message() {
     let url = serve(echo);
     let c = Client::builder().build().unwrap();
     rt::run(async {
-        let Some(ws) = connect(&c, Request::get(url)).await else {
+        let Some(mut ws) = connect(&c, Request::get(url)).await else {
             return;
         };
         let short = Duration::from_millis(50);
         assert!(rt::timeout(short, ws.recv()).await.is_err(), "quiet");
-        for text in ["a", "b"] {
-            ws.send(WsMessage::text(text)).await.unwrap();
+        for t in ["a", "b"] {
+            ws.send(t).unwrap();
         }
-        for text in ["a", "b"] {
-            assert_eq!(ws.recv().await.unwrap(), WsMessage::text(text));
+        for t in ["a", "b"] {
+            assert_eq!(ws.recv().await.unwrap(), text(t));
         }
     });
 }
@@ -164,10 +236,10 @@ fn the_peer_closes() {
     });
     let c = Client::builder().build().unwrap();
     rt::run(async {
-        let Some(ws) = connect(&c, Request::get(url)).await else {
+        let Some(mut ws) = connect(&c, Request::get(url)).await else {
             return;
         };
-        assert_eq!(ws.recv().await.unwrap(), WsMessage::text("last"));
+        assert_eq!(ws.recv().await.unwrap(), text("last"));
         let close = WsMessage::Close(Some((4000, "limit".into())));
         assert_eq!(ws.recv().await.unwrap(), close);
         assert!(ws.recv().await.is_err(), "nothing follows a close");
@@ -183,7 +255,7 @@ fn a_message_over_the_cap_fails_the_socket() {
     });
     let c = Client::builder().max_ws_message(4096).build().unwrap();
     rt::run(async {
-        let Some(ws) = connect(&c, Request::get(url)).await else {
+        let Some(mut ws) = connect(&c, Request::get(url)).await else {
             return;
         };
         let got = ws.recv().await;

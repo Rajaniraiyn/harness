@@ -37,16 +37,9 @@ mod response;
 pub mod transport;
 mod url;
 mod util;
-#[cfg(all(feature = "ws", not(target_vendor = "apple")))]
-mod waiters;
-#[cfg(feature = "ws")]
 mod ws;
 
-#[cfg(all(test, not(feature = "ws")))]
-compile_error!("net's tests need its default features");
-
-// Not when another crate's proofs build this one without WebSockets.
-#[cfg(any(all(test, not(loom)), all(kani, feature = "ws")))]
+#[cfg(any(all(test, not(loom)), kani))]
 mod verify;
 
 #[cfg(all(test, not(any(kani, loom))))]
@@ -59,7 +52,6 @@ pub use options::ClientOptions;
 pub use request::Request;
 pub use response::Response;
 pub use url::Url;
-#[cfg(feature = "ws")]
 pub use ws::{WsConnection, WsMessage};
 
 /// `body` compressed for this `Content-Encoding` (`gzip`, `zstd`), if the OS
@@ -177,7 +169,6 @@ impl Client {
     ///
     /// # Errors
     /// Invalid URL, handshake failure, timeout, or no `WebSocket` support.
-    #[cfg(feature = "ws")]
     pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
         let prepared = self.prepare(req, Kind::WebSocket)?;
         let connect = self.inner.transport.connect_ws(prepared);
@@ -186,7 +177,7 @@ impl Client {
         let socket = rt::timeout(transport::CONNECT_TIMEOUT, connect)
             .await
             .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
-        Ok(WsConnection::new(socket))
+        Ok(WsConnection::new(socket, self.inner.idle))
     }
 
     /// URL validation, the `User-Agent`, the HTTP/3 decision.
@@ -221,12 +212,12 @@ impl Client {
 }
 
 const _: () = {
+    const fn send<T: Send>() {}
     const fn send_sync<T: Send + Sync>() {}
+    send::<WsConnection>();
     send_sync::<Client>();
     send_sync::<Response>();
     send_sync::<BodyStream>();
-    #[cfg(feature = "ws")]
-    send_sync::<WsConnection>();
     send_sync::<NetError>();
 };
 

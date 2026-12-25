@@ -1,83 +1,28 @@
-//! `WebSocket` messages, shared frame validation (pure), and the connection
+//! `WebSocket` messages, what is checked of them (pure), and the connection
 //! API over a [`WsTransport`].
 
+use std::collections::VecDeque;
+use std::future::{Future as _, poll_fn};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::error::NetError;
+use crate::error::{NetError, TimeoutPhase};
 use crate::transport::WsTransport;
 
-/// A `WebSocket` message. Text frames keep validated UTF-8 as [`Bytes`].
+/// A `WebSocket` message that arrived. (The OS answers pings itself.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WsMessage {
-    /// UTF-8 data frame.
+    /// Text (valid UTF-8).
     Text(Bytes),
-    /// Binary data frame.
+    /// Binary data.
     Binary(Bytes),
-    /// Ping control frame (the OS answers pings itself).
-    Ping(Bytes),
-    /// Pong control frame.
-    Pong(Bytes),
-    /// Close frame: `(code, reason)`, `None` = no status. Sent, `None`
-    /// goes out as 1000 (normal closure).
+    /// The peer closes: `(code, reason)`, `None` = no status. The last one.
     Close(Option<(u16, String)>),
 }
-
-impl WsMessage {
-    /// Payload of data / ping / pong frames.
-    pub fn payload(&self) -> Option<&Bytes> {
-        match self {
-            Self::Text(b) | Self::Binary(b) | Self::Ping(b) | Self::Pong(b) => Some(b),
-            Self::Close(_) => None,
-        }
-    }
-
-    /// A text frame.
-    pub fn text(value: impl Into<String>) -> Self {
-        Self::Text(Bytes::from(value.into()))
-    }
-
-    /// A binary frame.
-    pub fn binary(bytes: impl Into<Bytes>) -> Self {
-        Self::Binary(bytes.into())
-    }
-
-    /// A data frame's payload as UTF-8.
-    ///
-    /// # Errors
-    /// Not a data frame, or invalid UTF-8.
-    pub fn into_text(self) -> Result<String, NetError> {
-        String::from_utf8(self.into_data()?.into())
-            .map_err(|e| NetError::Protocol(format!("websocket text: {e}")))
-    }
-
-    fn into_data(self) -> Result<Bytes, NetError> {
-        match self {
-            Self::Text(b) | Self::Binary(b) => Ok(b),
-            other => Err(NetError::Protocol(format!(
-                "expected a websocket data frame, got {other:?}"
-            ))),
-        }
-    }
-}
-
-/// How long a close waits for the peer's close frame (then
-/// [`crate::TimeoutPhase::Close`]) on backends that see it.
-#[cfg_attr(
-    target_vendor = "apple",
-    expect(dead_code, reason = "NSURLSession closes itself")
-)]
-pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// RFC 6455 §7.4.1: message too big (sent when a message exceeds
-/// `max_ws_message`).
-#[cfg_attr(
-    target_vendor = "apple",
-    expect(dead_code, reason = "NSURLSession caps itself")
-)]
-pub(crate) const CLOSE_TOO_BIG: u16 = 1009;
 
 /// A close reason's room in a control frame (125 bytes, less the code).
 pub(crate) const MAX_CLOSE_REASON: usize = 123;
@@ -117,7 +62,8 @@ pub(crate) fn close_status(code: u16, reason: &[u8]) -> Result<(u16, String), Ne
 ///
 /// # Errors
 /// A one-byte payload, or an invalid code / reason.
-pub fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, NetError> {
+#[cfg(any(target_os = "linux", test, kani))]
+pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, NetError> {
     match payload {
         [] => Ok(None),
         [_] => Err(NetError::Protocol(
@@ -127,33 +73,66 @@ pub fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, NetError> {
     }
 }
 
-/// A received message as delivered: text must be UTF-8 (RFC 6455 §8.1).
-///
-/// # Errors
-/// [`NetError::Protocol`] for a text message that is not UTF-8.
-pub fn validate_received(msg: WsMessage) -> Result<WsMessage, NetError> {
-    match &msg {
-        WsMessage::Text(b) if std::str::from_utf8(b).is_err() => Err(NetError::Protocol(
-            "websocket text message is not UTF-8".into(),
-        )),
-        _ => Ok(msg),
-    }
+/// What a socket received until its owner takes it, and how it ended. A
+/// backend reads while [`wants`](Self::wants) says so.
+#[derive(Default)]
+#[cfg_attr(
+    target_vendor = "apple",
+    expect(dead_code, reason = "NSURLSession has its own")
+)]
+pub(crate) struct Inbox {
+    ready: VecDeque<WsMessage>,
+    /// Nothing follows the ready ones.
+    end: Option<NetError>,
+    waker: Option<Waker>,
 }
 
-/// RFC 6455 §7.4 / §5.5: what a client may send.
-///
-/// # Errors
-/// [`NetError::Invalid`].
-pub(crate) fn check_close(code: u16, reason: &str) -> Result<(), NetError> {
-    if !valid_close_code(code) {
-        return Err(NetError::Invalid(format!("websocket close code {code}")));
+#[cfg_attr(
+    target_vendor = "apple",
+    expect(dead_code, reason = "NSURLSession has its own")
+)]
+impl Inbox {
+    /// Somebody waits for a message (until there is one).
+    pub(crate) fn wants(&self) -> bool {
+        self.waker.is_some()
     }
-    if reason.len() > MAX_CLOSE_REASON {
-        return Err(NetError::Invalid(
-            "websocket close reason over 123 bytes".into(),
-        ));
+
+    /// How it ended, if it did.
+    pub(crate) fn check(&self) -> Result<(), NetError> {
+        self.end.clone().map_or(Ok(()), Err)
     }
-    Ok(())
+
+    pub(crate) fn poll(&mut self, cx: &Context<'_>) -> Poll<Result<WsMessage, NetError>> {
+        if let Some(message) = self.ready.pop_front() {
+            return Poll::Ready(Ok(message));
+        }
+        self.check()?;
+        self.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    /// A message arrived. Whom to wake, outside of any lock.
+    #[must_use]
+    pub(crate) fn push(&mut self, message: WsMessage) -> Option<Waker> {
+        if let WsMessage::Text(text) = &message
+            && std::str::from_utf8(text).is_err()
+        {
+            let why = "websocket text message is not UTF-8";
+            return self.end(NetError::Protocol(why.into()));
+        }
+        if matches!(message, WsMessage::Close(_)) {
+            self.end.get_or_insert_with(closed);
+        }
+        self.ready.push_back(message);
+        self.waker.take()
+    }
+
+    /// Nothing more will arrive. Whom to wake, outside of any lock.
+    #[must_use]
+    pub(crate) fn end(&mut self, why: NetError) -> Option<Waker> {
+        self.end.get_or_insert(why);
+        self.waker.take()
+    }
 }
 
 /// A `WebSocket` from [`crate::Client::connect_ws`]. Dropping it closes the
@@ -161,54 +140,73 @@ pub(crate) fn check_close(code: u16, reason: &str) -> Result<(), NetError> {
 #[derive(Debug)]
 pub struct WsConnection {
     inner: Box<dyn WsTransport>,
+    /// The longest to wait for a message,
+    idle: Option<Duration>,
+    /// after the last one, or what was sent since.
+    since: rt::Instant,
+    quiet: Option<rt::Sleep>,
 }
 
 impl WsConnection {
-    pub(crate) fn new(inner: Box<dyn WsTransport>) -> Self {
-        Self { inner }
+    pub(crate) fn new(inner: Box<dyn WsTransport>, idle: Option<Duration>) -> Self {
+        Self {
+            inner,
+            idle,
+            since: rt::now(),
+            quiet: None,
+        }
     }
 
-    /// Send a frame; [`WsMessage::Close`] performs [`Self::close`] (`None`
-    /// = 1000, no reason).
-    ///
-    /// Resolves once the OS stack took the frame; a later transport failure
-    /// surfaces on a later `send` / `recv`.
+    /// Send a text message. It is on its way when this returns; that it
+    /// cannot get there shows where the next one is received.
     ///
     /// # Errors
-    /// Socket closed / failed, a text frame that is not UTF-8
-    /// ([`NetError::Invalid`]), or a control frame the OS sends itself
-    /// ([`NetError::Unsupported`] on `WinHTTP` / Apple).
-    pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {
-        match message {
-            WsMessage::Close(close) => {
-                let (code, reason) = close.unwrap_or((1000, String::new()));
-                self.close(code, &reason).await
-            }
-            WsMessage::Text(ref b) if std::str::from_utf8(b).is_err() => Err(NetError::Invalid(
-                "websocket text frame is not UTF-8".into(),
-            )),
-            message => self.inner.send(message).await,
-        }
+    /// The socket is closed or failed.
+    pub fn send(&mut self, text: impl Into<Bytes>) -> Result<(), NetError> {
+        self.since = rt::now();
+        self.inner.send(text.into())
     }
 
     /// The next message. After a [`WsMessage::Close`] further calls fail.
     ///
     /// # Errors
-    /// Socket closed or failed, or a peer protocol violation.
-    pub async fn recv(&self) -> Result<WsMessage, NetError> {
-        self.inner.recv().await
+    /// The socket is closed or failed, the peer broke the protocol, or it was
+    /// silent for [`crate::ClientOptions::idle_timeout`].
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<WsMessage, NetError>> {
+        if let Poll::Ready(message) = self.inner.poll_recv(cx) {
+            self.since = rt::now();
+            return Poll::Ready(message);
+        }
+        let Some(idle) = self.idle else {
+            return Poll::Pending;
+        };
+        // One timer for many messages: it is put off only when it fires.
+        let at = self.since + idle;
+        let quiet = self.quiet.get_or_insert_with(|| rt::sleep_until(at));
+        loop {
+            ready!(Pin::new(&mut *quiet).poll(cx));
+            if quiet.deadline() >= at {
+                return Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle)));
+            }
+            quiet.reset(at);
+        }
     }
 
-    /// Close with `code` (sendable per RFC 6455) and `reason` (≤ 123
-    /// bytes), waiting for the peer's close where the OS lets us (10 s,
-    /// then [`crate::TimeoutPhase::Close`]).
+    /// See [`poll_recv`](Self::poll_recv). Giving up loses no message.
     ///
     /// # Errors
-    /// [`NetError::Invalid`] for an unsendable code or long reason; socket
-    /// failure; timeout.
-    pub async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        check_close(code, reason)?;
-        self.inner.close(code, reason).await
+    /// As there.
+    pub async fn recv(&mut self) -> Result<WsMessage, NetError> {
+        poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    /// Nobody waits for a message now, and none should come. Whether that is
+    /// so: `false` if the socket ended, or is out of step. (It is told so of
+    /// an end in the meantime when asked again.)
+    pub fn rest(&mut self) -> bool {
+        self.quiet = None;
+        let mut nobody = Context::from_waker(Waker::noop());
+        self.inner.poll_recv(&mut nobody).is_pending()
     }
 }
 
@@ -217,17 +215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn close_codes() {
-        assert!(check_close(1000, "bye").is_ok());
-        assert!(check_close(4000, "").is_ok());
-        for bad in [0, 999, 1004, 1005, 1006, 1015, 2999, 5000] {
-            assert!(check_close(bad, "").is_err(), "{bad}");
-        }
-        assert!(check_close(1000, &"x".repeat(124)).is_err());
-    }
-
-    #[test]
-    fn peer_close_and_data() {
+    fn peer_close() {
         assert_eq!(parse_close(&[]), Ok(None));
         assert_eq!(
             parse_close(&[0x03, 0xe8, b'o', b'k']),
@@ -236,22 +224,35 @@ mod tests {
         assert!(parse_close(&[0x03]).is_err());
         assert!(parse_close(&[0x03, 0xed]).is_err(), "1005 is never sent");
         assert!(parse_close(&[0x03, 0xe8, 0xff]).is_err());
+        for bad in [0, 999, 1004, 1005, 1006, 1015, 2999, 5000] {
+            assert!(close_status(bad, b"").is_err(), "{bad}");
+        }
         let mut long = vec![0x03, 0xe8];
         long.extend([b'x'; 124]);
         assert!(parse_close(&long).is_err(), "past a control frame");
         assert!(parse_close(&long[..125]).is_ok());
-        let bad = Bytes::from_static(b"\xff");
-        assert!(validate_received(WsMessage::Text(bad.clone())).is_err());
-        assert_eq!(
-            validate_received(WsMessage::Binary(bad.clone())),
-            Ok(WsMessage::Binary(bad))
-        );
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
-    fn data_frames_only() {
-        assert_eq!(&*WsMessage::text("hi").into_text().unwrap(), "hi");
-        assert!(WsMessage::Ping(Bytes::new()).into_text().is_err());
-        assert!(WsMessage::Close(None).payload().is_none());
+    fn an_inbox_ends_after_what_is_in_it() {
+        let cx = Context::from_waker(Waker::noop());
+        let text = |t: &'static [u8]| WsMessage::Text(Bytes::from_static(t));
+        let mut inbox = Inbox::default();
+        assert!(!inbox.wants(), "nobody asked");
+        assert!(inbox.poll(&cx).is_pending() && inbox.wants());
+        assert!(inbox.push(text(b"a")).is_some() && !inbox.wants());
+        assert!(inbox.push(WsMessage::Close(None)).is_none());
+        assert!(inbox.end(NetError::Cancelled).is_none() && inbox.check().is_err());
+        assert_eq!(inbox.poll(&cx), Poll::Ready(Ok(text(b"a"))));
+        assert_eq!(inbox.poll(&cx), Poll::Ready(Ok(WsMessage::Close(None))));
+        assert_eq!(inbox.poll(&cx), Poll::Ready(Err(closed())), "the first");
+
+        let mut inbox = Inbox::default();
+        let _ = inbox.push(text(b"\xff"));
+        assert!(matches!(
+            inbox.poll(&cx),
+            Poll::Ready(Err(NetError::Protocol(_)))
+        ));
     }
 }

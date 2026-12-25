@@ -47,7 +47,8 @@ impl ClientOptions {
         self
     }
 
-    /// The longest a request may go without progress (no limit otherwise).
+    /// The longest a request may go without progress, and the longest to wait
+    /// for a `WebSocket`'s next message (no limit otherwise).
     #[must_use]
     pub fn idle_timeout(mut self, v: Duration) -> Self {
         self.idle = Some(v);
@@ -55,8 +56,8 @@ impl ClientOptions {
     }
 
     /// Largest `WebSocket` message `recv` assembles (default 16 MiB); a
-    /// bigger one fails the socket with [`crate::NetError::BodyLimit`]
-    /// (close 1009) before the buffer grows past it.
+    /// bigger one fails the socket with [`crate::NetError::BodyLimit`] before
+    /// the buffer grows past it.
     #[must_use]
     pub fn max_ws_message(mut self, bytes: u64) -> Self {
         self.max_ws_message = Some(bytes);

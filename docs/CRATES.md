@@ -123,14 +123,20 @@ pub mod transport {
         fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError>;
         fn learns_alt_svc(&self) -> bool { false }
         fn warm_up(&self) {}
-        /* feature `ws` */ fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> { /* Unsupported */ }
+        fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> { /* Unsupported */ }
     }
-    pub trait WsTransport: Send + Sync + Debug { fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), NetError>>;
-        fn recv(&self) -> BoxFuture<'_, Result<WsMessage, NetError>>; fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), NetError>>; }
+    pub trait WsTransport: Send + Debug {
+        fn send(&mut self, text: Bytes) -> Result<(), NetError>;   // queued
+        fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<WsMessage, NetError>>;
+    }                                                              // dropped: closed
 }
 ClientOptions::transport(Arc<dyn Transport>)   // default: the platform backend
 ```
 
+* A WebSocket sends text and is closed by dropping it: no pings, no binary
+  messages, no closing with a code of one's own. `idle_timeout` counts while
+  somebody waits for a message; `rest` says whether one that nobody listens to
+  is still open.
 * All deadlines use `rt` timers, so under `rt::sim` they run on virtual time.
 * Pure parts (Alt-Svc parse/merge/serialize, policy: redirects,
   URL join, expected length, header rules) live in modules with no OS

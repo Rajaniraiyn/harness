@@ -9,7 +9,6 @@
 mod ffi;
 mod logic;
 mod transfer;
-#[cfg(feature = "ws")]
 mod ws;
 
 use std::ptr;
@@ -22,7 +21,6 @@ use self::ffi::{Handle, Hinternet};
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
 use crate::policy;
-#[cfg(feature = "ws")]
 use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
 
@@ -93,7 +91,6 @@ impl Transport for WinHttp {
         transfer::start(self.session()?, req, tx)
     }
 
-    #[cfg(feature = "ws")]
     fn connect_ws(
         &self,
         req: Prepared,
@@ -326,6 +323,5 @@ impl Strip {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<WinHttp>();
-    #[cfg(feature = "ws")]
     assert_send_sync::<ws::WinHttpWebSocket>();
 };

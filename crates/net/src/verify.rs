@@ -387,30 +387,23 @@ pub(crate) fn prop_status_line(line: &[u8]) {
     }
 }
 
-/// 22: a close code / reason is accepted for sending iff it is for
-/// receiving; one-byte payloads are rejected.
+/// 22: a close frame is read the same whole or in its parts, and one with a
+/// code nobody may send or a reason that does not fit is refused.
 pub(crate) fn prop_close_codes(code: u16, reason_len: u8) {
     let reason = "r".repeat(usize::from(reason_len));
-    let send = crate::ws::check_close(code, &reason);
-    let recv = crate::ws::close_status(code, reason.as_bytes());
-    assert_eq!(
-        send.is_ok(),
-        recv.is_ok(),
-        "send / receive sets agree for {code}"
-    );
-    assert!(
-        matches!(send, Ok(()) | Err(NetError::Invalid(_))),
-        "send fails Invalid"
-    );
-    assert!(
-        matches!(recv, Ok(_) | Err(NetError::Protocol(_))),
-        "receive fails Protocol"
-    );
-    if send.is_ok() {
-        assert!(reason.len() <= crate::ws::MAX_CLOSE_REASON, "reason bound");
+    let status = crate::ws::close_status(code, reason.as_bytes());
+    let frame = [&code.to_be_bytes()[..], reason.as_bytes()].concat();
+    let parsed = crate::ws::parse_close(&frame);
+    assert_eq!(parsed, status.clone().map(Some), "one rule");
+    match status {
+        Ok(read) => {
+            assert!(reason.len() <= crate::ws::MAX_CLOSE_REASON, "reason bound");
+            assert_eq!(read, (code, reason), "as it came");
+        }
+        Err(e) => assert!(matches!(e, NetError::Protocol(_)), "fails Protocol"),
     }
     assert!(
-        crate::ws::parse_close(&[code.to_be_bytes()[0]]).is_err(),
+        crate::ws::parse_close(&frame[..1]).is_err(),
         "one byte rejected"
     );
 }

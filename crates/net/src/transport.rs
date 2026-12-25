@@ -19,7 +19,7 @@
 //! | [`BodyControl::set_paused`] | core | the thread that pushed (pause) or polled (resume) |
 //! | [`BodyControl::cancel`] | core | the consumer's thread (drop) |
 //! | [`Transport::connect_ws`] | core, inside `Client::connect_ws` | the caller's executor; the future is polled there |
-//! | [`WsTransport`] methods | the [`crate::WsConnection`] owner | the caller's executor |
+//! | [`WsTransport`] methods | the [`crate::WsConnection`]'s owner | the caller's executor; must return promptly |
 //!
 //! # Ordering and terminal states (HTTP)
 //!
@@ -51,22 +51,20 @@
 //! [`Transport::connect_ws`] resolves once the upgrade completed; the core
 //! gives all of it [`CONNECT_TIMEOUT`] and drops the future after that,
 //! which must abort the upgrade. The [`WsTransport`] it returns closes the
-//! socket when dropped. The core validates outgoing close codes, UTF-8 of
-//! outgoing text, and routes `Close` messages to [`WsTransport::close`];
-//! the transport validates what it receives ([`validate_received`],
-//! [`parse_close`]) and fails with [`NetError::BodyLimit`] (closing with
-//! 1009) for a message over [`Prepared::max_ws_message`].
+//! socket when dropped. The core keeps [`Prepared::idle`]; the transport
+//! checks what it receives (text is UTF-8) and fails with
+//! [`NetError::BodyLimit`] for a message over [`Prepared::max_ws_message`].
 
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use crate::http::{HeaderMap, Method};
 use crate::url::Url;
 use bytes::Bytes;
 
 use crate::NetError as Error;
-#[cfg(feature = "ws")]
 use crate::WsMessage;
 pub use crate::exchange::{
     BodyControl, COALESCE_MAX, Chunk, ChunkSender, Connection, HIGH_WATER, Head, HeadInfo,
@@ -74,8 +72,6 @@ pub use crate::exchange::{
 };
 pub use crate::policy::{CONNECT_TIMEOUT, MAX_REDIRECTS, expected_len};
 pub use crate::util::MAX_HEAD_FIELDS;
-#[cfg(feature = "ws")]
-pub use crate::ws::{parse_close, validate_received};
 #[cfg(doc)]
 use crate::{BodyStream, NetError};
 
@@ -124,7 +120,6 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Open a `WebSocket`; resolves after the upgrade. Default:
     /// [`NetError::Unsupported`].
-    #[cfg(feature = "ws")]
     fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, Error>> {
         drop(req);
         Box::pin(std::future::ready(Err(Error::Unsupported(
@@ -144,20 +139,20 @@ pub trait Transport: Send + Sync + 'static {
     fn warm_up(&self) {}
 }
 
-/// One open `WebSocket`. Dropping it closes the socket.
-#[cfg(feature = "ws")]
-pub trait WsTransport: Send + Sync + fmt::Debug {
-    /// Send a data or ping / pong frame (never `Close`: the core routes it
-    /// to [`Self::close`]); resolves once the stack took it.
-    fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), Error>>;
+/// One open `WebSocket`. Dropping it closes the socket, with a close frame
+/// if it can.
+pub trait WsTransport: Send + fmt::Debug {
+    /// Send a text message, after those before it. Does not wait: a later
+    /// failure ends what is received.
+    ///
+    /// # Errors
+    /// The socket ended, or the message cannot be sent.
+    fn send(&mut self, text: Bytes) -> Result<(), Error>;
 
     /// The next message; after a `Close`, [`NetError::Protocol`]
-    /// (`websocket is closed`).
-    fn recv(&self) -> BoxFuture<'_, Result<WsMessage, Error>>;
-
-    /// Send a close frame (`code` / `reason` validated by the core) and
-    /// wait for the peer's where the stack allows.
-    fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), Error>>;
+    /// (`websocket is closed`). From the first call on that is pending the
+    /// transport reads until there is one, so that an end is noticed.
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<WsMessage, Error>>;
 }
 
 /// An `Arc<dyn Transport>` with a `Debug` (what [`crate::ClientOptions`] stores).
