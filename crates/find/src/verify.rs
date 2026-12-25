@@ -171,53 +171,41 @@ pub(crate) fn prop_positions(query: &str, path: &str) {
     }
 }
 
-/// Searching a typed sequence of queries (narrowing, the recent cache,
-/// folder browse) gives the same results as a fresh listing, and each result
-/// list is ordered, inside its scope, and passes the prefilter.
+/// Searching a typed sequence of queries (narrowing, folder browse) gives the
+/// same results as a fresh listing, and each result list is ordered and passes
+/// the prefilter.
 pub(crate) fn prop_search(paths: &[String], queries: &[String], limit: usize) {
     let refs = || paths.iter().map(String::as_str);
     let mut typed = Files::from_paths(refs());
     typed.check();
-    for scope in ["", "a/"] {
-        for q in queries {
-            let got = typed.search_in(scope, q, limit);
-            let fresh = Files::from_paths(refs()).search_in(scope, q, limit);
-            assert_eq!(got, fresh, "typing {q:?} in {scope:?}");
-            assert_eq!(typed.search_in(scope, q, limit), got, "cached {q:?}");
-            check_results(&typed, scope, q, limit, &got);
-        }
+    for q in queries {
+        let got = typed.search(q, limit);
+        let fresh = Files::from_paths(refs()).search(q, limit);
+        assert_eq!(got, fresh, "typing {q:?}");
+        assert_eq!(typed.search(q, limit), got, "again {q:?}");
+        check_results(&typed, q, limit, &got);
     }
 }
 
-fn check_results(files: &Files, scope: &str, q: &str, limit: usize, got: &[crate::Match]) {
+fn check_results(files: &Files, q: &str, limit: usize, got: &[crate::Match]) {
     assert!(got.len() <= limit, "at most limit");
     for m in got {
         assert_eq!(files.path(m.id), Some(m.path.as_str()), "id and path agree");
-        assert_eq!(m.folder, m.path.ends_with('/'));
-        assert!(
-            m.path.starts_with(scope) && m.path.len() > scope.len(),
-            "inside {scope:?}"
-        );
-        let rel = &m.path[scope.len()..];
         if q.ends_with('/') {
             assert!(
-                rel.starts_with(q),
+                m.path.starts_with(q),
                 "browse {q:?} stays in the folder: {}",
                 m.path
             );
         }
         if !q.is_empty() {
             assert_eq!(
-                score::mask(q.as_bytes()) & !score::mask(rel.as_bytes()),
+                score::mask(q.as_bytes()) & !score::mask(m.path.as_bytes()),
                 0,
                 "prefilter"
             );
-            assert!(naive_subsequence(q, rel), "{q:?} matches {rel:?}");
-            assert!(
-                m.positions
-                    .iter()
-                    .all(|&p| p >= scope.len() && p < m.path.len())
-            );
+            assert!(naive_subsequence(q, &m.path), "{q:?} matches {:?}", m.path);
+            assert!(m.positions.iter().all(|&p| p < m.path.len()));
         }
     }
     for w in got.windows(2).filter(|_| !q.is_empty()) {
@@ -227,8 +215,7 @@ fn check_results(files: &Files, scope: &str, q: &str, limit: usize, got: &[crate
     if q.is_empty() {
         let want: Vec<&str> = files
             .iter()
-            .filter(|p| p.starts_with(scope) && p.len() > scope.len())
-            .filter(|p| !p[scope.len()..].trim_end_matches('/').contains('/'))
+            .filter(|p| !p.trim_end_matches('/').contains('/'))
             .take(limit)
             .collect();
         let have: Vec<&str> = got.iter().map(|m| m.path.as_str()).collect();
@@ -671,34 +658,6 @@ mod tests {
         let hits = search(&mut f, "src/");
         assert!(hits.iter().all(|p| p.starts_with("src/")), "{hits:?}");
         assert_eq!(hits[0], "src/");
-    }
-
-    #[test]
-    fn search_in_a_folder() {
-        let mut f = Files::from_paths(["src/a/x.rs", "src/main.rs", "src/sub/main.rs", "main.rs"]);
-        let kids: Vec<String> = f
-            .search_in("src/", "", 10)
-            .into_iter()
-            .map(|m| m.path)
-            .collect();
-        assert_eq!(
-            kids,
-            ["src/a/", "src/main.rs", "src/sub/"],
-            "direct children"
-        );
-        let hits = f.search_in("src/", "s", 10);
-        assert_eq!(
-            hits[0].path, "src/sub/",
-            "the scope's own name is not matched"
-        );
-        assert_eq!(hits[0].positions, [4]);
-        assert!(hits.iter().all(|m| m.path.starts_with("src/")));
-        let hits = f.search_in("src/", "main", 10);
-        assert_eq!(hits[0].path, "src/main.rs");
-        assert_eq!(hits[0].positions, [4, 5, 6, 7]);
-        assert_eq!(f.search_in("nope/", "m", 10), []);
-        // A scope that is not a folder boundary is still total.
-        let _ = f.search_in("sr", "a", 10);
     }
 
     #[test]

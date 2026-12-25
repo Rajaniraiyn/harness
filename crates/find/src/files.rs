@@ -10,8 +10,6 @@ use crate::Hash;
 use crate::index::{self, IndexError};
 use crate::score::{self, Query, Scratch};
 
-/// Finished queries kept for reuse (typing back over them).
-const RECENT_MAX: usize = 32;
 /// Paths boosted at once (the most recently used win).
 const BOOST_MAX: usize = 32;
 /// Score added to boosted paths.
@@ -61,8 +59,6 @@ pub struct Match {
     pub id: Id,
     /// The path; folders end with `/`.
     pub path: String,
-    /// A folder (synthesized from the file paths under it).
-    pub folder: bool,
     /// Ranking score (higher first; `0` for listings of an empty query).
     pub score: i32,
     /// Byte offsets in `path` where each matched query character starts,
@@ -70,17 +66,8 @@ pub struct Match {
     pub positions: Vec<usize>,
 }
 
-/// A finished query's results.
-#[derive(Clone, Debug)]
-struct Recent {
-    scope: String,
-    query: String,
-    limit: usize,
-    top: Vec<(i32, Id)>,
-}
-
 /// File and folder candidates of one work tree, plus the state that makes
-/// typing fast (the previous query's matches, recent results, boosts).
+/// typing fast (the previous query's matches, boosts).
 ///
 /// Memory: one string of `\0`-terminated paths plus 12 bytes per candidate.
 /// Folder entries reuse the bytes of the first file path in them.
@@ -90,12 +77,10 @@ pub struct Files {
     entries: Vec<Entry>,
     /// Subset-prefilter masks, parallel to `entries`.
     masks: Vec<u32>,
-    /// The last `(scope, query)` and every entry it matched, so a longer
-    /// query only rescans those.
-    last_scope: String,
+    /// The last query and every entry it matched, so a longer one only
+    /// rescans those.
     last: String,
     matched: Vec<Id>,
-    recent: Vec<Recent>,
     scratch: Scratch,
     /// Paths used this session (newest last) and their entry ids.
     boosted: Vec<String>,
@@ -223,8 +208,6 @@ impl Files {
         }
         self.boosted.push(path.to_owned());
         self.boost_ids = self.boosted.iter().filter_map(|p| self.id_of(p)).collect();
-        // Rankings changed: cached results are stale.
-        self.recent.clear();
     }
 
     /// Boosted paths, oldest first.
@@ -255,51 +238,18 @@ impl Files {
     /// order. A query ending in `/` browses: only that folder and what is
     /// under it are considered.
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<Match> {
-        self.search_in("", query, limit)
+        let top = self.rank(query, limit);
+        self.matches(query, &top)
     }
 
-    /// [`search`](Self::search) among the candidates strictly under the
-    /// folder `scope` (ending in `/`; `""` is the whole tree), with `query`
-    /// matched against the path relative to `scope`. An empty query lists the
-    /// folder's direct children in path order. Paths and positions in the
-    /// results are full paths. What a Tab-descend into a folder shows.
-    pub fn search_in(&mut self, scope: &str, query: &str, limit: usize) -> Vec<Match> {
-        let top = self.rank(scope, query, limit);
-        self.matches(scope.len(), query, &top)
-    }
-
-    /// Candidate ids under `scope` (a contiguous run in path order).
-    fn scope_range(&self, scope: &str) -> (usize, usize) {
-        if scope.is_empty() {
-            return (0, self.entries.len());
-        }
-        let p = |e: &Entry| e.path(&self.paths);
-        let lo = self.entries.partition_point(|e| p(e) < scope);
-        let hi = lo + self.entries[lo..].partition_point(|e| p(e).starts_with(scope));
-        (lo, hi)
-    }
-
-    fn rank(&mut self, scope: &str, query: &str, limit: usize) -> Vec<(i32, Id)> {
-        let (lo, hi) = self.scope_range(scope);
+    fn rank(&mut self, query: &str, limit: usize) -> Vec<(i32, Id)> {
         let mut top = Vec::new();
         if query.is_empty() {
-            // Top level (of the scope): the last segment starts there.
-            for (id, e) in (lo..hi).zip(&self.entries[lo..hi]) {
-                if top.len() == limit {
-                    break;
-                }
-                if usize::from(e.base) == scope.len() && usize::from(e.len) > scope.len() {
-                    top.push((0, id as Id));
-                }
-            }
+            // Top level: the last segment starts there.
+            let all = (0..).zip(&self.entries);
+            let first = all.filter(|(_, e)| e.base == 0).take(limit);
+            top.extend(first.map(|(id, _)| (0, id)));
             return top;
-        }
-        if let Some(r) = self
-            .recent
-            .iter()
-            .find(|r| r.scope == scope && r.query == query && r.limit == limit)
-        {
-            return r.top.clone();
         }
         // Screen every candidate cheaply (narrowing the previous matches when
         // the query only grew), then rescore the best few exactly. A query
@@ -310,7 +260,6 @@ impl Files {
         // matches a subset of the fuzzy hits, but leaves the folder the last
         // one browsed (`src/` → `src/m`) unless it still ends in `/`.
         let narrow = !self.last.is_empty()
-            && self.last_scope == scope
             && query.starts_with(self.last.as_str())
             && (under.is_some() || !self.last.ends_with('/'));
         let matched = core::mem::take(&mut self.matched);
@@ -318,21 +267,16 @@ impl Files {
         let mut pool = Vec::new();
         let wide = limit.saturating_mul(RESCORE_PER_HIT);
         let mut scratch = core::mem::take(&mut self.scratch);
-        let skip = scope.len();
         let (entries, masks, paths) = (&self.entries, &self.masks, self.paths.as_str());
         let mut visit = |id: Id| {
             let e = entries[id as usize];
-            let rel = &e.path(paths)[skip..];
-            if rel.is_empty() {
+            let path = e.path(paths);
+            if under.is_some_and(|pre| !path.starts_with(pre)) {
                 return;
             }
-            if let Some(pre) = under
-                && !rel.starts_with(pre)
+            if let Some(s) =
+                screen.score(path, e.base.into(), masks[id as usize], &mut scratch, None)
             {
-                return;
-            }
-            let base = usize::from(e.base).saturating_sub(skip);
-            if let Some(s) = screen.score(rel, base, masks[id as usize], &mut scratch, None) {
                 next.push(id);
                 keep(&mut pool, entries, s, id, wide);
             }
@@ -340,14 +284,14 @@ impl Files {
         if narrow {
             matched.iter().copied().for_each(&mut visit);
         } else {
-            for_each_mask_match(&masks[lo..hi], screen.mask(), &mut |i| visit(i + lo as Id));
+            for_each_mask_match(masks, screen.mask(), &mut visit);
         }
         let q = Query::new(query);
         for &(_, id) in &pool {
             let e = entries[id as usize];
-            let rel = &e.path(paths)[skip..];
-            let base = usize::from(e.base).saturating_sub(skip);
-            let Some(mut s) = q.score(rel, base, masks[id as usize], &mut scratch, None) else {
+            let mask = masks[id as usize];
+            let Some(mut s) = q.score(e.path(paths), e.base.into(), mask, &mut scratch, None)
+            else {
                 continue;
             };
             if self.boost_ids.contains(&id) {
@@ -359,51 +303,24 @@ impl Files {
         self.matched = next;
         self.last.clear();
         self.last.push_str(query);
-        self.last_scope.clear();
-        self.last_scope.push_str(scope);
-        if self.recent.len() == RECENT_MAX {
-            self.recent.remove(0);
-        }
-        self.recent.push(Recent {
-            scope: scope.to_owned(),
-            query: query.to_owned(),
-            limit,
-            top: top.clone(),
-        });
         top
     }
 
     /// Results with match positions (rescored with capture).
-    fn matches(&mut self, skip: usize, query: &str, top: &[(i32, Id)]) -> Vec<Match> {
+    fn matches(&mut self, query: &str, top: &[(i32, Id)]) -> Vec<Match> {
         let q = Query::new(query);
         let mut out = Vec::with_capacity(top.len());
         for &(score, id) in top {
             let e = self.entries[id as usize];
             let path = e.path(&self.paths);
             let mut positions = Vec::new();
-            if !query.is_empty() {
-                let base = usize::from(e.base).saturating_sub(skip);
-                let mask = self.masks[id as usize];
-                if q.score(
-                    &path[skip..],
-                    base,
-                    mask,
-                    &mut self.scratch,
-                    Some(&mut positions),
-                )
-                .is_some()
-                {
-                    for p in &mut positions {
-                        *p += skip;
-                    }
-                } else {
-                    positions.clear();
-                }
-            }
+            // (`None` for an empty query.)
+            let mask = self.masks[id as usize];
+            let found = Some(&mut positions);
+            q.score(path, e.base.into(), mask, &mut self.scratch, found);
             out.push(Match {
                 id,
                 path: path.to_owned(),
-                folder: path.ends_with('/'),
                 score,
                 positions,
             });
