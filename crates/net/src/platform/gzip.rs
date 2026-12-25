@@ -2,13 +2,14 @@
 //! replies but packs no requests, and what else is in the system speaks
 //! other formats.)
 
-/// The remainders of all bytes: CRC-32, lowest bit first.
-const CRC: [u32; 256] = {
-    let mut table = [0; 256];
+/// The remainders of all half bytes: CRC-32, lowest bit first. (Those of
+/// whole bytes are 1 KB, for what is little beside finding the repeats.)
+const CRC: [u32; 16] = {
+    let mut table = [0; 16];
     let mut i = 0;
-    while i < 256 {
+    while i < 16 {
         let (mut c, mut bit) = (i as u32, 0);
-        while bit < 8 {
+        while bit < 4 {
             c = c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
             bit += 1;
         }
@@ -19,8 +20,8 @@ const CRC: [u32; 256] = {
 };
 
 fn crc32(bytes: &[u8]) -> u32 {
-    let step = |c: u32, b: &u8| c >> 8 ^ CRC[usize::from(c as u8 ^ b)];
-    !bytes.iter().fold(!0, step)
+    let half = |c: u32| c >> 4 ^ CRC[(c & 15) as usize];
+    !bytes.iter().fold(!0, |c, &b| half(half(c ^ u32::from(b))))
 }
 
 /// `body` as one gzip member, in the codes the format has ready: what a

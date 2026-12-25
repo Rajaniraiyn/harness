@@ -39,8 +39,6 @@ impl fmt::Display for CurlVersion {
 pub(crate) const CURL_VERSION_LIBZ: c_int = 1 << 3;
 pub(crate) const CURL_VERSION_ASYNCHDNS: c_int = 1 << 7;
 pub(crate) const CURL_VERSION_HTTP2: c_int = 1 << 16;
-/// TLS to the proxy (`CURLPROXY_HTTPS`).
-pub(crate) const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
 pub(crate) const CURL_VERSION_BROTLI: c_int = 1 << 23;
 pub(crate) const CURL_VERSION_HTTP3: c_int = 1 << 25;
 pub(crate) const CURL_VERSION_ZSTD: c_int = 1 << 26;

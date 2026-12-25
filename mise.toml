@@ -154,8 +154,7 @@ extends = "nightly"
 hide = true
 env = { MIRIFLAGS = "-Zmiri-disable-isolation -Zmiri-many-seeds=0..16" }
 run = [
-  "cargo miri test -p rt --lib -- queue::lane:: platform::linux::pool:: runtime::tests:: sync::",
-  "cargo miri test -p rt --test runtime",
+  "cargo miri test -p rt --lib -- queue::lane:: platform::linux::pool:: sync::",
   "cargo miri test -p net --lib -- exchange::tests::concurrent",
   "cargo miri test -p term --lib -- lease slot restores",
 ]

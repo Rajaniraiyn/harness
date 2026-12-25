@@ -2,7 +2,7 @@
 //! `Debug` redaction, a fire-once completion slot and an id table. All
 //! pure (no OS calls).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::http::{HeaderMap, HeaderName, HeaderValue};
@@ -132,6 +132,19 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     ends.then(|| u16::try_from(code).ok()).flatten()
 }
 
+/// Text that is not known to be fit for a terminal: what is not printable
+/// ASCII shows as U+FFFD.
+pub(crate) struct Plain<'a>(pub(crate) &'a str);
+
+impl fmt::Display for Plain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.chars().try_for_each(|c| {
+            let fit = c == ' ' || c.is_ascii_graphic();
+            f.write_char(if fit { c } else { char::REPLACEMENT_CHARACTER })
+        })
+    }
+}
+
 /// A URL for `Debug` with its userinfo (`user:password@`) hidden: an `@`
 /// inside the authority (before the first `/ ? #` after `://`).
 pub(crate) struct RedactedUrl<'a>(pub(crate) &'a str);
@@ -143,15 +156,15 @@ impl fmt::Debug for RedactedUrl<'_> {
         let end = url[start..]
             .find(['/', '?', '#'])
             .map_or(url.len(), |i| start + i);
-        match url[start..end].rfind('@') {
-            Some(at) => write!(
-                f,
-                "\"{}<redacted>@{}\"",
-                url[..start].escape_default(),
-                url[start + at + 1..].escape_default()
-            ),
-            None => write!(f, "\"{}\"", url.escape_default()),
-        }
+        f.write_str("\"")?;
+        let shown = match url[start..end].rfind('@') {
+            Some(at) => {
+                write!(f, "{}<redacted>@", Plain(&url[..start]))?;
+                &url[start + at + 1..]
+            }
+            None => url,
+        };
+        write!(f, "{}\"", Plain(shown))
     }
 }
 
@@ -324,7 +337,11 @@ pub(crate) mod tests {
         );
         assert_eq!(f("https://h.example/a@b"), "\"https://h.example/a@b\"");
         assert_eq!(f("/path"), "\"/path\"");
-        assert_eq!(f("/\u{1b}[2J"), r#""/\u{1b}[2J""#, "nothing for a terminal");
+        assert_eq!(
+            f("/\u{1b}[2J"),
+            "\"/\u{fffd}[2J\"",
+            "nothing for a terminal"
+        );
     }
 
     #[test]

@@ -104,15 +104,9 @@ pub fn net(seed: u64) -> Report {
     };
     let server = SimTransport::new(Rng::derive(seed, "net-server"), faults, notify);
     let idle = rng.chance(1, 2).then(|| rng.ms(200, 6000));
-    let total = rng.chance(1, 3).then(|| rng.ms(500, 30_000));
-    let client = server.client(|mut o| {
-        if let Some(d) = idle {
-            o = o.idle_timeout(d);
-        }
-        if let Some(d) = total {
-            o = o.timeout(d);
-        }
-        o
+    let client = server.client(|o| match idle {
+        Some(d) => o.idle_timeout(d),
+        None => o,
     });
     let n = rng.urange(1, 8);
     let plans: Vec<(Option<usize>, Option<Duration>)> = (0..n)
@@ -130,11 +124,9 @@ pub fn net(seed: u64) -> Report {
     let res = panic::catch_unwind(AssertUnwindSafe(|| {
         sim.block_on(async {
             let mut results = Vec::new();
-            let mut times = Vec::new();
             for (drop_after, slow) in &plans {
-                let t0 = rt::now();
-                let s = if total.is_none() && idle.is_none() {
-                    // A hung head without deadlines: the caller gives up.
+                let s = if idle.is_none() {
+                    // A hung head without a deadline: the caller gives up.
                     match rt::timeout(
                         Duration::from_hours(1),
                         consume(&client, *drop_after, *slow),
@@ -147,14 +139,13 @@ pub fn net(seed: u64) -> Report {
                 } else {
                     consume(&client, *drop_after, *slow).await
                 };
-                times.push(rt::now().saturating_duration_since(t0));
                 results.push(s);
             }
             rt::sleep(Duration::from_millis(50)).await;
-            (results, times)
+            results
         })
     }));
-    let (outcomes, times) = match res {
+    let outcomes = match res {
         Ok(x) => x,
         Err(p) => {
             failures.push(format!("panic: {}", panic_message(&*p)));
@@ -169,30 +160,12 @@ pub fn net(seed: u64) -> Report {
             outcomes.len()
         ));
     }
-    for (((e, s), took), (_, slow)) in ex.iter().zip(&outcomes).zip(&times).zip(&plans) {
+    for (e, s) in ex.iter().zip(&outcomes) {
         let i = e.index;
         if e.end.is_none() {
             failures.push(format!("exchange {i}: never ended ({s:?})"));
         }
         let timed_out = |phase| matches!(s, Seen::SendErr(NetError::Timeout { phase: p }) | Seen::BodyErr(_, NetError::Timeout { phase: p }) if *p == phase);
-        // A slow reader still gets the frames queued before the deadline,
-        // one sleep each, so only a prompt reader is bounded by it.
-        if let Some(t) = total
-            && slow.is_none()
-            && *took > t + Duration::from_millis(1)
-            && !matches!(s, Seen::Done(_) | Seen::Status(..) | Seen::Dropped(_))
-        {
-            failures.push(format!(
-                "exchange {i}: took {took:?} past the total deadline {t:?}: {s:?}"
-            ));
-        }
-        if timed_out(TimeoutPhase::Total)
-            && total.is_none_or(|t| *took + Duration::from_millis(1) < t)
-        {
-            failures.push(format!(
-                "exchange {i}: total timeout after {took:?} (limit {total:?})"
-            ));
-        }
         if timed_out(TimeoutPhase::Idle) && idle.is_none() {
             failures.push(format!("exchange {i}: idle timeout without an idle limit"));
         }

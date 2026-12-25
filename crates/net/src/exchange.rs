@@ -1,23 +1,20 @@
 //! The exchange bridge: one `Arc<Shared>` per request carries the head
-//! slot, the body queue, flow control, cancellation and the total deadline
-//! between a backend (producer, any thread) and the consumer (any
-//! executor). See [`crate::transport`] for the contract a backend follows.
+//! slot, the body queue, flow control and cancellation between a backend
+//! (producer, any thread) and the consumer (any executor). See
+//! [`crate::transport`] for the contract a backend follows.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll};
 
 use crate::http::{HeaderMap, Method, StatusCode, Version};
 use crate::url::Url;
 use bytes::{Bytes, BytesMut};
 use rt::sync::AtomicWaker;
 
-use crate::error::{NetError, TimeoutPhase};
-use crate::rtx;
+use crate::error::NetError;
 
 // What the loom models at the end swap out.
 #[cfg(loom)]
@@ -146,8 +143,8 @@ pub enum Pushed {
     /// until the level drops (also signalled through
     /// [`BodyControl::set_paused`]).
     Paused,
-    /// Not queued: the exchange is over (consumer gone, deadline, or a
-    /// terminal call already made). Abort the transfer.
+    /// Not queued: the exchange is over (consumer gone, or a terminal
+    /// call already made). Abort the transfer.
     Closed,
 }
 
@@ -155,8 +152,7 @@ pub enum Pushed {
 ///
 /// Both may run on **any** thread (the backend's own callback thread for a
 /// pause from `push`, the consumer's executor for a resume from
-/// `poll_next` and a cancel from `Drop`, the timer for a total-deadline
-/// cancel). They must only signal (an atomic, a command to the backend's
+/// `poll_next` and a cancel from `Drop`). They must only signal (an atomic, a command to the backend's
 /// thread, a thread-safe OS call) and never block. No core lock is held
 /// while they run, so re-entering the [`ChunkSender`] is allowed.
 pub trait BodyControl: Send + Sync + 'static {
@@ -167,8 +163,7 @@ pub trait BodyControl: Send + Sync + 'static {
     fn set_paused(&self, paused: bool);
 
     /// Abort the transfer and release its OS resources. Called at most
-    /// once: the consumer went away before the end, or the total deadline
-    /// passed. Never after a clean [`ChunkSender::close`] or a
+    /// once: the consumer went away before the end. Never after a clean [`ChunkSender::close`] or a
     /// [`ChunkSender::fail`].
     fn cancel(&self);
 }
@@ -193,27 +188,17 @@ struct State {
     /// Bytes in `ready` (Ok items) + `tip`.
     buffered: usize,
     paused: bool,
-    /// Terminal: close / fail / cancel / expiry happened.
+    /// Terminal: close / fail / cancel happened.
     closed: bool,
-    /// The consumer cancelled (drop, frame error) or the deadline expired.
+    /// The consumer cancelled (dropped the body).
     cancelled: bool,
     control: Option<Control>,
     url: Option<Url>,
-    timer: Option<rtx::Sleep>,
     connection: Connection,
     /// `Content-Length` a clean close must have delivered.
     expected: Option<u64>,
     /// Body bytes accepted.
     received: u64,
-    version: Option<Version>,
-}
-
-/// What a terminal transition releases, outside the state lock.
-#[derive(Default)]
-#[must_use]
-struct Ended {
-    control: Option<Control>,
-    _timer: Option<rtx::Sleep>,
 }
 
 impl State {
@@ -247,10 +232,12 @@ impl State {
         (!self.tip.is_empty()).then(|| Ok(self.tip.split().freeze()))
     }
 
-    /// Enter the terminal state (idempotent).
-    fn terminate(&mut self, err: Option<NetError>) -> Ended {
+    /// Enter the terminal state (idempotent). The control, if this ended
+    /// the exchange, is released outside the state's lock.
+    #[must_use]
+    fn terminate(&mut self, err: Option<NetError>) -> Option<Control> {
         if self.closed {
-            return Ended::default();
+            return None;
         }
         self.closed = true;
         self.flush_tip();
@@ -263,10 +250,7 @@ impl State {
         if let Some(err) = err {
             self.ready.push_back(Err(err));
         }
-        Ended {
-            control: self.control.take(),
-            _timer: self.timer.take(),
-        }
+        self.control.take()
     }
 }
 
@@ -278,18 +262,6 @@ struct Shared {
     head_request: bool,
     /// Live [`ChunkSender`] clones.
     senders: AtomicUsize,
-}
-
-/// The total-deadline timer wakes the exchange itself: expiry terminates
-/// it on the timer's thread, whoever (if anyone) is polling.
-impl Wake for Shared {
-    fn wake(self: Arc<Self>) {
-        self.expire();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.expire();
-    }
 }
 
 impl Shared {
@@ -306,34 +278,6 @@ impl Shared {
                 return;
             }
             paused = s.paused;
-        }
-    }
-
-    /// The total deadline passed: fail what is open, cancel the backend.
-    /// Checked against the timer itself, so an early wake re-registers.
-    fn expire(self: &Arc<Self>) {
-        let ended = {
-            let mut s = self.lock();
-            if s.closed {
-                return;
-            }
-            if let Some(timer) = &mut s.timer {
-                let waker = Waker::from(Arc::clone(self));
-                if Pin::new(timer)
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-                {
-                    return;
-                }
-            }
-            // The backend may install its control after this: it is
-            // cancelled then (`set_control`).
-            s.cancelled = true;
-            s.terminate(Some(NetError::timeout(TimeoutPhase::Total)))
-        };
-        self.waker.wake();
-        if let Some(control) = &ended.control {
-            control.cancel();
         }
     }
 }
@@ -353,8 +297,8 @@ impl Shared {
 /// 4. Exactly one terminal call: [`Self::close`] (clean end) or
 ///    [`Self::fail`]. `fail` before the head fails the head too.
 ///
-/// After the consumer cancels or the deadline expires every call is
-/// ignored and `push` returns [`Pushed::Closed`].
+/// After the consumer cancels every call is ignored and `push` returns
+/// [`Pushed::Closed`].
 pub struct ChunkSender {
     shared: Arc<Shared>,
 }
@@ -424,7 +368,6 @@ impl ChunkSender {
         if !matches!(s.head, HeadSlot::Pending) {
             return;
         }
-        s.version = head.version.or(s.version);
         s.head = HeadSlot::Ready(Ok(head));
         s.url = info.url;
         s.connection = info.connection;
@@ -436,12 +379,6 @@ impl ChunkSender {
     /// [`Self::respond_with`] with default [`HeadInfo`].
     pub fn respond(&self, head: Head) {
         self.respond_with(head, HeadInfo::default());
-    }
-
-    /// The negotiated protocol learned after the head (Apple's task
-    /// metrics arrive with the end of the body).
-    pub fn set_version(&self, version: Version) {
-        self.shared.lock().version = Some(version);
     }
 
     /// Bytes the consumer takes before the backend is paused: the most a
@@ -524,7 +461,7 @@ impl ChunkSender {
         drop(ended);
     }
 
-    /// `true` once the exchange ended (closed, failed, cancelled, expired):
+    /// `true` once the exchange ended (closed, failed, cancelled):
     /// stop delivering data.
     pub fn is_closed(&self) -> bool {
         self.shared.lock().closed
@@ -585,28 +522,6 @@ impl BodyStream {
         rx
     }
 
-    /// Fail with [`TimeoutPhase::Total`] and cancel the transfer at `at`,
-    /// whether or not anyone polls: the timer wakes the exchange itself.
-    pub(crate) fn set_deadline(&mut self, at: rtx::Instant) {
-        let mut timer = rtx::sleep_until(at);
-        let waker = Waker::from(Arc::clone(&self.shared));
-        {
-            let mut s = self.shared.lock();
-            if s.closed {
-                return;
-            }
-            // Registered under the lock: an expiry waits until it is stored.
-            if Pin::new(&mut timer)
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-            {
-                s.timer = Some(timer);
-                return;
-            }
-        }
-        self.shared.expire();
-    }
-
     /// Await the head. After it was taken: [`NetError::Cancelled`].
     pub(crate) fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<Result<Head, NetError>> {
         let mut s = self.shared.lock();
@@ -646,14 +561,9 @@ impl BodyStream {
             s.buffered = 0;
             s.terminate(None)
         };
-        if let Some(control) = &ended.control {
+        if let Some(control) = ended {
             control.cancel();
         }
-    }
-
-    /// The negotiated protocol, if known yet.
-    pub(crate) fn version(&self) -> Option<Version> {
-        self.shared.lock().version
     }
 
     /// The next chunk (`None` at the end).
@@ -716,10 +626,7 @@ impl BodyStream {
             assert!(s.tip.is_empty(), "nothing after the error");
         }
         if s.closed {
-            assert!(
-                s.control.is_none() && s.timer.is_none(),
-                "terminal releases control and timer"
-            );
+            assert!(s.control.is_none(), "terminal releases control");
             assert!(s.tip.is_empty(), "terminal flushes the tip");
         }
     }
@@ -735,6 +642,7 @@ impl Drop for BodyStream {
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+    use std::task::Waker;
 
     #[derive(Default)]
     pub(crate) struct Probe {
@@ -997,68 +905,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn version_from_head_or_late_report() {
-        let (tx, rx) = BodyStream::channel(&Method::GET);
-        tx.respond(Head::with_status(
-            StatusCode::OK,
-            HeaderMap::new(),
-            Some(Version::Http2),
-        ));
-        assert_eq!(rx.version(), Some(Version::Http2));
-        tx.set_version(Version::Http3);
-        assert_eq!(rx.version(), Some(Version::Http3));
-    }
-
-    #[test]
-    fn deadline_fails_head_with_total_timeout() {
-        let (tx, mut rx) = BodyStream::channel(&Method::GET);
-        rx.set_deadline(rtx::now());
-        let p = probe(&tx);
-        assert_eq!(
-            p.cancels.load(Ordering::SeqCst),
-            1,
-            "control after expiry is cancelled"
-        );
-        let r = rx.poll_head(&mut Context::from_waker(Waker::noop()));
-        assert!(matches!(
-            r,
-            Poll::Ready(Err(NetError::Timeout {
-                phase: TimeoutPhase::Total
-            }))
-        ));
-    }
-
-    #[test]
-    fn deadline_fires_without_polling() {
-        let (tx, rx) = {
-            let (tx, mut rx) = BodyStream::channel(&Method::GET);
-            rx.set_deadline(rtx::now() + std::time::Duration::from_millis(20));
-            (tx, rx)
-        };
-        let p = probe(&tx);
-        let t0 = rtx::now();
-        while p.cancels.load(Ordering::SeqCst) == 0 {
-            assert!(rtx::now().saturating_duration_since(t0) < std::time::Duration::from_secs(10));
-            std::thread::yield_now();
-        }
-        assert!(tx.is_closed());
-        rx.check();
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "timing")]
-    fn completed_body_outlives_deadline() {
-        let (tx, mut rx) = BodyStream::channel(&Method::GET);
-        rx.set_deadline(rtx::now() + std::time::Duration::from_millis(5));
-        tx.respond(ok_head());
-        tx.push(&b"done"[..]);
-        tx.close();
-        rx.check();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert_eq!(drain(&mut rx), (4, None, true));
-    }
-
-    #[test]
     fn concurrent_push_pop_accounting() {
         struct Gate(Mutex<bool>, std::sync::Condvar);
         impl BodyControl for Gate {
@@ -1092,7 +938,7 @@ pub(crate) mod tests {
                 sent
             }
         });
-        let got = rtx::run(async {
+        let got = rt::run(async {
             let mut got = 0;
             while let Some(c) = rx.next_chunk().await {
                 got += c.unwrap().len();

@@ -4,7 +4,6 @@ use crate::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use bytes::Bytes;
 
 use crate::error::NetError;
-use crate::options::RequestOptions;
 
 /// An HTTP request (also the WebSocket upgrade request).
 ///
@@ -14,14 +13,12 @@ use crate::options::RequestOptions;
 pub struct Request {
     /// Method.
     pub method: Method,
-    /// Absolute URL, or a path joined to [`crate::ClientOptions::base_url`].
+    /// Absolute `http(s)` URL.
     pub url: String,
-    /// Headers (client defaults fill in names not set here).
+    /// Headers.
     pub headers: HeaderMap,
     /// Body; dropped for `GET` / `HEAD` and when empty.
     pub body: Option<Bytes>,
-    /// Per-request overrides.
-    pub options: RequestOptions,
 }
 
 impl std::fmt::Debug for Request {
@@ -31,7 +28,6 @@ impl std::fmt::Debug for Request {
             .field("url", &crate::util::RedactedUrl(&self.url))
             .field("headers", &self.headers)
             .field("body", &self.body.as_ref().map(Bytes::len))
-            .field("options", &self.options)
             .finish()
     }
 }
@@ -54,7 +50,6 @@ impl Request {
             url: url.into(),
             headers: HeaderMap::new(),
             body: None,
-            options: RequestOptions::default(),
         }
     }
 
@@ -69,7 +64,7 @@ impl Request {
     {
         let name = name.as_ref();
         let name = HeaderName::try_from(name)
-            .map_err(|_| NetError::Invalid(format!("header name {}", name.escape_default())))?;
+            .map_err(|_| NetError::Invalid(format!("header name {}", crate::util::Plain(name))))?;
         let mut value = HeaderValue::try_from(value)
             .map_err(|_| NetError::Invalid(format!("header value for {name}")))?;
         if crate::policy::CREDENTIAL_HEADERS.contains(&name) {
@@ -95,13 +90,6 @@ impl Request {
     #[must_use]
     pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = Some(body.into());
-        self
-    }
-
-    /// Replace the per-request overrides.
-    #[must_use]
-    pub fn options(mut self, options: RequestOptions) -> Self {
-        self.options = options;
         self
     }
 }

@@ -22,9 +22,8 @@ use super::ffi::{
     CURLOPT_PRIVATE, CurlCode, Easy, SList, Socket, WaitFd, map_code,
 };
 use super::reactor::{Cmd, Handle, Multi};
-use super::transfer;
 use crate::error::{NetError, TimeoutPhase};
-use crate::transport::{BoxFuture, Prepared, WsTransport};
+use crate::transport::{BoxFuture, CONNECT_TIMEOUT, Prepared, WsTransport};
 use crate::util::{Table, oneshot};
 use crate::waiters::{Slot, Waiters};
 use crate::ws::WsMessage;
@@ -44,7 +43,6 @@ pub(super) struct Ws {
     /// First field: dropped before the buffers below.
     easy: Easy,
     id: usize,
-    use_cookies: bool,
     state: WsState,
 }
 
@@ -78,7 +76,7 @@ impl Sockets {
 
     pub(super) fn command(&mut self, multi: &Multi, cmd: WsCmd) {
         match cmd {
-            WsCmd::Connect(mut ws) => match multi.add(&ws.easy, ws.use_cookies) {
+            WsCmd::Connect(mut ws) => match multi.add(&ws.easy) {
                 Ok(()) => self.table.insert(ws.id, *ws),
                 Err(e) => ws.state.fail(e),
             },
@@ -228,7 +226,7 @@ pub(super) fn connect(
     req: &Prepared,
 ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
     match prepare(curl, req) {
-        Ok((handle, ws, reply)) => Box::pin(handshake(handle, ws, reply, req.timeouts.connect)),
+        Ok((handle, ws, reply)) => Box::pin(handshake(handle, ws, reply)),
         Err(e) => Box::pin(std::future::ready(Err(e))),
     }
 }
@@ -256,13 +254,12 @@ fn prepare(curl: &Curl, req: &Prepared) -> Result<Pending, NetError> {
         unsafe { easy.ptr(CURLOPT_HTTPHEADER, headers.raw) }?;
     }
     // A connect-only handle would trip LOW_SPEED once idle: no idle bound.
-    easy.timeouts(req.timeouts.connect, None)?;
-    transfer::common(&curl.options, &easy, req)?;
+    easy.timeouts(CONNECT_TIMEOUT, None)?;
+    easy.str_if_built(ffi::CURLOPT_COOKIEFILE, c"")?;
     let (reply, rx) = oneshot::channel();
     let ws = Box::new(Ws {
         easy,
         id,
-        use_cookies: req.use_cookies,
         state: WsState::Connecting {
             headers,
             reply,
@@ -277,22 +274,16 @@ async fn handshake(
     handle: Arc<Handle>,
     ws: Box<Ws>,
     reply: oneshot::Receiver<CurlWs>,
-    connect: std::time::Duration,
 ) -> Result<Box<dyn WsTransport>, NetError> {
     let id = ws.id;
     handle.post(Cmd::Ws(WsCmd::Connect(ws)))?;
-    // Dropped before the handshake resolved (the core's total timeout):
+    // Dropped before the handshake resolved (the core's timeout):
     // detach the easy instead of letting it connect on.
     let pending = Connecting {
         id,
         handle: &handle,
     };
-    // curl's connect timeout ends with TCP / TLS, and a connect-only handle
-    // has no idle bound: the whole handshake runs under the connect budget.
-    let Ok(socket) = crate::rtx::timeout(connect, reply).await else {
-        return Err(NetError::timeout(TimeoutPhase::Connect));
-    };
-    let socket = socket?;
+    let socket = reply.await?;
     std::mem::forget(pending);
     Ok(Box::new(socket))
 }
@@ -687,9 +678,9 @@ impl CurlWs {
             })
             .await
         };
-        crate::rtx::timeout(crate::ws::CLOSE_TIMEOUT, handshake)
+        rt::timeout(crate::ws::CLOSE_TIMEOUT, handshake)
             .await
-            .unwrap_or_else(|_| Err(NetError::timeout(TimeoutPhase::Total)))
+            .unwrap_or_else(|_| Err(NetError::timeout(TimeoutPhase::Close)))
     }
 }
 

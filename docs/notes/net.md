@@ -9,13 +9,12 @@ CRATES.md §net wins where they differ.
   `http` (methods, status, headers), `ws` close rules, `util` head
   parsing and the id `Table`, `platform/curl/gate.rs`.
 - Exchange bridge: `exchange.rs` (head slot, body queue, flow control,
-  cancel, total deadline on `rt` timers). `transport.rs` is the public
+  cancel). `transport.rs` is the public
   backend contract (`Transport`, `WsTransport`, `ChunkSender`,
   `BodyControl`, `Prepared`), with a who-calls-what table in its docs.
 - Shell: `platform/curl` (Linux, dlopen), `platform/windows` (WinHTTP),
   `platform/apple` (NSURLSession), `platform/unsupported` (others).
-- `rtx.rs` re-exports the slice of `rt` used: every deadline is an
-  `rt::Instant`, so it runs on virtual time under `rt::sim`.
+- Every deadline is an `rt::Instant`, so it runs on virtual time under `rt::sim`.
 
 ## Deliberate changes from the reference
 
@@ -54,8 +53,8 @@ connect timeout, received messages kept in an inbox (cancel-safe `recv`).
 
 Loopback tests (`platform/curl/tests.rs`) cover chunked SSE streaming,
 redirects with credential stripping, backpressure on an 8 MiB body,
-cancel on drop, total / idle timeouts, refused connections, oversized
-heads, a stalled WebSocket upgrade and a WebSocket echo + close.
+cancel on drop, the idle timeout, refused connections, oversized
+heads. `tests/websocket.rs` runs the sockets on whatever stack the host has.
 
 ## Verification
 

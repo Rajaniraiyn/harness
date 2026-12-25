@@ -9,7 +9,7 @@ use crate::url::Url;
 
 use crate::altsvc::{self, Advert, Attempt, Table};
 use crate::error::NetError;
-use crate::policy::{self, Redirect, Redirects};
+use crate::policy::{self, MAX_REDIRECTS, Redirect};
 use crate::util::{self, MAX_HEAD_FIELDS};
 
 /// 12: `expected_len` agrees with RFC 9110 §8.6 on the given values.
@@ -71,7 +71,7 @@ const URLS: [&str; 6] = [
 /// 13: one redirect decision: follows only the five redirect codes within
 /// the hop limit; the body goes iff the method becomes GET; credentials
 /// go iff the origin changes.
-pub(crate) fn prop_redirect(status: u16, hops: u32, max: u8, method: u8, from: u8, to: u8) {
+pub(crate) fn prop_redirect(status: u16, hops: u32, method: u8, from: u8, to: u8) {
     let method = &METHODS[usize::from(method) % METHODS.len()];
     let from: Url = URLS[usize::from(from) % URLS.len()]
         .parse()
@@ -79,24 +79,17 @@ pub(crate) fn prop_redirect(status: u16, hops: u32, max: u8, method: u8, from: u
     let to: Url = URLS[usize::from(to) % URLS.len()]
         .parse()
         .expect("static url");
-    let policy = Redirects { max };
     let redirect_code = matches!(status, 301 | 302 | 303 | 307 | 308);
-    match policy::redirect(policy, hops, status, method, &from, &to) {
-        Redirect::Stop => assert!(
-            !redirect_code || max == 0,
-            "a redirect within policy is followed"
-        ),
-        Redirect::TooMany => assert!(
-            redirect_code && max > 0 && hops >= u32::from(max),
-            "too many"
-        ),
+    match policy::redirect(hops, status, method, &from, &to) {
+        Redirect::Stop => assert!(!redirect_code, "a redirect is followed"),
+        Redirect::TooMany => assert!(redirect_code && hops >= MAX_REDIRECTS, "too many"),
         Redirect::Follow {
             method: next,
             drop_body,
             strip_credentials,
         } => {
             assert!(
-                redirect_code && hops < u32::from(max),
+                redirect_code && hops < MAX_REDIRECTS,
                 "follow within the limit"
             );
             assert_eq!(
@@ -161,33 +154,6 @@ pub(crate) fn prop_resolve_total(reference: &str) {
         if let Some(u) = crate::url::resolve_reference(&base, reference) {
             assert_eq!(Url::parse(u.as_str()).as_ref(), Ok(&u), "{u} reparses");
             assert!(!u.to_string().contains('#'), "fragment dropped");
-        }
-    }
-}
-
-/// 15: `ProxyUrl` parsing is total; an accepted one reparses from its
-/// `Display` to the same host and port; userinfo, paths and queries are
-/// never accepted; errors never echo the input.
-pub(crate) fn prop_proxy_url(raw: &str) {
-    match raw.parse::<policy::ProxyUrl>() {
-        Ok(p) => {
-            assert!(
-                !raw.contains('@') && !raw.contains('?'),
-                "userinfo / query rejected"
-            );
-            assert!(p.port() != 0, "port never 0");
-            let again: policy::ProxyUrl = p.to_string().parse().expect("Display reparses");
-            assert_eq!(
-                (again.host(), again.port()),
-                (p.host(), p.port()),
-                "round trip"
-            );
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            if raw.trim().len() >= 6 {
-                assert!(!msg.contains(raw.trim()), "error echoes its input");
-            }
         }
     }
 }
@@ -625,8 +591,8 @@ mod tests {
     #[test]
     fn redirect_decision() {
         bolero::check!()
-            .with_type::<(u16, u32, u8, u8, u8, u8)>()
-            .for_each(|&(s, h, m, me, f, t)| prop_redirect(s, h % 40, m % 30, me, f, t));
+            .with_type::<(u16, u32, u8, u8, u8)>()
+            .for_each(|&(s, h, m, f, t)| prop_redirect(s, h % 40, m, f, t));
     }
 
     #[test]
@@ -655,24 +621,6 @@ mod tests {
             "http:g",
         ] {
             prop_resolve_total(r);
-        }
-    }
-
-    #[test]
-    fn proxy_url() {
-        bolero::check!()
-            .with_type::<String>()
-            .for_each(|r| prop_proxy_url(r));
-        for r in [
-            "http://p:1",
-            "https://[::1]:3128/",
-            "user:pw@proxy:8080",
-            "p/x",
-            "p?q",
-            "p:0",
-            "[::1",
-        ] {
-            prop_proxy_url(r);
         }
     }
 
@@ -759,19 +707,18 @@ fn redirect_decision_total() {
     use crate::policy::{Redirect, decide};
     let status: u16 = kani::any();
     let hops: u32 = kani::any();
-    let max: u8 = kani::any();
     let get = kani::any::<bool>();
     let method = if get { Method::GET } else { Method::POST };
     let same: bool = kani::any();
-    match decide(Redirects { max }, hops, status, &method, same) {
+    match decide(hops, status, &method, same) {
         Redirect::Follow {
             strip_credentials, ..
         } => {
             assert!(strip_credentials != same);
-            assert!(hops < u32::from(max));
+            assert!(hops < MAX_REDIRECTS);
             assert!(matches!(status, 301 | 302 | 303 | 307 | 308));
         }
-        Redirect::TooMany => assert!(hops >= u32::from(max) && max > 0),
+        Redirect::TooMany => assert!(hops >= MAX_REDIRECTS),
         Redirect::Stop => {}
     }
 }

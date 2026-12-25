@@ -178,11 +178,16 @@ fn install_handlers() {
         // SAFETY: registers a handler that only restores console modes; never
         // removed (a no-op while no session is raw).
         unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = restore();
-            prev(info);
-        }));
+        // (Where a panic is a trap no hook runs, and `take_hook` alone would
+        // put std's own in the program.)
+        #[cfg(not(panic = "immediate-abort"))]
+        {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = restore();
+                prev(info);
+            }));
+        }
     });
 }
 
@@ -260,7 +265,7 @@ fn raw_in(mode: u32) -> u32 {
 }
 
 fn busy() -> io::Error {
-    io::Error::new(
+    os::error(
         io::ErrorKind::ResourceBusy,
         "the console is already in raw mode for another editor",
     )

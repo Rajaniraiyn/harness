@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::error::{NetError, TimeoutPhase};
-use crate::{Client, ClientOptions, Request, WsMessage};
+use crate::{Client, ClientOptions, Request};
 
 /// A parsed request head (and its body, if it had a length).
 #[derive(Debug, Clone, Default)]
@@ -93,7 +93,7 @@ fn url(port: u16, path: &str) -> String {
 }
 
 fn run<F: Future>(f: F) -> F::Output {
-    crate::rtx::run(f)
+    rt::run(f)
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn get_text_and_headers() {
             body.len()
         );
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -116,7 +116,6 @@ fn get_text_and_headers() {
             .expect("send");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.headers.get("x-a").unwrap(), "b");
-        assert_eq!(resp.version(), Some(crate::http::Version::Http11));
         assert_eq!(&*resp.text().await.expect("text"), "GET /p?q=1");
         // A second request reuses the pooled connection.
         let resp = c
@@ -142,7 +141,7 @@ fn post_bodies_and_empty_lengths() {
             body.len()
         );
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -186,7 +185,7 @@ fn a_chunked_body_streams_before_the_body_ends() {
         chunk(w, b" wo\n\n");
         let _ = w.write_all(b"0\r\n\r\n");
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -249,7 +248,7 @@ fn redirects_keep_credentials_on_their_origin() {
             );
         }
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -281,7 +280,7 @@ fn large_body_under_backpressure_arrives_intact() {
             }
         }
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -298,7 +297,7 @@ fn large_body_under_backpressure_arrives_intact() {
             resp.body.check();
             if chunks.is_multiple_of(16) {
                 // A slow consumer: the window fills and the transfer pauses.
-                crate::rtx::sleep_until(crate::rtx::now() + Duration::from_millis(2)).await;
+                rt::sleep_until(rt::now() + Duration::from_millis(2)).await;
             }
         }
         assert_eq!(seen, LEN);
@@ -322,7 +321,7 @@ fn dropping_the_body_cancels_the_transfer() {
             }
         }
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     run(async {
@@ -339,27 +338,6 @@ fn dropping_the_body_cancels_the_transfer() {
 }
 
 #[test]
-fn total_timeout_fails_a_stalled_head() {
-    let port = serve(|mut r| {
-        let _ = read_req(&mut r);
-        std::thread::sleep(Duration::from_secs(5));
-    });
-    let Some(c) = client(ClientOptions::new().timeout(Duration::from_millis(300))) else {
-        return;
-    };
-    let err = run(c.send(Request::get(url(port, "/")))).expect_err("timeout");
-    assert!(
-        matches!(
-            err,
-            NetError::Timeout {
-                phase: TimeoutPhase::Total
-            }
-        ),
-        "{err:?}"
-    );
-}
-
-#[test]
 fn idle_timeout_fails_a_stalled_body() {
     let port = serve(|mut r| {
         let _ = read_req(&mut r);
@@ -368,7 +346,7 @@ fn idle_timeout_fails_a_stalled_body() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab");
         std::thread::sleep(Duration::from_secs(6));
     });
-    let Some(c) = client(ClientOptions::new().idle_timeout(Duration::from_secs(1))) else {
+    let Some(c) = client(Client::builder().idle_timeout(Duration::from_secs(1))) else {
         return;
     };
     let err = run(async {
@@ -392,7 +370,7 @@ fn refused_connection_is_a_connect_error() {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         l.local_addr().expect("addr").port()
     };
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     let err = run(c.send(Request::get(url(port, "/")))).expect_err("refused");
@@ -411,216 +389,9 @@ fn oversized_head_is_a_protocol_error() {
         }
         let _ = w.write_all(b"Content-Length: 0\r\n\r\n");
     });
-    let Some(c) = client(ClientOptions::new()) else {
+    let Some(c) = client(Client::builder()) else {
         return;
     };
     let err = run(c.send(Request::get(url(port, "/")))).expect_err("too big");
     assert!(matches!(err, NetError::Protocol(_)), "{err:?}");
-}
-
-#[test]
-fn stalled_websocket_upgrade_times_out_on_connect() {
-    let port = serve(|mut r| {
-        let _ = read_req(&mut r);
-        std::thread::sleep(Duration::from_secs(5));
-    });
-    let Some(c) = client(ClientOptions::new().connect_timeout(Duration::from_millis(300))) else {
-        return;
-    };
-    if super::ffi::api().is_ok_and(|a| a.ws_send.is_none()) {
-        return;
-    }
-    let err =
-        run(c.connect_ws(Request::get(format!("ws://127.0.0.1:{port}/ws")))).expect_err("stall");
-    assert!(
-        matches!(
-            err,
-            NetError::Timeout {
-                phase: TimeoutPhase::Connect
-            }
-        ),
-        "{err:?}"
-    );
-}
-
-#[test]
-fn websocket_echo_and_close() {
-    let port = serve(|mut r| {
-        let Some(req) = read_req(&mut r) else { return };
-        let key = req
-            .header("sec-websocket-key")
-            .unwrap_or_default()
-            .to_owned();
-        let accept = ws_accept(&key);
-        let w = r.get_mut();
-        let _ = write!(
-            w,
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        while let Some((op, payload)) = read_frame(&mut r) {
-            let w = r.get_mut();
-            match op {
-                0x8 => {
-                    let _ = write_frame(w, 0x8, &payload);
-                    return;
-                }
-                0x9 => {}
-                _ => {
-                    let _ = write_frame(w, op, &payload);
-                }
-            }
-        }
-    });
-    let Some(c) = client(ClientOptions::new()) else {
-        return;
-    };
-    if super::ffi::api().is_ok_and(|a| a.ws_send.is_none()) {
-        return;
-    }
-    run(async {
-        let ws = c
-            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/ws")))
-            .await
-            .expect("upgrade");
-        ws.send(WsMessage::text("hello")).await.expect("send");
-        assert_eq!(ws.recv().await.expect("recv"), WsMessage::text("hello"));
-        let big = vec![7u8; 100_000];
-        ws.send(WsMessage::binary(big.clone())).await.expect("send");
-        assert_eq!(ws.recv().await.expect("recv"), WsMessage::binary(big));
-        ws.close(1000, "bye").await.expect("close");
-    });
-}
-
-/// One client frame (masked): opcode and unmasked payload.
-fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
-    let mut h = [0u8; 2];
-    r.read_exact(&mut h).ok()?;
-    let mut len = u64::from(h[1] & 0x7f);
-    if len == 126 {
-        let mut b = [0u8; 2];
-        r.read_exact(&mut b).ok()?;
-        len = u64::from(u16::from_be_bytes(b));
-    } else if len == 127 {
-        let mut b = [0u8; 8];
-        r.read_exact(&mut b).ok()?;
-        len = u64::from_be_bytes(b);
-    }
-    let mut mask = [0u8; 4];
-    if h[1] & 0x80 != 0 {
-        r.read_exact(&mut mask).ok()?;
-    }
-    let mut payload = vec![0u8; usize::try_from(len).ok()?];
-    r.read_exact(&mut payload).ok()?;
-    for (i, b) in payload.iter_mut().enumerate() {
-        *b ^= mask[i % 4];
-    }
-    Some((h[0] & 0x0f, payload))
-}
-
-fn write_frame(w: &mut impl Write, op: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mut head = vec![0x80 | op];
-    match payload.len() {
-        n @ 0..=125 => head.push(n as u8),
-        n @ 126..=0xffff => {
-            head.push(126);
-            head.extend_from_slice(&(n as u16).to_be_bytes());
-        }
-        n => {
-            head.push(127);
-            head.extend_from_slice(&(n as u64).to_be_bytes());
-        }
-    }
-    w.write_all(&head)?;
-    w.write_all(payload)
-}
-
-/// `Sec-`WebSocket`-Accept` for `key` (RFC 6455 §4.2.2).
-fn ws_accept(key: &str) -> String {
-    let digest = sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
-    base64(&digest)
-}
-
-#[expect(clippy::many_single_char_names, reason = "FIPS 180-4 names")]
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let t = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    let mut out = [0u8; 20];
-    for (i, x) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
-    }
-    out
-}
-
-fn base64(data: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for c in data.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= c.len() {
-                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-#[test]
-fn sha1_and_base64_match_rfc6455_example() {
-    assert_eq!(
-        ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
-        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-    );
 }

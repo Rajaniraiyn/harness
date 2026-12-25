@@ -178,7 +178,7 @@ pub(crate) fn prop_crew_step(mut c: Crew, op: u8, wants: bool, parks: bool, cap:
 fn crew_sequences() {
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     for _ in 0..if cfg!(miri) { 20 } else { 2_000 } {
-        let mut c = Crew::default();
+        let mut c = Crew::new();
         for _ in 0..64 {
             x ^= x << 13;
             x ^= x >> 7;

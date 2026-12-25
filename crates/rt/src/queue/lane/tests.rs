@@ -1,9 +1,9 @@
 //! Lane accounting: real threads and callbacks, plus an exhaustive model.
-use std::sync::Condvar;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar};
 use std::thread;
 
-use super::{Arc, Claim, Duration, Kind, LaneState, Mutex, Origin, Queue, Runnable, Submit};
+use super::{Claim, Duration, Kind, LaneState, Mutex, Origin, Queue, Runnable, Submit};
 use crate::queue::Crew;
 use crate::task::{self, JoinHandle, Schedule};
 use std::future::Future;
@@ -19,9 +19,8 @@ impl Submit for Callbacks {
         &self.0
     }
 
-    fn submit(self: &Arc<Self>) {
-        let lane = Arc::clone(self);
-        thread::spawn(move || LaneState::drain(lane));
+    fn submit(&'static self) {
+        thread::spawn(|| LaneState::drain(self));
     }
 }
 
@@ -36,11 +35,10 @@ impl Submit for Threads {
         &self.0
     }
 
-    fn submit(self: &Arc<Self>) {
-        let lane = Arc::clone(self);
-        thread::spawn(move || {
-            LaneState::run_thread(&lane, |q| {
-                let (q, t) = lane.1.wait_timeout(q, lane.2).expect("wait");
+    fn submit(&'static self) {
+        thread::spawn(|| {
+            LaneState::run_thread(self, |q| {
+                let (q, t) = self.1.wait_timeout(q, self.2).expect("wait");
                 (q, t.timed_out())
             });
         });
@@ -51,39 +49,39 @@ impl Submit for Threads {
     }
 }
 
-fn callbacks(parallel: usize) -> Arc<Callbacks> {
-    Arc::new(Callbacks(LaneState::new(Kind::Async, parallel)))
+const fn callbacks(parallel: usize) -> Callbacks {
+    Callbacks(LaneState::new(Kind::Async, parallel))
 }
 
-fn threads(parallel: usize) -> Arc<Threads> {
-    Arc::new(Threads(
+const fn threads(parallel: usize) -> Threads {
+    Threads(
         LaneState::new(Kind::Async, parallel),
         Condvar::new(),
         Duration::from_millis(1),
-    ))
+    )
 }
 
-struct Sched<S>(Arc<S>);
+struct Sched<S: 'static>(&'static S);
 
 impl<S: Submit> Schedule for Sched<S> {
     fn schedule(&self, task: Runnable) {
-        LaneState::push(&self.0, Origin::Woken, [task]);
+        LaneState::push(self.0, Origin::Woken, Some(task), Vec::new());
     }
 }
 
-fn spawn<S: Submit, F>(lane: &Arc<S>, f: F) -> JoinHandle<F::Output>
+fn spawn<S: Submit, F>(lane: &'static S, f: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let (r, h) = task::new(f, Sched(Arc::clone(lane)));
-    LaneState::push(lane, Origin::Spawned, [r]);
+    let (r, h) = task::new(f, Sched(lane));
+    LaneState::push(lane, Origin::Spawned, Some(r), Vec::new());
     h
 }
 
 /// Every task runs, across consumers retiring and parking while tasks
 /// arrive, and all consumers retire once idle with balanced counts.
-fn churn<S: Submit>(lane: &Arc<S>) {
+fn churn<S: Submit>(lane: &'static S) {
     let done = Arc::new(AtomicUsize::new(0));
     // Miri runs it under many schedules instead (`mise run miri`).
     let rounds = if cfg!(miri) { 20 } else { 200 };
@@ -113,29 +111,31 @@ fn churn<S: Submit>(lane: &Arc<S>) {
         thread::sleep(Duration::from_millis(1));
     }
     let q = lane.state().lock();
-    assert_eq!(q.crew, Crew::default(), "balanced");
+    assert_eq!(q.crew, Crew::new(), "balanced");
 }
 
 #[test]
 fn callbacks_never_lose_a_task() {
-    churn(&callbacks(4));
+    static LANE: Callbacks = callbacks(4);
+    churn(&LANE);
 }
 
 #[test]
 fn threads_never_lose_a_wakeup() {
-    churn(&threads(4));
+    static LANE: Threads = threads(4);
+    churn(&LANE);
 }
 
 /// Long tasks hand the thread back with a backlog left, and the
 /// successor drains the rest.
 #[test]
 fn callbacks_yield_with_a_backlog() {
-    let lane = callbacks(1);
+    static LANE: Callbacks = callbacks(1);
     let hs: Vec<_> = (0..20)
-        .map(|_| spawn(&lane, async { thread::sleep(Duration::from_micros(100)) }))
+        .map(|_| spawn(&LANE, async { thread::sleep(Duration::from_micros(100)) }))
         .collect();
     hs.into_iter().for_each(crate::run);
-    assert!(lane.state().lock().tasks.is_empty(), "drained");
+    assert!(LANE.state().lock().tasks.is_empty(), "drained");
 }
 
 /// A lane whose consumer the test runs itself.
@@ -149,7 +149,7 @@ impl Submit for Manual {
         &self.0
     }
 
-    fn submit(self: &Arc<Self>) {}
+    fn submit(&'static self) {}
 }
 
 /// A thread consumer that parked takes its next batch as of its wake:
@@ -160,29 +160,29 @@ impl Submit for Manual {
 #[cfg_attr(miri, ignore = "timing")]
 fn a_park_is_not_counted_as_task_cost() {
     const IDLE: Duration = Duration::from_millis(30);
-    let lane = Arc::new(Manual(LaneState::new(Kind::Async, 1)));
+    static LANE: Manual = Manual(LaneState::new(Kind::Async, 1));
     let seen = Arc::new(Mutex::new(None::<Duration>));
     let task = |record: bool| {
-        let (own, seen) = (Arc::clone(&lane), Arc::clone(&seen));
+        let seen = Arc::clone(&seen);
         let job = async move {
             if record {
-                let took = own.0.lock().tasks.took.expect("a batch was taken");
+                let took = LANE.0.lock().tasks.took.expect("a batch was taken");
                 *seen.lock().expect("seen") = Some(took.elapsed());
             }
         };
-        task::new(job, Sched(Arc::clone(&lane))).0
+        task::new(job, Sched(&LANE)).0
     };
-    LaneState::push(&lane, Origin::Spawned, [task(false)]);
+    LaneState::push(&LANE, Origin::Spawned, Some(task(false)), Vec::new());
     let mut waits = 0;
-    LaneState::run_thread(&lane, |q| {
+    LaneState::run_thread(&LANE, |q| {
         waits += 1;
         drop(q);
         if waits == 1 {
             // Idle for a while; then a task arrives and unparks us.
             thread::sleep(IDLE);
-            LaneState::push(&lane, Origin::Spawned, [task(true)]);
+            LaneState::push(&LANE, Origin::Spawned, Some(task(true)), Vec::new());
         }
-        (lane.0.lock(), waits > 1)
+        (LANE.0.lock(), waits > 1)
     });
     let since = seen.lock().expect("seen").expect("the task ran");
     assert!(
@@ -194,12 +194,35 @@ fn a_park_is_not_counted_as_task_cost() {
 /// A consumer blocked inside a task gets a stand-in past the cap.
 #[test]
 fn blocked_consumer_gets_a_stand_in() {
-    let lane = threads(1);
-    let inner = Arc::clone(&lane);
-    let v = crate::run(spawn(&lane, async move {
-        crate::run(spawn(&inner, async { 7 }))
-    }));
-    assert_eq!(v, 7, "the nested task ran while its parent blocked");
+    static PARKS: Threads = threads(1);
+    static RETURNS: Callbacks = callbacks(1);
+    fn nested<S: Submit>(lane: &'static S) -> u8 {
+        crate::run(spawn(
+            lane,
+            async move { crate::run(spawn(lane, async { 7 })) },
+        ))
+    }
+    assert_eq!(nested(&PARKS), 7, "ran while its parent blocked");
+    assert_eq!(nested(&RETURNS), 7, "ran while its parent blocked");
+}
+
+/// No more consumers run tasks at once than the lane allows.
+#[test]
+fn the_cap_holds() {
+    static LANE: Callbacks = callbacks(2);
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    let hs: Vec<_> = (0..16)
+        .map(|_| {
+            spawn(&LANE, async {
+                PEAK.fetch_max(RUNNING.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(2));
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
+            })
+        })
+        .collect();
+    hs.into_iter().for_each(crate::run);
+    assert!(PEAK.load(Ordering::SeqCst) <= 2, "two at once");
 }
 
 /// Where one modelled thread consumer is.
@@ -394,7 +417,7 @@ impl World {
 fn thread_lane_accounting_model() {
     use std::collections::{HashSet, VecDeque};
     let start = World {
-        q: Queue::default(),
+        q: Queue::new(),
         at: [At::Gone; 4],
         pushed: 0,
         pending: None,
@@ -409,7 +432,7 @@ fn thread_lane_accounting_model() {
         if next.is_empty() {
             ends += 1;
             assert_eq!(w.ran, TASKS, "every task ran: {w:?}");
-            assert_eq!(w.q.crew, Crew::default(), "balanced: {w:?}");
+            assert_eq!(w.q.crew, Crew::new(), "balanced: {w:?}");
         }
         for n in next {
             if seen.insert(n.clone()) {
@@ -429,12 +452,11 @@ impl Submit for Flaky {
         &self.0
     }
 
-    fn submit(self: &Arc<Self>) {
+    fn submit(&'static self) {
         if self.1.load(Ordering::SeqCst) {
             self.0.unstart();
         } else {
-            let lane = Arc::clone(self);
-            thread::spawn(move || LaneState::drain(lane));
+            thread::spawn(|| LaneState::drain(self));
         }
     }
 }
@@ -443,26 +465,16 @@ impl Submit for Flaky {
 /// backlog instead of stranding it; the next push starts one again.
 #[test]
 fn a_failed_start_with_no_consumer_cancels_the_backlog() {
-    let lane = Arc::new(Flaky(
+    static LANE: Flaky = Flaky(
         LaneState::new(Kind::Async, 1),
         std::sync::atomic::AtomicBool::new(true),
-    ));
-    let h = spawn(&lane, async { 1 });
+    );
+    let h = spawn(&LANE, async { 1 });
     assert!(h.is_finished(), "cancelled, not stranded");
     {
-        let q = lane.state().lock();
-        assert_eq!((q.crew, q.tasks.len()), (Crew::default(), 0), "balanced");
+        let q = LANE.0.lock();
+        assert_eq!((q.crew, q.tasks.len()), (Crew::new(), 0), "balanced");
     }
-    lane.1.store(false, Ordering::SeqCst);
-    assert_eq!(crate::run(spawn(&lane, async { 2 })), 2, "started again");
-}
-
-#[test]
-fn close_cancels_pending() {
-    let lane = callbacks(1);
-    lane.state().close();
-    assert!(
-        spawn(&lane, async { 1 }).is_finished(),
-        "cancelled immediately"
-    );
+    LANE.1.store(false, Ordering::SeqCst);
+    assert_eq!(crate::run(spawn(&LANE, async { 2 })), 2, "started again");
 }

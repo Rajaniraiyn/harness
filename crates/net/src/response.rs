@@ -1,6 +1,6 @@
 //! The response: final status and headers, and the streaming body.
 
-use crate::http::{HeaderMap, StatusCode, Version};
+use crate::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 
 use crate::error::NetError;
@@ -20,11 +20,6 @@ pub struct Response {
 }
 
 impl Response {
-    /// The negotiated protocol (Apple: known only once the body ended).
-    pub fn version(&self) -> Option<Version> {
-        self.body.version()
-    }
-
     /// The whole body.
     ///
     /// # Errors
@@ -113,7 +108,6 @@ pub(crate) fn reserve_target(need: usize, hint: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtx;
 
     #[test]
     fn reservation_follows_arrival() {
@@ -149,18 +143,18 @@ mod tests {
     fn bytes_limited_single_chunk_is_not_copied() {
         static BIG: [u8; 64 * 1024] = [7; _];
         let big = BIG.as_slice();
-        let b = rtx::run(response(&[big]).bytes()).unwrap();
+        let b = rt::run(response(&[big]).bytes()).unwrap();
         assert_eq!(b.as_ptr(), big.as_ptr(), "returned as is");
-        let b = rtx::run(response(&[b"ab", big, b"cd"]).bytes()).unwrap();
+        let b = rt::run(response(&[b"ab", big, b"cd"]).bytes()).unwrap();
         assert_eq!(b.len(), big.len() + 4);
         assert_eq!(&b[..2], b"ab");
         assert!(matches!(
-            rtx::run(response(&[b"ab", b"cd"]).bytes_limited(3)),
+            rt::run(response(&[b"ab", b"cd"]).bytes_limited(3)),
             Err(NetError::BodyLimit(3))
         ));
-        assert!(rtx::run(response(&[]).bytes()).unwrap().is_empty());
+        assert!(rt::run(response(&[]).bytes()).unwrap().is_empty());
         assert_eq!(
-            &*rtx::run(response(&[b"h\xc3", b"\xa9"]).text()).unwrap(),
+            &*rt::run(response(&[b"h\xc3", b"\xa9"]).text()).unwrap(),
             "h\u{e9}"
         );
     }

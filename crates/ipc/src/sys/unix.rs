@@ -33,7 +33,7 @@ pub(crate) fn private(dir: &Path) -> io::Result<()> {
         Ok(())
     } else {
         let why = format!("{} is open to others", dir.display());
-        Err(io::Error::new(ErrorKind::PermissionDenied, why))
+        Err(os::error(ErrorKind::PermissionDenied, why))
     }
 }
 

@@ -67,14 +67,6 @@ pub mod oneshot {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Cancelled;
 
-    impl fmt::Display for Cancelled {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("oneshot sender dropped without a value")
-        }
-    }
-
-    impl std::error::Error for Cancelled {}
-
     /// A connected sender / receiver pair (one allocation).
     pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
         let inner = Arc::new(Inner {
@@ -106,21 +98,6 @@ pub mod oneshot {
             i.state.store(FULL, Ordering::Release);
             i.waker.wake();
             Ok(())
-        }
-
-        /// `true` once a [`complete`](Self::complete) call won (its value may
-        /// still be on its way to the receiver).
-        pub fn is_completed(&self) -> bool {
-            self.inner.state.load(Ordering::Acquire) != EMPTY
-        }
-
-        /// `true` once the [`Receiver`] was dropped: nobody waits for a value
-        /// any more, so the work that would produce it can be skipped.
-        /// Neither half is `Clone`, so the channel's count falls to this
-        /// sender's alone exactly when the receiver went.
-        #[must_use]
-        pub fn is_closed(&self) -> bool {
-            Arc::strong_count(&self.inner) == 1
         }
     }
 
@@ -181,9 +158,7 @@ pub mod oneshot {
 
     impl<T> fmt::Debug for Sender<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("Sender")
-                .field("completed", &self.is_completed())
-                .finish()
+            f.debug_struct("Sender").finish_non_exhaustive()
         }
     }
 
@@ -296,19 +271,6 @@ mod tests {
         drop((w, rx));
         assert_eq!(Arc::strong_count(&task), 1, "released with the receiver");
         drop(tx);
-    }
-
-    #[test]
-    fn sender_sees_a_dropped_receiver() {
-        let (tx, rx) = oneshot::channel::<u8>();
-        assert!(!tx.is_closed(), "receiver alive");
-        drop(rx);
-        assert!(tx.is_closed(), "receiver gone");
-        let (tx, rx) = oneshot::channel::<u8>();
-        tx.complete(1).unwrap();
-        assert!(!tx.is_closed(), "completed, receiver alive");
-        drop(rx);
-        assert!(tx.is_closed(), "completed, receiver gone");
     }
 
     #[test]

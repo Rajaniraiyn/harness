@@ -1,5 +1,5 @@
-//! The [`Url`] type and URL rules: base-URL join, RFC 3986 reference
-//! resolution for redirect targets. Pure.
+//! The [`Url`] type and RFC 3986 reference resolution for redirect targets.
+//! Pure.
 
 use std::fmt;
 
@@ -18,11 +18,7 @@ pub(crate) enum Kind {
 
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`,
 /// then `//`): `localhost:8080/x` and `a/b?u=http://x` have none.
-pub(crate) fn has_scheme(url: &str) -> bool {
-    split_absolute(url).is_some()
-}
-
-/// `scheme` and what follows its `://`.
+/// The scheme, and what follows its `://`.
 fn split_absolute(url: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = split_scheme(url)?;
     Some((scheme, rest.strip_prefix("//")?))
@@ -245,59 +241,20 @@ impl PartialEq<&str> for Url {
     }
 }
 
-/// `base` + exactly one `/` + `path` (with or without its own leading
-/// `/`), unless `path` already has a scheme; then the fragment cut off.
-pub(crate) fn join(base: Option<&str>, url: String) -> String {
-    let mut url = match base {
-        Some(base) if !has_scheme(&url) => {
-            let mut joined = String::with_capacity(base.len() + url.len() + 1);
-            joined.push_str(base.trim_end_matches('/'));
-            if !url.starts_with('/') {
-                joined.push('/');
-            }
-            joined.push_str(&url);
-            joined
-        }
-        _ => url,
-    };
-    if let Some(i) = url.find('#') {
-        url.truncate(i); // fragments never go on the wire
-    }
-    url
-}
-
-/// Resolve a request's `url` against `base` for `kind`.
+/// A request's `url` for `kind`, its fragment cut off.
 ///
 /// # Errors
 /// [`NetError::Invalid`].
-pub(crate) fn resolve(base: Option<&str>, url: String, kind: Kind) -> Result<Url, NetError> {
-    let url = join(base, url);
-    let parsed = Url::parse(&url)
-        .map_err(|e| NetError::Invalid(format!("url {:?}: {e}", RedactedUrl(&url))))?;
+pub(crate) fn checked(url: &str, kind: Kind) -> Result<Url, NetError> {
+    let shown = RedactedUrl(url);
+    let parsed = Url::parse(url).map_err(|e| NetError::Invalid(format!("url {shown:?}: {e}")))?;
     parsed.fit(kind).ok_or_else(|| {
         let want = match kind {
             Kind::Http => "http(s)://",
             Kind::WebSocket => "ws(s):// or http(s)://",
         };
-        NetError::Invalid(format!("url {:?} must be {want}", RedactedUrl(&url)))
+        NetError::Invalid(format!("url {shown:?} must be {want}"))
     })
-}
-
-/// A base URL: absolute `http(s)` / `ws(s)`, and no query or fragment for
-/// an appended path to land in.
-///
-/// # Errors
-/// [`NetError::Invalid`].
-pub(crate) fn check_base(base: &str) -> Result<(), NetError> {
-    if !base.contains(['?', '#'])
-        && Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss"))
-    {
-        return Ok(());
-    }
-    Err(NetError::Invalid(format!(
-        "base_url {:?} must be an absolute http(s) / ws(s) URL with no query or fragment",
-        RedactedUrl(base)
-    )))
 }
 
 /// The absolute URL a `Location` value points to from `base` (RFC 3986
@@ -404,18 +361,18 @@ mod tests {
 
     #[test]
     fn scheme_detection() {
-        assert!(has_scheme("https://a/b"));
-        assert!(has_scheme("wss://a"));
-        assert!(has_scheme("svn+ssh://a"));
-        assert!(!has_scheme("/path"));
-        assert!(!has_scheme("localhost:8080/x"));
-        assert!(!has_scheme("a/b?u=http://x"));
-        assert!(!has_scheme("://x"));
+        let has = |u| split_absolute(u).is_some();
+        assert!(has("https://a/b"));
+        assert!(has("svn+ssh://a"));
+        assert!(!has("/path"));
+        assert!(!has("localhost:8080/x"));
+        assert!(!has("a/b?u=http://x"));
+        assert!(!has("://x"));
     }
 
     #[test]
     fn schemes_fit_the_kind() {
-        let n = |u: &str, kind| resolve(None, u.into(), kind).map(|u| u.to_string());
+        let n = |u: &str, kind| checked(u, kind).map(|u| u.to_string());
         assert_eq!(n("https://a/b", Kind::WebSocket).unwrap(), "wss://a/b");
         assert_eq!(n("HTTP://a", Kind::WebSocket).unwrap(), "ws://a/");
         assert_eq!(n("ws://a", Kind::WebSocket).unwrap(), "ws://a/");
@@ -462,31 +419,6 @@ mod tests {
             "http://\u{e9}/",
         ] {
             assert!(Url::parse(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn base_join() {
-        let j = |b: Option<&str>, u: &str| join(b, u.into());
-        assert_eq!(j(Some("https://h/v1"), "/items"), "https://h/v1/items");
-        assert_eq!(j(Some("https://h/v1/"), "items#f"), "https://h/v1/items");
-        assert_eq!(j(Some("https://h/v1/"), "http://o/x"), "http://o/x");
-        assert_eq!(j(None, "rel"), "rel");
-        for bad in [
-            "relative/path",
-            "ftp://h/",
-            "https:///no-host",
-            "https://h/?q",
-            "https://h/#f",
-        ] {
-            assert!(check_base(bad).is_err(), "{bad}");
-        }
-        for good in [
-            "https://api.example",
-            "HTTP://api.example:8080/v1/",
-            "wss://h/ws",
-        ] {
-            assert!(check_base(good).is_ok(), "{good}");
         }
     }
 

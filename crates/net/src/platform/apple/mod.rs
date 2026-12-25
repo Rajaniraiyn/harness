@@ -22,12 +22,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::http::Method;
 use bytes::Bytes;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, Message};
 use objc2_foundation::{
-    NSArray, NSDictionary, NSMutableDictionary, NSMutableURLRequest, NSNumber, NSOperationQueue,
-    NSQualityOfService, NSString, NSURLRequestCachePolicy, NSURLSession, NSURLSessionConfiguration,
-    ns_string,
+    NSMutableURLRequest, NSOperationQueue, NSQualityOfService, NSString, NSURLRequestCachePolicy,
+    NSURLSession, NSURLSessionConfiguration, ns_string,
 };
 
 use self::bridge::{nsdata_from_bytes, nsstring, nsurl};
@@ -36,8 +35,6 @@ use self::delegate::{Hop, PendingHttp, SessionDelegate, TaskControl, sensitive_n
 use self::ws::WebSocket;
 use crate::error::NetError;
 use crate::exchange::{BodyControl, ChunkSender};
-use crate::options::ClientOptions;
-use crate::policy::ProxyOptions;
 #[cfg(feature = "ws")]
 use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
@@ -46,13 +43,12 @@ use crate::util::oneshot;
 
 /// "No limit" for an unset timeout: replaces `NSURLSession`'s 60 s idle and
 /// 7-day resource defaults, so a quiet SSE stream behaves as on `WinHTTP` and
-/// curl (the core enforces `total` itself).
+/// curl.
 const UNLIMITED: f64 = u32::MAX as f64;
 
 /// The `NSURLSession` transport of one client.
+#[derive(Default)]
 pub(crate) struct Session {
-    /// The client's options.
-    options: Arc<ClientOptions>,
     /// Session and delegate, created on the first request.
     inner: OnceLock<Inner>,
 }
@@ -87,27 +83,12 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    /// Check `options` against what `NSURLSession` can do (no session yet).
-    ///
-    /// # Errors
-    /// [`NetError::Unsupported`] for an `https://` proxy
-    /// (the connection dictionary's `HTTPSProxy` speaks plaintext CONNECT).
-    pub(crate) fn open(options: &Arc<ClientOptions>) -> Result<Self, NetError> {
-        if options.proxy.wants_tls_proxy() {
-            return Err(NetError::Unsupported("https:// proxies on NSURLSession"));
-        }
-        Ok(Self {
-            options: Arc::clone(options),
-            inner: OnceLock::new(),
-        })
-    }
-
     /// The session, created on first use.
     fn inner(&self) -> Result<&Inner, NetError> {
         foundation::ensure_loaded()?;
         Ok(self
             .inner
-            .get_or_init(|| autoreleasepool(|_| open_session(&self.options))))
+            .get_or_init(|| autoreleasepool(|_| open_session())))
     }
 
     /// Build the task, register it and resume it (one autorelease pool).
@@ -124,7 +105,6 @@ impl Session {
             tx.set_control(Arc::clone(&control) as Arc<dyn BodyControl>);
             let pending = Arc::new(PendingHttp {
                 tx,
-                redirects: req.redirects,
                 sensitive: sensitive_names(&req.headers),
                 hop: Mutex::new(Hop {
                     count: 0,
@@ -174,13 +154,10 @@ impl Session {
         if req.method != Method::GET {
             ns_req.setHTTPMethod(&method_string(&req.method));
         }
-        if !req.use_cookies {
-            ns_req.setHTTPShouldHandleCookies(false);
-        }
         if req.h3 {
             ns_req.setAssumesHTTP3Capable(true);
         }
-        ns_req.setTimeoutInterval(req.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
+        ns_req.setTimeoutInterval(req.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
         map::for_each_field(&req.headers, |name, value| {
             ns_req.setValue_forHTTPHeaderField(Some(&nsstring(value)), &nsstring(name));
         })?;
@@ -229,15 +206,13 @@ fn method_string(method: &Method) -> Retained<NSString> {
 }
 
 /// A configured session over a fresh delegate and serial queue.
-fn open_session(options: &ClientOptions) -> Inner {
+fn open_session() -> Inner {
     let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
     config.setURLCache(None);
     config.setRequestCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
-    config.setHTTPShouldSetCookies(options.use_cookies);
-    config
-        .setTimeoutIntervalForRequest(options.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
+    // (Each request has its own, which counts where it is shorter.)
+    config.setTimeoutIntervalForRequest(UNLIMITED);
     config.setTimeoutIntervalForResource(UNLIMITED);
-    apply_proxy(&config, &options.proxy);
 
     let queue = NSOperationQueue::new();
     // Serial: in-order `didReceiveData:` per task.
@@ -257,54 +232,6 @@ fn open_session(options: &ClientOptions) -> Inner {
         )
     };
     Inner { session, delegate }
-}
-
-/// The connection proxy dictionary: `System` leaves the system settings,
-/// `None` installs an empty dictionary (no proxy), `Custom` the
-/// `HTTP*` / `HTTPS*` / `ExceptionsList` keys.
-fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
-    let custom = match proxy {
-        ProxyOptions::System => return,
-        ProxyOptions::None => None,
-        ProxyOptions::Custom(c) => Some(c),
-    };
-    let dict = NSMutableDictionary::<NSString, AnyObject>::new();
-    if let Some(c) = custom {
-        let entries = [
-            (
-                c.http.as_ref(),
-                ns_string!("HTTPEnable"),
-                ns_string!("HTTPProxy"),
-                ns_string!("HTTPPort"),
-            ),
-            (
-                c.https.as_ref(),
-                ns_string!("HTTPSEnable"),
-                ns_string!("HTTPSProxy"),
-                ns_string!("HTTPSPort"),
-            ),
-        ];
-        for (url, enable, host, port) in entries {
-            if let Some(url) = url {
-                dict.insert(enable, &NSNumber::numberWithBool(true));
-                dict.insert(host, &*nsstring(url.host()));
-                dict.insert(port, &NSNumber::numberWithInt(i32::from(url.port())));
-            }
-        }
-        if !c.bypass.is_empty() {
-            let parts: Vec<Retained<NSString>> = c.bypass.iter().map(|b| nsstring(b)).collect();
-            dict.insert(
-                ns_string!("ExceptionsList"),
-                &*NSArray::from_retained_slice(&parts),
-            );
-        }
-    }
-    let typed: &NSDictionary<NSString, AnyObject> = &dict;
-    // SAFETY: `NSString` keys are objects, so the untyped view is valid.
-    let untyped: &NSDictionary = unsafe { typed.cast_unchecked() };
-    // SAFETY: the keys and values follow CFNetwork's proxy dictionary
-    // schema (`kCFNetworkProxies*`).
-    unsafe { config.setConnectionProxyDictionary(Some(untyped)) };
 }
 
 /// Lazy `Foundation.framework` mapping on macOS: an idle CLI linked with

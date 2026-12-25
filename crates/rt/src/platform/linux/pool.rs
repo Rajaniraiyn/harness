@@ -10,54 +10,43 @@
 //! No work stealing: the task state word coalesces wakes, the LIFO slot
 //! keeps handoffs on-thread and batched pops amortize the injector lock.
 
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Condvar, PoisonError};
+use std::sync::{Condvar, PoisonError};
 use std::time::Duration;
 
-use crate::platform::{Builder, Runnable, Scheduler};
+use crate::platform::{Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
 use crate::queue::{Kind, Origin};
 
 /// How long an idle worker lingers before it exits.
 const IDLE: Duration = Duration::from_secs(10);
-/// Default blocking-lane cap.
-const DEFAULT_BLOCKING_MAX: usize = 512;
+/// Most threads of the blocking lane.
+const BLOCKING_MAX: usize = 512;
 /// Workers run arbitrary futures / user code: 1 MiB reserve (only touched
 /// pages cost RSS).
 const WORKER_STACK: usize = 1 << 20;
 
 /// Async lane + blocking lane.
 pub(crate) struct OsScheduler {
-    pool: Arc<Threads>,
-    blocking: Arc<Threads>,
+    pool: Threads,
+    blocking: Threads,
 }
 
 impl Scheduler for OsScheduler {
     type Work = Threads;
 
-    fn new(b: &Builder) -> Self {
-        let blocking = b
-            .blocking_concurrency
-            .map_or(DEFAULT_BLOCKING_MAX, NonZeroUsize::get);
+    fn new(workers: usize) -> Self {
         Self {
-            pool: Threads::lane("rt-worker", IDLE, Kind::Async, b.workers()),
-            blocking: Threads::lane("rt-blocking", IDLE, Kind::Blocking, blocking),
+            pool: Threads::lane("rt-worker", IDLE, Kind::Async, workers),
+            blocking: Threads::lane("rt-blocking", IDLE, Kind::Blocking, BLOCKING_MAX),
         }
     }
 
-    fn work(&self) -> &Arc<Threads> {
+    fn work(&'static self) -> &'static Threads {
         &self.pool
     }
 
-    fn schedule_blocking(&self, task: Runnable) {
-        LaneState::push(&self.blocking, Origin::Spawned, [task]);
-    }
-
-    fn shutdown(&self) {
-        for lane in [&self.pool, &self.blocking] {
-            lane.state.close();
-            lane.cvar.notify_all();
-        }
+    fn schedule_blocking(&'static self, task: Runnable) {
+        LaneState::push(&self.blocking, Origin::Spawned, Some(task), Vec::new());
     }
 }
 
@@ -72,20 +61,20 @@ pub(crate) struct Threads {
 }
 
 impl Threads {
-    pub(super) fn lane(name: &'static str, idle: Duration, kind: Kind, max: usize) -> Arc<Self> {
-        Arc::new(Self {
+    pub(super) const fn lane(name: &'static str, idle: Duration, kind: Kind, max: usize) -> Self {
+        Self {
             state: LaneState::new(kind, max),
             name,
             idle,
             cvar: Condvar::new(),
-        })
+        }
     }
 
-    fn work(lane: &Arc<Self>) {
-        LaneState::run_thread(lane, |q| {
-            let (q, t) = lane
+    fn work(&'static self) {
+        LaneState::run_thread(self, |q| {
+            let (q, t) = self
                 .cvar
-                .wait_timeout(q, lane.idle)
+                .wait_timeout(q, self.idle)
                 .unwrap_or_else(PoisonError::into_inner);
             (q, t.timed_out())
         });
@@ -99,10 +88,8 @@ impl Submit for Threads {
         &self.state
     }
 
-    fn submit(self: &Arc<Self>) {
-        let lane = Arc::clone(self);
-        let started = super::spawn_thread(self.name, WORKER_STACK, move || Self::work(&lane));
-        if started.is_err() {
+    fn submit(&'static self) {
+        if super::spawn_thread(self.name, WORKER_STACK, || self.work()).is_err() {
             self.state.unstart();
         }
     }
@@ -115,44 +102,45 @@ impl Submit for Threads {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use super::{Arc, Duration, Kind, LaneState, Origin, Runnable, Threads};
+    use super::{Duration, Kind, LaneState, Origin, Runnable, Threads};
     use crate::task::{self, JoinHandle, Schedule};
     use std::future::Future;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    struct Sched(Arc<Threads>);
+    struct Sched(&'static Threads);
 
     impl Schedule for Sched {
         fn schedule(&self, task: Runnable) {
-            LaneState::push(&self.0, Origin::Woken, [task]);
+            LaneState::push(self.0, Origin::Woken, Some(task), Vec::new());
         }
     }
 
-    fn pool(max: usize, idle: Duration) -> Arc<Threads> {
+    const fn pool(max: usize, idle: Duration) -> Threads {
         Threads::lane("rt-test", idle, Kind::Async, max)
     }
 
-    fn spawn<F>(p: &Arc<Threads>, f: F) -> JoinHandle<F::Output>
+    fn spawn<F>(p: &'static Threads, f: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let (r, h) = task::new(f, Sched(Arc::clone(p)));
-        LaneState::push(p, Origin::Spawned, [r]);
+        let (r, h) = task::new(f, Sched(p));
+        LaneState::push(p, Origin::Spawned, Some(r), Vec::new());
         h
     }
 
     #[test]
     fn no_lost_wakeup_under_churn() {
-        let p = pool(4, Duration::from_millis(1));
+        static POOL: Threads = pool(4, Duration::from_millis(1));
         let done = Arc::new(AtomicUsize::new(0));
         let rounds = if cfg!(miri) { 20 } else { 200 };
         for round in 0..rounds {
             let hs: Vec<_> = (0..8)
                 .map(|_| {
                     let d = Arc::clone(&done);
-                    spawn(&p, async move {
+                    spawn(&POOL, async move {
                         d.fetch_add(1, Ordering::SeqCst);
                     })
                 })
@@ -167,27 +155,17 @@ mod tests {
 
     #[test]
     fn lazy_start_and_idle_shrink() {
-        let p = pool(2, Duration::from_millis(20));
-        assert_eq!(p.state.lock().crew.live(), 0, "lazy");
-        crate::run(spawn(&p, async {}));
-        assert!(p.state.lock().crew.live() >= 1, "started on demand");
+        static POOL: Threads = pool(2, Duration::from_millis(20));
+        assert_eq!(POOL.state.lock().crew.live(), 0, "lazy");
+        crate::run(spawn(&POOL, async {}));
+        assert!(POOL.state.lock().crew.live() >= 1, "started on demand");
         let start = std::time::Instant::now();
-        while p.state.lock().crew.live() > 0 {
+        while POOL.state.lock().crew.live() > 0 {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "workers never shrank"
             );
             thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    #[test]
-    fn shutdown_cancels_pending() {
-        let p = pool(1, Duration::from_secs(1));
-        p.state.close();
-        assert!(
-            spawn(&p, async { 1 }).is_finished(),
-            "cancelled immediately"
-        );
     }
 }

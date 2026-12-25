@@ -6,6 +6,8 @@
 //! backend makes them deterministic.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,25 @@ pub use ansi::Size;
 /// call per request is noise next to a syscall, and it keeps compile times
 /// and code size down).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An I/O error of ours that says `why`. (One that std makes of a string can
+/// also be printed with `{:?}`, escapes and all: the tables for that are 4 KB
+/// of the program, and nothing prints it so.)
+pub fn error(kind: io::ErrorKind, why: impl Into<Cow<'static, str>>) -> io::Error {
+    struct Why(Cow<'static, str>);
+    impl fmt::Display for Why {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl fmt::Debug for Why {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(self, f)
+        }
+    }
+    impl std::error::Error for Why {}
+    io::Error::new(kind, Why(why.into()))
+}
 
 /// Something the terminal produced.
 #[derive(Clone, Debug, PartialEq, Eq)]

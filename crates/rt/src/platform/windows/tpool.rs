@@ -1,27 +1,23 @@
 //! Windows Thread Pool as the scheduler (kernel worker factory: thread
 //! creation, balancing and blocking detection are the OS's).
 //!
-//! Each runtime has two [`Lane`]s (async, blocking). A lane is one `PTP_WORK`
+//! There are two [`Lane`]s (async, blocking). A lane is one `PTP_WORK`
 //! plus a [`LaneState`] (its run queue). A callback drains the queue until
 //! it is empty, so a push submits a callback only while the queue holds more
 //! tasks than callbacks about to start (`starting`) and fewer than the lane's
 //! `parallel` cap are live: a spawn storm costs a handful of submits, not one
 //! per task, and a burst still fans out to `min(backlog, cap)` threads. The
-//! async cap is the worker ceiling (default: available parallelism), not
-//! counting callbacks blocked inside a task (`rt::run` in a task), so a
-//! stand-in can run what they wait for. The blocking cap is
-//! `blocking_concurrency` (default: none; the pool's thread maximum bounds
-//! it), and its callbacks are marked `CallbackMayRunLong`. Caps live in the
-//! lanes, so they hold on the default pool too (a private pool that failed
-//! to build). Async callbacks run each task as a worker turn (LIFO handoff,
+//! async cap is the CPUs there are, not counting callbacks blocked inside a task (`rt::run` in a task), so a
+//! stand-in can run what they wait for. The blocking lane has
+//! none (the pool's thread maximum bounds it), and its callbacks are marked
+//! `CallbackMayRunLong`. The cap lives in the lane, so it holds on the
+//! default pool too (a pool of our own that failed to build). Async callbacks run each task as a worker turn (LIFO handoff,
 //! see `task`).
 //!
-//! Lifetime: every submit owns one strong count of the `Arc<Lane>` (the work
-//! context), released when its callback returns, so a callback may touch the
-//! lane after running a task that dropped the runtime. Shutdown cancels the
-//! queued tasks; later pushes cancel immediately.
+//! Lifetime: lanes, work objects and pool are the process's, so a callback
+//! needs no count of anything.
 //!
-//! Pool choice: the async lane always has a private pool. The process
+//! Pool choice: the async lane has a pool of its own. The process
 //! default pool also runs the OS's own work items (`WinHTTP`'s proxy
 //! resolution, RPC, Winsock completions); a task blocked inside an OS call
 //! that waits on one of those (`WinHttpSendRequest` holds a lock across its
@@ -29,7 +25,7 @@
 //! needs, and the default pool adds threads slowly: 64 concurrent first
 //! requests stalled 1-2 s. The blocking lane stays on the
 //! default pool (its callbacks are `CallbackMayRunLong`, so the pool adds a
-//! thread for them) unless `blocking_concurrency` caps it.
+//! thread for them).
 //!
 //! Known cost: a pool worker is released without the priority boost a thread
 //! woken from its own wait gets, so while other processes keep every core busy
@@ -47,17 +43,14 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::num::NonZeroUsize;
-use std::sync::Arc;
 
 use windows_sys::Win32::System::Threading::{
-    CallbackMayRunLong, CloseThreadpool, CloseThreadpoolWork, CreateThreadpool,
-    CreateThreadpoolWork, PTP_CALLBACK_INSTANCE, PTP_POOL, PTP_WORK, SetThreadpoolThreadMaximum,
-    SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY,
-    TP_CALLBACK_PRIORITY_NORMAL,
+    CallbackMayRunLong, CreateThreadpool, CreateThreadpoolWork, PTP_CALLBACK_INSTANCE, PTP_POOL,
+    PTP_WORK, PTP_WORK_CALLBACK, SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3,
+    TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_NORMAL,
 };
 
-use crate::platform::{Builder, Runnable, Scheduler};
+use crate::platform::{Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
 use crate::queue::{Kind, Origin};
 
@@ -81,78 +74,30 @@ pub(super) fn callback_env(
 /// Async + blocking lanes over the Windows Thread Pool.
 #[derive(Debug)]
 pub(crate) struct OsScheduler {
-    work: Arc<Lane>,
-    blocking: Arc<Lane>,
+    work: Lane,
+    blocking: Lane,
 }
 
 impl Scheduler for OsScheduler {
     type Work = Lane;
 
-    fn new(b: &Builder) -> Self {
-        let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
-        // Pool creation fails only on resource exhaustion: degrade to the default pool.
-        let blocking_max = b.blocking_concurrency.map(to_u32);
-        // The async lane enforces the ceiling itself; an OS thread maximum
-        // would starve the stand-in for a blocked worker.
+    fn new(workers: usize) -> Self {
+        // SAFETY: reserved parameter must be null. Fails (0) only on resource
+        // exhaustion: that is the default pool. The lane enforces the cap; an
+        // OS thread maximum would starve the stand-in for a blocked worker.
+        let pool = unsafe { CreateThreadpool(std::ptr::null()) };
         Self {
-            work: Lane::new(Pool::new(None).ok(), Kind::Async, b.workers()),
-            blocking: Lane::new(
-                blocking_max.and_then(|max| Pool::new(Some(max)).ok()),
-                Kind::Blocking,
-                b.blocking_concurrency.map_or(usize::MAX, NonZeroUsize::get),
-            ),
+            work: Lane::new(pool, Kind::Async, workers),
+            blocking: Lane::new(0, Kind::Blocking, usize::MAX),
         }
     }
 
-    fn work(&self) -> &Arc<Lane> {
+    fn work(&'static self) -> &'static Lane {
         &self.work
     }
 
-    fn schedule_blocking(&self, task: Runnable) {
-        LaneState::push(&self.blocking, Origin::Spawned, [task]);
-    }
-
-    fn shutdown(&self) {
-        self.work.state.close();
-        self.blocking.state.close();
-    }
-}
-
-#[cfg(test)]
-impl OsScheduler {
-    pub(super) fn is_private(&self) -> bool {
-        self.work.pool.is_some()
-    }
-
-    pub(super) fn blocking_cap(&self) -> usize {
-        self.blocking.state.parallel()
-    }
-}
-
-/// Owned `PTP_POOL`; the OS releases it once its last work object is closed.
-#[derive(Debug)]
-struct Pool(PTP_POOL);
-
-impl Pool {
-    fn new(max: Option<u32>) -> io::Result<Self> {
-        // SAFETY: reserved parameter must be null.
-        let raw = unsafe { CreateThreadpool(std::ptr::null()) };
-        if raw == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if let Some(max) = max {
-            // SAFETY: live pool, owned from here on.
-            unsafe { SetThreadpoolThreadMaximum(raw, max.max(1)) };
-        }
-        Ok(Self(raw))
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        // SAFETY: exclusive owner; the lane's work object was closed first.
-        // Allowed from a callback of this pool (the OS frees it asynchronously).
-        unsafe { CloseThreadpool(self.0) };
+    fn schedule_blocking(&'static self, task: Runnable) {
+        LaneState::push(&self.blocking, Origin::Spawned, Some(task), Vec::new());
     }
 }
 
@@ -161,34 +106,26 @@ impl Drop for Pool {
 pub(crate) struct Lane {
     work: PTP_WORK,
     state: LaneState,
-    /// Closed after the work object (see `Drop`).
-    pool: Option<Pool>,
 }
 
 impl Lane {
-    fn new(pool: Option<Pool>, kind: Kind, parallel: usize) -> Arc<Self> {
-        Arc::new_cyclic(|lane: &std::sync::Weak<Self>| {
-            let env = callback_env(
-                pool.as_ref().map_or(0, |p| p.0),
-                TP_CALLBACK_PRIORITY_NORMAL,
-            );
-            // The work context is the address `submit`'s `Arc::into_raw`
-            // hands each callback.
-            let ctx = lane.as_ptr().cast_mut().cast();
-            // SAFETY: callbacks run only after a submit, which leaks a strong
-            // count of this address for them. `env` is copied.
-            let work = unsafe { CreateThreadpoolWork(Some(run_lane), ctx, &raw const env) };
-            assert!(
-                work != 0,
-                "rt: CreateThreadpoolWork failed: {}",
-                io::Error::last_os_error()
-            );
-            Self {
-                work,
-                state: LaneState::new(kind, parallel),
-                pool,
-            }
-        })
+    fn new(pool: PTP_POOL, kind: Kind, parallel: usize) -> Self {
+        let env = callback_env(pool, TP_CALLBACK_PRIORITY_NORMAL);
+        let run: PTP_WORK_CALLBACK = match kind {
+            Kind::Async => Some(run_async),
+            Kind::Blocking => Some(run_blocking),
+        };
+        // SAFETY: the callbacks take no context; `env` is copied.
+        let work = unsafe { CreateThreadpoolWork(run, std::ptr::null_mut(), &raw const env) };
+        assert!(
+            work != 0,
+            "rt: CreateThreadpoolWork failed: {}",
+            io::Error::last_os_error()
+        );
+        Self {
+            work,
+            state: LaneState::new(kind, parallel),
+        }
     }
 }
 
@@ -197,42 +134,26 @@ impl Submit for Lane {
         &self.state
     }
 
-    fn submit(self: &Arc<Self>) {
-        // The callback releases this count.
-        let _ = Arc::into_raw(Arc::clone(self));
-        // SAFETY: live work object.
+    fn submit(&'static self) {
+        // SAFETY: a work object that is never closed.
         unsafe { SubmitThreadpoolWork(self.work) };
     }
-
-    fn resubmit(self: Arc<Self>) {
-        let work = self.work;
-        let _ = Arc::into_raw(self);
-        // SAFETY: live work object (kept alive by the count just moved).
-        unsafe { SubmitThreadpoolWork(work) };
-    }
 }
 
-impl Drop for Lane {
-    fn drop(&mut self) {
-        // SAFETY: no callback holds the lane any more. Allowed from inside this
-        // work's own callback: the OS frees it after return.
-        unsafe { CloseThreadpoolWork(self.work) };
-        drop(self.pool.take());
-    }
+// No unwind may cross this non-unwinding ABI; a panic in the lane machinery
+// itself (task panics are caught per poll) ends this consumer (its `Live`
+// retires) but not the process.
+unsafe extern "system" fn run_async(_: PTP_CALLBACK_INSTANCE, _: *mut c_void, _: PTP_WORK) {
+    crate::task::contain(|| LaneState::drain(&crate::runtime::sched().work));
 }
 
-/// # Safety
-/// `ctx` is an `Arc<Lane>` address with one strong count owned by this callback.
-unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WORK) {
-    // SAFETY: per the contract above.
-    let lane = unsafe { Arc::from_raw(ctx.cast_const().cast::<Lane>()) };
-    // Blocking callbacks are marked so the pool can grow past the CPU count.
-    if lane.state.kind() == Kind::Blocking {
-        // SAFETY: `instance` is this callback's live instance.
-        unsafe { CallbackMayRunLong(instance) };
-    }
-    // No unwind may cross this non-unwinding ABI; a panic in the lane
-    // machinery itself (task panics are caught per poll) ends this consumer
-    // (its `Live` retires) but not the process.
-    crate::task::contain(|| LaneState::drain(lane));
+unsafe extern "system" fn run_blocking(
+    instance: PTP_CALLBACK_INSTANCE,
+    _: *mut c_void,
+    _: PTP_WORK,
+) {
+    // So that the pool can grow past the CPU count.
+    // SAFETY: `instance` is this callback's live instance.
+    unsafe { CallbackMayRunLong(instance) };
+    crate::task::contain(|| LaneState::drain(&crate::runtime::sched().blocking));
 }

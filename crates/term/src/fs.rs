@@ -48,7 +48,7 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write_atomic: no file name"))?;
+        .ok_or_else(|| os::error(io::ErrorKind::InvalidInput, "write_atomic: no file name"))?;
     let mut tmp = std::ffi::OsString::from(".");
     tmp.push(name);
     tmp.push(format!(

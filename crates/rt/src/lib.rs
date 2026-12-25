@@ -11,18 +11,16 @@
 //! |----|-----------|---------------|-------------|
 //! | Linux | lazy thread pool | epoll (`rt-epoll` thread) | timerfd |
 //! | Apple | GCD global queues | dispatch read/write sources | dispatch timer source |
-//! | Windows | Thread Pool (private pools) | `ProcessSocketNotifications` + IOCP | TP timer + high-res waitable timer |
+//! | Windows | Thread Pool (a pool of its own) | `ProcessSocketNotifications` + IOCP | TP timer + high-res waitable timer |
 //!
 //! Core, on every OS: one allocation per task (state word, waker, queue
 //! entry and join target in one), a worker-turn LIFO slot (a task woken or
-//! spawned from a worker of its runtime runs next on that thread), wake
+//! spawned from a worker runs next on that thread), wake
 //! batches in OS callbacks, and one timer driver (ordered sleeps, one OS alarm
 //! armed for the earliest latest-acceptable instant).
 //!
-//! Free functions ([`spawn`], [`spawn_blocking`]) target the current
-//! runtime: the running task's, else the one driving [`Runtime::block_on`]
-//! on this thread, else one process-wide default runtime whose workers start
-//! on demand. [`run`] enters no runtime: it only parks the calling thread.
+//! There is one runtime, the process's: its workers start on demand and it
+//! is never shut down. [`run`] only parks the calling thread.
 //!
 //! Time comes from [`now`] ([`Instant`]: nanoseconds since the runtime's
 //! origin), entropy from [`random_u64`]. Inside
@@ -53,7 +51,6 @@ mod waker;
 
 pub use clock::{Instant, now, random_u64};
 pub use io::{Interest, OwnedIo, ReadyEvent, Registration};
-pub use runtime::{Builder, Runtime};
 pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
 
@@ -81,11 +78,6 @@ use std::task::{Context, Poll, Waker};
 pub fn run<F: Future>(future: F) -> F::Output {
     #[cfg(feature = "sim")]
     sim::forbid_blocking("rt::run");
-    park_on(future)
-}
-
-/// [`run`] without the simulation check (also behind [`Runtime::block_on`]).
-pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let notify = task::ThreadWaker::current();
     let waker = Waker::from(std::sync::Arc::clone(&notify));
@@ -102,7 +94,7 @@ pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
     })
 }
 
-/// Spawn onto the current runtime (see the crate docs).
+/// Spawn a task (inside a simulation: a simulated one).
 #[track_caller]
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
@@ -113,11 +105,11 @@ where
     if let Some(s) = sim::current() {
         return sim::spawn(&s, future, std::panic::Location::caller());
     }
-    runtime::with_current(|h| h.spawn(future))
+    runtime::spawn(future)
 }
 
-/// Run blocking `f` on the current runtime's blocking pool (inside a
-/// simulation: as a task on the simulation thread).
+/// Run blocking `f` on the blocking pool (inside a simulation: as a task
+/// on the simulation thread).
 #[track_caller]
 pub fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
 where
@@ -128,7 +120,7 @@ where
     if let Some(s) = sim::current() {
         return sim::spawn(&s, task::Blocking::new(f), std::panic::Location::caller());
     }
-    runtime::with_current(|h| h.spawn_blocking(f))
+    runtime::spawn_blocking(f)
 }
 
 /// Run the body of an OS callback (an `extern "system"` completion routine,

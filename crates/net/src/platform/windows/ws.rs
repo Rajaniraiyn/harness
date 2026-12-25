@@ -36,7 +36,6 @@ use windows_sys::Win32::Networking::WinHttp as wh;
 use super::ffi::{self, Gate, Hinternet};
 use super::{Opened, Session, Strip, open_request};
 use crate::error::{NetError, TimeoutPhase};
-use crate::rtx;
 use crate::transport::{BoxFuture, Prepared, WsTransport};
 use crate::util::oneshot;
 use crate::waiters::{Slot, Waiters};
@@ -179,7 +178,7 @@ pub(super) async fn connect(
     ffi::set_flag_option(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET)?;
     // Keep the upgrade off HTTP/2 (best effort; WinHTTP has no RFC 8441).
     ffi::tune(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 0u32);
-    ffi::set_callback(h, callback, opened.callback_flags(FLAGS))?;
+    ffi::set_callback(h, callback, FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT)?;
     let Opened {
         request,
         connect,
@@ -234,12 +233,7 @@ pub(super) async fn connect(
     if let Some(Err(code)) = sent {
         shared.fail_upgrade(ffi::map_error("WinHttpSendRequest", code));
     }
-    // The connect deadline covers the whole handshake, the `101` too: an
-    // upgrade that is never answered would otherwise wait on WinHTTP's
-    // receive timeout, which `idle: None` turns off.
-    rtx::timeout(req.timeouts.connect, connect_rx)
-        .await
-        .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
+    connect_rx.await?;
     guard.disarm();
     Ok(WinHttpWebSocket { shared })
 }
@@ -839,13 +833,13 @@ impl WinHttpWebSocket {
             let mut reg = Registration::new(&self.shared, Lane::Close);
             poll_fn(|cx| self.shared.poll_peer_close(cx, &mut reg)).await
         };
-        if let Ok(done) = rtx::timeout(CLOSE_TIMEOUT, handshake).await {
+        if let Ok(done) = rt::timeout(CLOSE_TIMEOUT, handshake).await {
             return done;
         }
         if let Some(socket) = self.shared.socket.get() {
             socket.close();
         }
-        Err(NetError::timeout(TimeoutPhase::Total))
+        Err(NetError::timeout(TimeoutPhase::Close))
     }
 }
 
@@ -927,15 +921,15 @@ unsafe extern "system" fn callback(
         // its context; HANDLE_CLOSING is its last notification.
         let shared = unsafe { ffi::reclaim::<WsShared>(context) };
         // Dropping the context may complete (wake) a pending connect.
-        rtx::os_callback(|| drop(shared));
+        rt::os_callback(|| drop(shared));
         return;
     }
     // SAFETY: the lend is live until this handle's HANDLE_CLOSING.
     let shared = unsafe { ffi::borrow::<WsShared>(context) };
-    let handled = rtx::os_callback(|| dispatch(&shared, h, status, info, len));
+    let handled = rt::os_callback(|| dispatch(&shared, h, status, info, len));
     if handled.is_none() {
         // A waker panicked: fail everything, contained again.
-        rtx::os_callback(|| {
+        rt::os_callback(|| {
             shared.fail_upgrade(NetError::io("WinHTTP callback panicked"));
             shared.recv_failed(NetError::io("WinHTTP callback panicked"));
             if let Some(socket) = shared.socket.get() {

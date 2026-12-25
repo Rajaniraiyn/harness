@@ -64,7 +64,7 @@ impl WsMessage {
 }
 
 /// How long a close waits for the peer's close frame (then
-/// [`crate::TimeoutPhase::Total`]) on backends that see it.
+/// [`crate::TimeoutPhase::Close`]) on backends that see it.
 #[cfg_attr(
     target_vendor = "apple",
     expect(dead_code, reason = "NSURLSession closes itself")
@@ -201,7 +201,7 @@ impl WsConnection {
 
     /// Close with `code` (sendable per RFC 6455) and `reason` (≤ 123
     /// bytes), waiting for the peer's close where the OS lets us (10 s,
-    /// then [`crate::TimeoutPhase::Total`]).
+    /// then [`crate::TimeoutPhase::Close`]).
     ///
     /// # Errors
     /// [`NetError::Invalid`] for an unsendable code or long reason; socket

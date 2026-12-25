@@ -21,8 +21,7 @@ use windows_sys::Win32::Networking::WinHttp as wh;
 use self::ffi::{Handle, Hinternet};
 use crate::error::NetError;
 use crate::exchange::ChunkSender;
-use crate::options::ClientOptions;
-use crate::policy::{self, ProxyOptions};
+use crate::policy;
 #[cfg(feature = "ws")]
 use crate::transport::{BoxFuture, WsTransport};
 use crate::transport::{Prepared, Transport};
@@ -71,44 +70,19 @@ struct Session {
     dials: logic::Dials<transfer::Transfer>,
 }
 
-/// The `WinHTTP` transport: options plus the lazily opened session.
-#[derive(Debug)]
+/// The `WinHTTP` transport: a session opened with the first request.
+#[derive(Debug, Default)]
 pub(crate) struct WinHttp {
-    /// `WinHttpOpen` deferred until the first `start` / `connect_ws`. A
-    /// failure is not kept: the next request tries again.
+    /// A failure to open is not kept: the next request tries again.
     session: OnceLock<Arc<Session>>,
-    /// Its proxy configuration, validated when the client is created.
-    access: Access,
-    options: Arc<ClientOptions>,
-}
-
-/// `WinHttpOpen`'s access type, named proxy list and bypass list.
-#[derive(Debug)]
-struct Access {
-    kind: u32,
-    proxy: Option<Vec<u16>>,
-    bypass: Option<Vec<u16>>,
 }
 
 impl WinHttp {
-    /// Cheap: the OS session opens on first use; options that cannot work
-    /// fail here.
-    ///
-    /// # Errors
-    /// An `https://` proxy (`WinHTTP` speaks plaintext to a named proxy).
-    pub(crate) fn open(options: &Arc<ClientOptions>) -> Result<Self, NetError> {
-        Ok(Self {
-            session: OnceLock::new(),
-            access: access(options)?,
-            options: Arc::clone(options),
-        })
-    }
-
     fn session(&self) -> Result<&Arc<Session>, NetError> {
         if let Some(session) = self.session.get() {
             return Ok(session);
         }
-        let session = Arc::new(open_session(&self.options, &self.access)?);
+        let session = Arc::new(open_session()?);
         // A racing first request's session, if it won, is the one kept.
         Ok(self.session.get_or_init(|| session))
     }
@@ -137,43 +111,15 @@ impl Transport for WinHttp {
     }
 }
 
-/// The session's proxy configuration for `options`.
-fn access(options: &ClientOptions) -> Result<Access, NetError> {
-    let ProxyOptions::Custom(c) = &options.proxy else {
-        let kind = if matches!(options.proxy, ProxyOptions::None) {
-            wh::WINHTTP_ACCESS_TYPE_NO_PROXY
-        } else {
-            wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-        };
-        return Ok(Access {
-            kind,
-            proxy: None,
-            bypass: None,
-        });
-    };
-    // WinHTTP speaks plaintext HTTP to a named proxy.
-    if options.proxy.wants_tls_proxy() {
-        return Err(NetError::Unsupported("https:// proxies on WinHTTP"));
-    }
-    let list = logic::proxy_list(c)
-        .ok_or_else(|| NetError::Invalid("custom proxy needs http or https".into()))?;
-    Ok(Access {
-        kind: wh::WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-        proxy: Some(ffi::wide(&list)),
-        bypass: (!c.bypass.is_empty()).then(|| ffi::wide(&c.bypass.join(";"))),
-    })
-}
-
-fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, NetError> {
-    let ptr_of = |w: &Option<Vec<u16>>| w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+fn open_session() -> Result<Session, NetError> {
     // No agent string: every request carries the core's `User-Agent` header.
-    // SAFETY: NUL-terminated strings (or null) that outlive the call.
+    // SAFETY: no strings: the system's proxy, by its own settings.
     let raw = unsafe {
         wh::WinHttpOpen(
             ptr::null(),
-            access.kind,
-            ptr_of(&access.proxy),
-            ptr_of(&access.bypass),
+            wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            ptr::null(),
+            ptr::null(),
             wh::WINHTTP_FLAG_ASYNC,
         )
     };
@@ -182,10 +128,11 @@ fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, Net
     let h3 = enable_protocols(h);
     if h3 {
         // Session-only option.
-        let connect = options.timeouts.connect.unwrap_or(policy::DEFAULT_CONNECT);
-        let budget = logic::quic_handshake_budget(connect);
-        let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
-        ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
+        ffi::tune(
+            h,
+            wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT,
+            logic::QUIC_HANDSHAKE_MS,
+        );
     }
     tune_transfers(h);
     // Our callbacks only flip atomics, take uncontended locks, issue async
@@ -227,19 +174,6 @@ struct Opened {
     connect: Handle,
     /// The credentials a redirect off the origin removes (`None`: none).
     strip: Option<Strip>,
-}
-
-impl Opened {
-    /// Status callback flags: `base`, plus `REDIRECT` when credentials may
-    /// need stripping.
-    #[cfg(feature = "ws")]
-    fn callback_flags(&self, base: u32) -> u32 {
-        if self.strip.is_some() {
-            base | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
-        } else {
-            base
-        }
-    }
 }
 
 /// Open + configure a request on a fresh connect handle (`WinHttpConnect`
@@ -297,27 +231,18 @@ fn configure(h: Hinternet, session: &Session, req: &Prepared) -> Result<(), NetE
         let all = wh::WINHTTP_DECOMPRESSION_FLAG_GZIP | wh::WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
         ffi::require(h, wh::WINHTTP_OPTION_DECOMPRESSION, all)?;
     }
-    if req.redirects.follows() {
-        // Like curl / NSURLSession: https → http hops are followed too.
-        ffi::require(
-            h,
-            REDIRECT_POLICY,
-            wh::WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
-        )?;
-        let max = u32::from(req.redirects.max);
-        ffi::require(h, wh::WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, max)?;
-    } else {
-        // `max = 0` would fail with REDIRECT_FAILED; NEVER returns the 3xx.
-        ffi::require(h, REDIRECT_POLICY, wh::WINHTTP_OPTION_REDIRECT_POLICY_NEVER)?;
-    }
-    if !req.use_cookies {
-        ffi::require(
-            h,
-            wh::WINHTTP_OPTION_DISABLE_FEATURE,
-            wh::WINHTTP_DISABLE_COOKIES,
-        )?;
-    }
-    ffi::set_timeouts(h, req.timeouts.connect, req.timeouts.idle)?;
+    // Like curl / NSURLSession: https → http hops are followed too.
+    ffi::require(
+        h,
+        REDIRECT_POLICY,
+        wh::WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    )?;
+    ffi::require(
+        h,
+        wh::WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
+        policy::MAX_REDIRECTS,
+    )?;
+    ffi::set_timeouts(h, policy::CONNECT_TIMEOUT, req.idle)?;
     ffi::add_request_headers(h, &req.headers)
 }
 
@@ -354,9 +279,6 @@ struct Strip {
 
 impl Strip {
     fn of(req: &Prepared, origin: Origin) -> Option<Self> {
-        if !req.redirects.follows() {
-            return None;
-        }
         let listed = (policy::CREDENTIAL_HEADERS.iter().enumerate())
             .filter(|(_, n)| req.headers.contains_key(*n))
             .fold(0u8, |bits, (i, _)| bits | 1 << i);

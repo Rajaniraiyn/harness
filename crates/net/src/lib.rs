@@ -7,18 +7,17 @@
 //!
 //! The crate is a functional core around a thin shell:
 //!
-//! - pure, sans-IO parts (no clock, no I/O): the URL / redirect / length /
-//!   proxy policies, the Alt-Svc table, `WebSocket` close validation.
+//! - pure, sans-IO parts (no clock, no I/O): the URL / redirect / length
+//!   policies, the Alt-Svc table, `WebSocket` close validation.
 //!   Their properties live in `verify.rs` and run as unit tests, bolero
 //!   property tests / fuzz targets and Kani proofs;
 //! - the exchange bridge between a backend and the consumer (head, body
-//!   queue, backpressure, cancellation, total deadline on `rt` timers);
+//!   queue, backpressure, cancellation);
 //! - the backends, behind [`transport::Transport`].
 //!
 //! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
 //! `Send`. Dropping a `send` future, a [`Response`] or its [`BodyStream`]
-//! before the end cancels the transfer. Every deadline uses `rt` timers, so
-//! under `rt::sim` they run on virtual time.
+//! before the end cancels the transfer.
 #![cfg_attr(
     kani,
     allow(dead_code, reason = "Kani builds the pure core without the backends")
@@ -35,7 +34,6 @@ mod platform;
 mod policy;
 mod request;
 mod response;
-mod rtx;
 pub mod transport;
 mod url;
 mod util;
@@ -57,8 +55,7 @@ mod dst;
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use exchange::BodyStream;
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
-pub use options::{ClientOptions, CookiePolicy, RequestOptions};
-pub use policy::{CustomProxy, ProxyOptions, ProxyScheme, ProxyUrl, Redirects, Timeouts};
+pub use options::ClientOptions;
 pub use request::Request;
 pub use response::Response;
 pub use url::Url;
@@ -72,13 +69,11 @@ pub fn pack(body: &[u8], encoding: &str) -> Option<Vec<u8>> {
 }
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::altsvc::AltSvcCache;
 use crate::transport::{Prepared, Transport};
 use crate::url::Kind;
-
-/// `User-Agent` sent when [`ClientOptions::user_agent`] is unset.
-pub const DEFAULT_USER_AGENT: &str = concat!("net/", env!("CARGO_PKG_VERSION"));
 
 /// An HTTP / `WebSocket` client. Cheap to [`Clone`] (one `Arc`); concurrent
 /// requests share one OS session (connection reuse and multiplexing are the
@@ -90,52 +85,43 @@ pub struct Client {
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Client")
-            .field("options", &self.inner.options)
-            .finish_non_exhaustive()
+        f.debug_struct("Client").finish_non_exhaustive()
     }
 }
 
 struct Inner {
     transport: Arc<dyn Transport>,
-    options: Arc<ClientOptions>,
-    /// Validated `User-Agent` + default headers.
-    defaults: HeaderMap,
+    /// Sent unless the request has its own.
+    user_agent: Option<HeaderValue>,
+    /// The longest a request may go without progress.
+    idle: Option<Duration>,
+    max_ws_message: u64,
     alt_svc: AltSvcCache,
 }
 
 impl Client {
-    /// A client with default options.
-    ///
-    /// # Errors
-    /// The platform backend cannot honour the options.
-    pub fn new() -> Result<Self, NetError> {
-        Self::with_options(ClientOptions::default())
-    }
-
     /// The options builder; finish with [`ClientOptions::build`].
     pub fn builder() -> ClientOptions {
         ClientOptions::default()
     }
 
-    fn with_options(mut options: ClientOptions) -> Result<Self, NetError> {
-        let defaults = default_headers(&options)?;
-        options.default_headers = options::DefaultHeaders::default();
-        if let Some(base) = &options.base_url {
-            url::check_base(base)?;
-        }
-        let custom = options.transport.take();
-        let options = Arc::new(options);
-        let transport = match custom {
-            Some(t) => t.0,
-            None => platform::open(&options)?,
+    fn with_options(options: ClientOptions) -> Result<Self, NetError> {
+        let user_agent = match options.user_agent.as_deref() {
+            Some(ua) => Some(HeaderValue::try_from(ua).map_err(|_| {
+                NetError::Invalid(format!("user agent {}", crate::util::Plain(ua)))
+            })?),
+            None => None,
         };
+        let transport = options
+            .transport
+            .map_or_else(platform::open, |custom| custom.0);
         let alt_svc = AltSvcCache::new(transport.learns_alt_svc(), options.alt_svc_dir.as_deref());
         Ok(Self {
             inner: Arc::new(Inner {
                 transport,
-                options,
-                defaults,
+                user_agent,
+                idle: options.idle,
+                max_ws_message: options.max_ws_message.unwrap_or(options::MAX_WS_MESSAGE),
                 alt_svc,
             }),
         })
@@ -147,14 +133,14 @@ impl Client {
     /// reports a missing stack.
     pub fn warm_up(&self) {
         let transport = Arc::clone(&self.inner.transport);
-        drop(rtx::spawn_blocking(move || transport.warm_up()));
+        drop(rt::spawn_blocking(move || transport.warm_up()));
     }
 
     /// Perform an HTTP request. Resolves at the final status and headers;
     /// the body streams through [`Response::body`].
     ///
     /// # Errors
-    /// Invalid request (before any I/O), transport failure, or a deadline.
+    /// Invalid request (before any I/O), transport failure, or no progress.
     pub async fn send(&self, req: Request) -> Result<Response, NetError> {
         let inner = &*self.inner;
         let prepared = self.prepare(req, Kind::Http)?;
@@ -162,13 +148,6 @@ impl Client {
         let request_url = learns.then(|| prepared.url.clone());
         let attempt = (learns && prepared.h3).then(AltSvcCache::attempt);
         let (tx, mut body) = BodyStream::channel(&prepared.method);
-        if let Some(at) = prepared
-            .timeouts
-            .total
-            .and_then(|t| rtx::now().checked_add(t))
-        {
-            body.set_deadline(at);
-        }
         inner.transport.start(prepared, tx)?;
         let head = body.head().await?;
         if let Some(url) = request_url {
@@ -194,74 +173,51 @@ impl Client {
     }
 
     /// Open a `WebSocket` (`ws://`, `wss://`; `http(s)://` is mapped). The
-    /// total timeout bounds the handshake.
+    /// whole handshake has [`transport::CONNECT_TIMEOUT`].
     ///
     /// # Errors
     /// Invalid URL, handshake failure, timeout, or no `WebSocket` support.
     #[cfg(feature = "ws")]
     pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
         let prepared = self.prepare(req, Kind::WebSocket)?;
-        let total = prepared.timeouts.total;
         let connect = self.inner.transport.connect_ws(prepared);
-        let socket = rtx::timeout(total, connect)
+        // Here once for every backend: a peer that takes the connection and
+        // never answers the upgrade trips none of the native timeouts.
+        let socket = rt::timeout(transport::CONNECT_TIMEOUT, connect)
             .await
-            .map_err(|_| NetError::timeout(TimeoutPhase::Total))??;
+            .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
         Ok(WsConnection::new(socket))
     }
 
-    /// URL resolution and validation, defaults, effective policies, the
-    /// HTTP/3 decision.
+    /// URL validation, the `User-Agent`, the HTTP/3 decision.
     fn prepare(&self, req: Request, kind: Kind) -> Result<Prepared, NetError> {
         let inner = &*self.inner;
-        let opts = &*inner.options;
         let Request {
             method,
             url,
             mut headers,
             body,
-            options: req_opts,
         } = req;
-        let url = url::resolve(opts.base_url.as_deref(), url, kind)?;
-        let own = headers.len();
-        for (name, value) in &inner.defaults {
-            if !headers.iter().take(own).any(|(n, _)| n == name) {
-                headers.append(name.clone(), value.clone());
-            }
+        let url = url::checked(&url, kind)?;
+        if let Some(ua) = &inner.user_agent
+            && !headers.contains_key(header::USER_AGENT)
+        {
+            headers.append(header::USER_AGENT, ua.clone());
         }
         let body =
             body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
         let h3 = inner.alt_svc.knows_h3(&url);
         Ok(Prepared {
-            decompress: !headers.contains_key(crate::http::header::ACCEPT_ENCODING),
+            decompress: !headers.contains_key(header::ACCEPT_ENCODING),
             method,
             url,
             headers,
             body,
-            redirects: req_opts.redirects.unwrap_or(opts.redirects),
-            timeouts: req_opts.timeouts.or(opts.timeouts).into(),
-            use_cookies: opts.use_cookies && req_opts.cookies == CookiePolicy::Inherit,
+            idle: inner.idle,
             h3,
-            max_ws_message: opts.max_ws_message,
+            max_ws_message: inner.max_ws_message,
         })
     }
-}
-
-fn default_headers(options: &ClientOptions) -> Result<HeaderMap, NetError> {
-    let mut map = HeaderMap::new();
-    let ua = options.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
-    let v = HeaderValue::try_from(ua)
-        .map_err(|_| NetError::Invalid(format!("user agent {}", ua.escape_default())))?;
-    map.insert(crate::http::header::USER_AGENT, v);
-    for (name, value) in &options.default_headers.0 {
-        let n = HeaderName::try_from(name.as_str()).map_err(|_| {
-            NetError::Invalid(format!("default header name {}", name.escape_default()))
-        })?;
-        let mut v = HeaderValue::try_from(value.as_str())
-            .map_err(|_| NetError::Invalid(format!("default header value for {name}")))?;
-        v.set_sensitive(policy::CREDENTIAL_HEADERS.contains(&n));
-        map.append(n, v);
-    }
-    Ok(map)
 }
 
 const _: () = {
@@ -289,45 +245,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_credentials_hidden_from_debug() {
-        let options = ClientOptions::default()
-            .default_header("authorization", "Bearer s3cret")
-            .default_header("x-keep", "visible");
-        let shown = format!("{options:?}");
-        assert!(
-            !shown.contains("s3cret") && shown.contains("authorization"),
-            "{shown}"
-        );
-        let map = default_headers(&options).unwrap();
-        assert!(
-            map.get(crate::http::header::AUTHORIZATION)
-                .unwrap()
-                .is_sensitive()
-        );
-        assert!(!map.get("x-keep").unwrap().is_sensitive());
-    }
-
-    #[test]
-    fn default_headers_validated() {
-        let ok = ClientOptions::default()
-            .user_agent("ua/1")
-            .default_header("x-a", "1")
-            .default_header("x-a", "2");
-        let map = default_headers(&ok).unwrap();
-        assert_eq!(map.get_all("x-a").count(), 2);
-        assert_eq!(map.get(crate::http::header::USER_AGENT).unwrap(), "ua/1");
-        let map = default_headers(&ClientOptions::default()).unwrap();
-        assert_eq!(
-            map.get(crate::http::header::USER_AGENT).unwrap(),
-            DEFAULT_USER_AGENT
-        );
-        let bad = ClientOptions::default().default_header("bad name", "1");
-        assert!(matches!(default_headers(&bad), Err(NetError::Invalid(_))));
-        let bad = ClientOptions::default().user_agent("a\nb");
-        assert!(matches!(default_headers(&bad), Err(NetError::Invalid(_))));
-    }
-
-    #[test]
     fn send_streams_through_the_transport_and_learns_h3() {
         let fake = fake::Fake::learning();
         let client = Client::builder()
@@ -351,8 +268,8 @@ mod tests {
             tx.close();
             req
         });
-        let resp = rtx::run(client.send(Request::get("https://h3.example/"))).unwrap();
-        assert_eq!(&*rtx::run(resp.text()).unwrap(), "hi");
+        let resp = rt::run(client.send(Request::get("https://h3.example/"))).unwrap();
+        assert_eq!(&*rt::run(resp.text()).unwrap(), "hi");
         assert!(!server.join().unwrap().h3, "nothing known yet");
         let next = client
             .prepare(Request::get("https://h3.example/x"), Kind::Http)
@@ -361,55 +278,33 @@ mod tests {
     }
 
     #[test]
-    fn prepare_resolves_policies() {
-        let fake = fake::Fake::new();
+    fn a_request_is_prepared() {
         let client = Client::builder()
-            .base_url("https://api.example/v1/")
-            .timeout(std::time::Duration::from_secs(5))
-            .use_cookies(false)
-            .transport(fake)
+            .user_agent("ua/1")
+            .idle_timeout(Duration::from_secs(5))
+            .transport(fake::Fake::new())
             .build()
             .unwrap();
-        let req = Request::get("items#frag")
+        let req = Request::get("https://api.example/items#frag")
             .header("accept-encoding", "identity")
             .unwrap()
-            .body(&b"ignored for GET"[..])
-            .options(RequestOptions::new().redirects(Redirects::NONE));
+            .body(&b"ignored for GET"[..]);
         let p = client.prepare(req, Kind::Http).unwrap();
-        assert_eq!(p.url, "https://api.example/v1/items");
-        assert_eq!(p.redirects, Redirects::NONE);
-        assert_eq!(p.timeouts.total, Some(std::time::Duration::from_secs(5)));
-        assert!(!p.use_cookies && p.body.is_none());
+        assert_eq!(p.url, "https://api.example/items");
+        assert_eq!(p.idle, Some(Duration::from_secs(5)));
+        assert!(p.body.is_none());
         assert!(!p.decompress, "the caller chose an encoding");
-        assert_eq!(p.headers.get("user-agent").unwrap(), DEFAULT_USER_AGENT);
-        assert!(
-            client
-                .prepare(Request::get("ftp://x/"), Kind::Http)
-                .is_err()
-        );
-        let p = client
-            .prepare(Request::get("https://h/ws"), Kind::WebSocket)
-            .unwrap();
+        assert_eq!(p.headers.get("user-agent").unwrap(), "ua/1");
+        let ftp = Request::get("ftp://x/");
+        assert!(client.prepare(ftp, Kind::Http).is_err());
+        let ws = Request::get("https://h/ws");
+        let p = client.prepare(ws, Kind::WebSocket).unwrap();
         assert_eq!(p.url, "wss://h/ws");
-        let p = client
-            .prepare(
-                Request::get("https://h/")
-                    .header("user-agent", "mine")
-                    .unwrap(),
-                Kind::Http,
-            )
-            .unwrap();
-        assert_eq!(
-            p.headers.get_all("user-agent").count(),
-            1,
-            "request headers win per name"
-        );
-        assert!(matches!(
-            Client::builder()
-                .base_url("ftp://x")
-                .transport(fake::Fake::new())
-                .build(),
-            Err(NetError::Invalid(_))
-        ));
+        assert_eq!(p.max_ws_message, options::MAX_WS_MESSAGE);
+        let mine = Request::get("https://h/").header("user-agent", "mine");
+        let p = client.prepare(mine.unwrap(), Kind::Http).unwrap();
+        assert!(p.headers.get_all("user-agent").eq(["mine"]));
+        let bad = Client::builder().user_agent("a\nb");
+        assert!(matches!(bad.build(), Err(NetError::Invalid(_))));
     }
 }

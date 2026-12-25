@@ -311,7 +311,7 @@ fn wake_pipe() -> io::Result<BorrowedFd<'static>> {
     }
     let pair = WAKE
         .get()
-        .ok_or_else(|| io::Error::other("self-pipe unavailable"))?;
+        .ok_or_else(|| os::error(io::ErrorKind::Other, "self-pipe unavailable"))?;
     WAKE_WRITE.store(pair.1.as_raw_fd(), Ordering::Release);
     Ok(pair.0.as_fd())
 }
@@ -383,16 +383,21 @@ pub(crate) fn raw_mode(cooked: &Termios) -> Termios {
     raw
 }
 
-/// Restore on panic (the release profile aborts, so Drop never runs).
+/// Restore on panic (the release profile aborts, so Drop never runs). Where a
+/// panic is a trap no hook runs, [`on_fault`] does it, and `take_hook` alone
+/// would put std's own hook in the program.
 fn install_panic_hook() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = restore(&SHARED);
-            prev(info);
-        }));
-    });
+    #[cfg(not(panic = "immediate-abort"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = restore(&SHARED);
+                prev(info);
+            }));
+        });
+    }
 }
 
 /// [`on_fault`] for the rest of the process, terminal or not.
@@ -470,7 +475,7 @@ impl std::fmt::Debug for Console {
 }
 
 fn busy() -> io::Error {
-    io::Error::new(
+    os::error(
         io::ErrorKind::ResourceBusy,
         "the terminal is already in raw mode for another editor",
     )
@@ -647,7 +652,7 @@ impl Console {
         }
         self.ready
             .as_ref()
-            .ok_or_else(|| io::Error::other("unreachable"))
+            .ok_or_else(|| os::error(io::ErrorKind::Other, "unreachable"))
     }
 
     pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
@@ -766,7 +771,7 @@ pub(crate) fn open_fds(input: OwnedFd, output: OwnedFd) -> io::Result<crate::Inn
         Err(Fds::Owned { input, output }) => {
             crate::Inner::Piped(crate::piped::Piped::new(input.into(), output.into()))
         }
-        Err(Fds::Std) => return Err(io::Error::other("unreachable")),
+        Err(Fds::Std) => return Err(os::error(io::ErrorKind::Other, "unreachable")),
     })
 }
 

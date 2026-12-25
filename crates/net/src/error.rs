@@ -9,13 +9,12 @@ use std::io;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TimeoutPhase {
-    /// DNS + TCP/QUIC + TLS handshake ([`crate::Timeouts::connect`]).
+    /// DNS + TCP/QUIC + TLS handshake ([`crate::transport::CONNECT_TIMEOUT`]).
     Connect,
-    /// No progress for [`crate::Timeouts::idle`].
+    /// No progress for [`crate::ClientOptions::idle_timeout`].
     Idle,
-    /// The whole exchange, `send` through the end of the body
-    /// ([`crate::Timeouts::total`]).
-    Total,
+    /// The peer did not answer a `WebSocket`'s close frame.
+    Close,
 }
 
 /// Normalized networking error.
@@ -34,7 +33,7 @@ pub enum NetError {
     Connect(String),
     /// TLS handshake or certificate failure.
     Tls(String),
-    /// More redirects than [`crate::Redirects::max`].
+    /// More redirects than [`crate::transport::MAX_REDIRECTS`].
     TooManyRedirects,
     /// A body exceeded [`crate::Response::bytes_limited`]'s cap, or a
     /// WebSocket message [`crate::ClientOptions::max_ws_message`].
@@ -137,7 +136,7 @@ impl fmt::Display for NetError {
             Self::Timeout { phase } => f.write_str(match phase {
                 TimeoutPhase::Connect => "connect timeout",
                 TimeoutPhase::Idle => "idle timeout",
-                TimeoutPhase::Total => "total timeout",
+                TimeoutPhase::Close => "close timeout",
             }),
             Self::Dns(msg) => write!(f, "dns error: {msg}"),
             Self::Connect(msg) => write!(f, "connect error: {msg}"),

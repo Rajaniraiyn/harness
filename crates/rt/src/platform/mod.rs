@@ -4,8 +4,7 @@
 //! Contract:
 //! - The scheduler queues a task at most once; dropping a [`Runnable`]
 //!   cancels it. Async jobs run with [`run_turn`](crate::task::run_turn),
-//!   blocking jobs with [`Runnable::run`]. `shutdown` never blocks and drops
-//!   (cancels) queued and later `Runnable`s.
+//!   blocking jobs with [`Runnable::run`].
 //! - One alarm serves the process-wide timer [`Driver`]; on expiry the
 //!   backend calls [`Driver::fire`] (inside [`crate::os_callback`]-like
 //!   containment), which re-arms early fires.
@@ -19,35 +18,33 @@ use std::sync::Arc;
 pub(crate) use crate::io::{Interest, RegReady};
 use crate::queue::Origin;
 use crate::queue::lane::{LaneState, Submit};
-pub(crate) use crate::runtime::Builder;
 pub(crate) use crate::task::Runnable;
 pub(crate) use crate::time::{Arm, Driver};
 
-/// Async + blocking lanes, built once per runtime. The async lane is a
-/// [`LaneState`] lane on every backend; the blocking lane is the backend's.
+/// Async + blocking lanes, built once and kept for the process's life. The
+/// async lane is a [`LaneState`] lane on every backend; the blocking lane is
+/// the backend's.
 pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
     /// The async lane's type.
     type Work: Submit;
-    /// Build from the portable [`Builder`].
-    fn new(builder: &Builder) -> Self;
+    /// With at most `workers` async workers (none started yet).
+    fn new(workers: usize) -> Self;
     /// The async lane.
-    fn work(&self) -> &Arc<Self::Work>;
+    fn work(&'static self) -> &'static Self::Work;
     /// Queue a woken task on the async lane.
-    fn schedule(&self, task: Runnable) {
-        LaneState::push(self.work(), Origin::Woken, [task]);
+    fn schedule(&'static self, task: Runnable) {
+        self.schedule_batch(Some(task), Vec::new());
     }
     /// Queue a new task on the async lane (behind woken ones).
-    fn spawn(&self, task: Runnable) {
-        LaneState::push(self.work(), Origin::Spawned, [task]);
+    fn spawn(&'static self, task: Runnable) {
+        LaneState::push(self.work(), Origin::Spawned, Some(task), Vec::new());
     }
     /// Queue woken tasks on the async lane under one lock.
-    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        LaneState::push(self.work(), Origin::Woken, tasks);
+    fn schedule_batch(&'static self, first: Option<Runnable>, rest: Vec<Runnable>) {
+        LaneState::push(self.work(), Origin::Woken, first, rest);
     }
     /// Queue a task on the blocking lane (runs once, may block for long).
-    fn schedule_blocking(&self, task: Runnable);
-    /// Stop accepting work: drop (cancel) queued and future `Runnable`s. Never blocks.
-    fn shutdown(&self);
+    fn schedule_blocking(&'static self, task: Runnable);
 }
 
 /// The OS alarm of the timer [`Driver`].

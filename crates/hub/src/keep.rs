@@ -271,7 +271,7 @@ struct Found {
 }
 
 fn owned<'a, T: Decode<'a>>(raw: Raw<'a>) -> io::Result<T> {
-    json::decode(raw.text()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    json::decode(raw.text()).map_err(|e| os::error(io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Read session `id`, from its end.
@@ -372,7 +372,7 @@ pub(crate) fn load(keep: &Keep, id: Id) -> io::Result<Loaded> {
     let found = read(&keep.store, id)?;
     let Some(config) = found.config else {
         let why = "the session has no beginning";
-        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        return Err(os::error(io::ErrorKind::InvalidData, why));
     };
     let cwd = session.cwd().to_owned();
     let title = session.title().unwrap_or_default().to_owned();

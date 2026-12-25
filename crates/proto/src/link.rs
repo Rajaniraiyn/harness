@@ -36,8 +36,8 @@ impl std::fmt::Debug for Link {
     }
 }
 
-fn bad(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, why)
+fn bad(why: &'static str) -> io::Error {
+    os::error(io::ErrorKind::InvalidData, why)
 }
 
 /// What is ahead of a message of `len` bytes. (One too long to say is too

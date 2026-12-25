@@ -92,7 +92,7 @@ impl WebSocket {
                     // SAFETY: Foundation passes null or a valid `NSError`
                     // for the duration of the call.
                     let err = unsafe { opt_ref(err) };
-                    crate::rtx::os_callback(|| {
+                    rt::os_callback(|| {
                         tx.complete(err.map_or(Ok(()), |e| Err(ns_error(e, pool))));
                     });
                 });
@@ -115,7 +115,7 @@ impl WebSocket {
                     let msg = unsafe { opt_ref(msg) };
                     // SAFETY: as above, the error.
                     let err = unsafe { opt_ref(err) };
-                    crate::rtx::os_callback(|| {
+                    rt::os_callback(|| {
                         tx.complete(match (msg, err) {
                             (_, Some(e)) => Err(ns_error(e, pool)),
                             (Some(m), None) => message_from_ns(m, pool),

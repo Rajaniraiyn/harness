@@ -18,7 +18,7 @@
 //! - **threads** (Linux): a started thread drains ([`LaneState::consume`]),
 //!   then parks on the lane lock until a push unparks it or it times out.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::crew::{Claim, Crew};
@@ -37,16 +37,9 @@ pub(crate) trait Submit: Sized + Send + Sync + 'static {
 
     fn state(&self) -> &LaneState;
 
-    /// Start one more consumer, already counted, owning a count of `self`
-    /// until it retires.
-    fn submit(self: &Arc<Self>);
-
-    /// Pass our own count on to the successor of a callback whose slice ran
-    /// out (already counted).
-    #[cfg(any(windows, target_vendor = "apple", test))]
-    fn resubmit(self: Arc<Self>) {
-        self.submit();
-    }
+    /// Start one more consumer, already counted. (Lanes live as long as the
+    /// process: nothing to hold on to.)
+    fn submit(&'static self);
 
     /// Wake one parked consumer (thread lanes only).
     fn unpark(&self) {}
@@ -58,20 +51,16 @@ pub(crate) trait Submit: Sized + Send + Sync + 'static {
 pub(crate) struct Queue<T = Runnable> {
     pub(crate) tasks: RunQueue<T>,
     pub(crate) crew: Crew,
-    pub(crate) closed: bool,
-}
-
-impl<T> Default for Queue<T> {
-    fn default() -> Self {
-        Self {
-            tasks: RunQueue::default(),
-            crew: Crew::default(),
-            closed: false,
-        }
-    }
 }
 
 impl<T> Queue<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            tasks: RunQueue::new(),
+            crew: Crew::new(),
+        }
+    }
+
     /// Whether the queue wants one more consumer of a `kind` lane capped at
     /// `parallel`, counted if so ([`Crew::claim`]).
     pub(crate) fn claim(&mut self, kind: Kind, parallel: usize, parks: bool) -> Claim {
@@ -121,23 +110,13 @@ impl Drop for Live<'_> {
 }
 
 impl LaneState {
-    pub(crate) fn new(kind: Kind, parallel: usize) -> Self {
+    pub(crate) const fn new(kind: Kind, parallel: usize) -> Self {
+        assert!(parallel > 0, "rt: a lane without consumers");
         Self {
-            queue: Mutex::default(),
-            parallel: parallel.max(1),
+            queue: Mutex::new(Queue::new()),
+            parallel,
             kind,
         }
-    }
-
-    #[cfg(windows)]
-    pub(crate) const fn kind(&self) -> Kind {
-        self.kind
-    }
-
-    #[cfg(windows)]
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the Windows tests"))]
-    pub(crate) const fn parallel(&self) -> usize {
-        self.parallel
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -147,7 +126,7 @@ impl LaneState {
     }
 
     /// Claim the consumer the queue wants, if any, and start it outside the lock.
-    fn ask<S: Submit>(lane: &Arc<S>, mut q: MutexGuard<'_, Queue>) {
+    fn ask<S: Submit>(lane: &'static S, mut q: MutexGuard<'_, Queue>) {
         let state = lane.state();
         let claim = q.claim(state.kind, state.parallel, S::YIELD_AFTER.is_none());
         drop(q);
@@ -158,37 +137,21 @@ impl LaneState {
         }
     }
 
-    /// Queue `tasks` under one lock (cancelled instead once shut down).
+    /// Queue `first` and `rest` under one lock.
     pub(crate) fn push<S: Submit>(
-        lane: &Arc<S>,
+        lane: &'static S,
         origin: Origin,
-        tasks: impl IntoIterator<Item = Runnable>,
+        first: Option<Runnable>,
+        rest: Vec<Runnable>,
     ) {
-        let state = lane.state();
-        let mut q = state.lock();
-        if q.closed {
-            drop(q);
-            tasks.into_iter().for_each(drop); // cancels the tasks, outside the lock
-            return;
-        }
-        q.tasks.push_all(tasks, origin);
+        let mut q = lane.state().lock();
+        q.tasks.push_all(first.into_iter().chain(rest), origin);
         Self::ask(lane, q);
-    }
-
-    /// Stop accepting tasks; cancel the queued ones (outside the lock: task
-    /// drops may re-enter `push`).
-    pub(crate) fn close(&self) {
-        let queued = {
-            let mut q = self.lock();
-            q.closed = true;
-            std::mem::take(&mut q.tasks)
-        };
-        drop(queued);
     }
 
     /// The consumer running this turn blocks: a backlog it would have
     /// drained gets a stand-in.
-    pub(crate) fn block<S: Submit>(lane: &Arc<S>) {
+    pub(crate) fn block<S: Submit>(lane: &'static S) {
         let mut q = lane.state().lock();
         q.crew.block();
         Self::ask(lane, q);
@@ -200,13 +163,15 @@ impl LaneState {
 
     /// A consumer [`Submit::submit`] was counted for could not start (the OS
     /// refused a thread): undo its claim. If that leaves no consumer to
-    /// drain the queue, the backlog is cancelled as a closed lane's would be,
-    /// instead of waiting for a push that may never come.
+    /// drain the queue, the backlog is cancelled instead of waiting for a
+    /// push that may never come.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn unstart(&self) {
         let stranded = {
             let mut q = self.lock();
-            q.crew.unstart().then(|| std::mem::take(&mut q.tasks))
+            q.crew
+                .unstart()
+                .then(|| std::mem::replace(&mut q.tasks, RunQueue::new()))
         };
         drop(stranded); // cancel outside the lock
     }
@@ -222,11 +187,11 @@ impl LaneState {
     /// whenever a backlog is left. Returns the lock once the queue is empty,
     /// or `None` once a callback's slice ran out with a backlog left: its
     /// successor is counted, and the caller resubmits.
-    pub(crate) fn consume<'a, S: Submit>(
-        lane: &'a Arc<S>,
-        mut q: MutexGuard<'a, Queue>,
+    pub(crate) fn consume<S: Submit>(
+        lane: &'static S,
+        mut q: MutexGuard<'static, Queue>,
         pace: &mut Pace,
-    ) -> Option<MutexGuard<'a, Queue>> {
+    ) -> Option<MutexGuard<'static, Queue>> {
         let state = lane.state();
         loop {
             let consumers = state.kind.consumers(q.crew.running());
@@ -252,30 +217,29 @@ impl LaneState {
         }
     }
 
-    /// One callback consumer, owning one count of `lane`: drain, then
-    /// retire, or pass the count on to the successor of a used-up slice.
+    /// One callback consumer: drain, then retire, or submit the successor of
+    /// a used-up slice.
     #[cfg(any(windows, target_vendor = "apple", test))]
-    pub(crate) fn drain<S: Submit>(lane: Arc<S>) {
+    pub(crate) fn drain<S: Submit>(lane: &'static S) {
         let (live, q) = lane.state().arrive();
-        if let Some(mut q) = Self::consume(&lane, q, &mut Pace::new()) {
+        if let Some(mut q) = Self::consume(lane, q, &mut Pace::new()) {
             let spare = q.tasks.spare();
             live.retire(&mut q);
             drop(q);
             drop(spare); // a burst's storage, freed outside the lock
         } else {
             live.hand_off();
-            lane.resubmit();
+            lane.submit();
         }
     }
 
-    /// One thread consumer, owning one count of `lane`: drain, park with
-    /// `wait` (which releases the lock while it waits and returns whether it
-    /// timed out) until a push unparks it, and retire once the lane closes
-    /// or a wait times out with nothing queued.
+    /// One thread consumer: drain, park with `wait` (which releases the lock
+    /// while it waits and returns whether it timed out) until a push unparks
+    /// it, and retire once a wait times out with nothing queued.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn run_thread<'a, S: Submit>(
-        lane: &'a Arc<S>,
-        mut wait: impl FnMut(MutexGuard<'a, Queue>) -> (MutexGuard<'a, Queue>, bool),
+    pub(crate) fn run_thread<S: Submit>(
+        lane: &'static S,
+        mut wait: impl FnMut(MutexGuard<'static, Queue>) -> (MutexGuard<'static, Queue>, bool),
     ) {
         let mut pace = Pace::new();
         let (live, mut q) = lane.state().arrive();
@@ -284,9 +248,6 @@ impl LaneState {
                 unreachable!("rt: thread lanes never yield");
             };
             q = drained;
-            if q.closed {
-                break;
-            }
             if let Some(spare) = q.tasks.spare() {
                 drop(q);
                 drop(spare);
@@ -307,12 +268,12 @@ impl LaneState {
     }
 }
 
-impl<S: Submit> WorkerPool for Arc<S> {
-    fn block(&self) {
+impl<S: Submit> WorkerPool for S {
+    fn block(&'static self) {
         LaneState::block(self);
     }
 
-    fn unblock(&self) {
+    fn unblock(&'static self) {
         self.state().unblock();
     }
 }

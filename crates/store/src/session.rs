@@ -45,7 +45,7 @@ pub struct Saved {
 }
 
 fn bad(why: &'static str) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, why)
+    ::os::error(ErrorKind::InvalidData, why)
 }
 
 fn name(id: Id) -> String {
@@ -108,7 +108,7 @@ impl Store {
             }
         }
         let why = format!("there is no session {id}");
-        Err(io::Error::new(ErrorKind::NotFound, why))
+        Err(::os::error(ErrorKind::NotFound, why))
     }
 
     /// The session whose name ends in `-name`, or is that.
@@ -127,7 +127,7 @@ impl Store {
             }
         }
         let why = format!("there is no session {name}");
-        Err(io::Error::new(ErrorKind::NotFound, why))
+        Err(::os::error(ErrorKind::NotFound, why))
     }
 
     /// Begin a session in `cwd`; `from`: as a branch of another one, which
