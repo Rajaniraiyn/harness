@@ -12,7 +12,7 @@ hide = true
 run = '''
 mkdir -p target/pgo
 cp "$(rustc --print sysroot)"/lib/rustlib/*-linux-*/lib/libprofiler_builtins-*.rlib target/pgo/libprofile.a
-cargo --config .cargo/dist.toml --config .cargo/record.toml build --profile record -p harness
+cargo --config .cargo/profiled.toml --config .cargo/record.toml build --profile record -p harness
 '''
 
 [tasks."build:train"]
@@ -41,5 +41,5 @@ hide = true
 # Fast is for the code 95% of the counts are in (LLVM: 99%): 90 KB less, and
 # the same cycles.
 run = '''
-cargo --config .cargo/dist.toml --config "target.'cfg(all())'.rustflags=['-Cprofile-use={{ config_root }}/target/pgo/harness.profdata', '-Cllvm-args=-profile-summary-cutoff-hot=950000', '-Cllvm-args=-profile-summary-cutoff-cold=999900']" build --release -p harness
+cargo --config .cargo/profiled.toml --config "target.'cfg(all())'.rustflags=['-Cprofile-use={{ config_root }}/target/pgo/harness.profdata', '-Cllvm-args=-profile-summary-cutoff-hot=950000', '-Cllvm-args=-profile-summary-cutoff-cold=999900']" build --release -p harness
 '''

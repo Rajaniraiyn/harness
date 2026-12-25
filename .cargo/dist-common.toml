@@ -1,5 +1,5 @@
-# What both release binaries are built with on top of Cargo.toml's profiles, on
-# nightly: `cargo --config .cargo/dist.toml build --release …`, or dist-min.toml.
+# What release binaries are built with on top of Cargo.toml's profiles, on
+# nightly: `cargo --config .cargo/dist.toml build --release …`, or profiled.toml.
 # In files of their own, or every build would rebuild std. (RUSTFLAGS would
 # replace the flags.)
 

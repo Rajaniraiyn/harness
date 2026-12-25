@@ -134,6 +134,7 @@ pub fn cols(s: &str) -> usize {
 }
 
 /// All bytes are printable ASCII (`0x20..=0x7E`): one column per byte.
+#[optimize(speed)]
 pub fn plain_ascii(s: &str) -> bool {
     let (words, rest) = s.as_bytes().as_chunks::<8>();
     words.iter().all(|&w| plain_word(w)) && rest.iter().all(|b| (0x20..=0x7e).contains(b))

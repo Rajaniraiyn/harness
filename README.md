@@ -15,8 +15,7 @@ mentions of the work tree's files and `/` commands.
 mise install                  # the toolchain; the rest is installed when a task first needs it
 export ANTHROPIC_API_KEY=…    # and/or OPENAI_API_KEY and others, see below
 mise run dev                  # build and run (dev profile)
-mise run build                # release binary, fast and small: target/dist/harness
-mise run build-min            # the smallest: target/dist/min/harness
+mise run build                # release binary: target/dist/harness
 harness fix the failing test  # words are the first message
 git diff | harness            # not on a terminal: plain lines in, replies out
 ```

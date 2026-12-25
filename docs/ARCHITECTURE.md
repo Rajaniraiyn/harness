@@ -348,18 +348,21 @@ What sits at which layer:
 
 * Dev builds: many small crates, `opt-level = 0` for ours and 3 for deps,
   `mise run check-targets` checks every OS from any host.
-* Release (`mise run build`): each crate has its own level in `Cargo.toml`,
-  speed where bytes flow or keys repaint, size elsewhere. That holds for
-  external crates and, since std is rebuilt too, for std's. Then the
-  terminal session in `tests/providers.rs` runs on an instrumented build, and what it recorded
-  decides again inside each crate: hot functions are inlined and laid out for
-  speed, cold ones made small. The profile is recorded with every build, on
-  Linux; two builds can differ by a few bytes of layout. A crate whose level
-  changes gets new symbol names, so recording and using must share settings
-  (the `record` profile inherits `release`). The steps are the
-  `build:*` tasks, the flags and std's levels `.cargo/{dist,dist-min,record}.toml`.
-* `mise run build-min` is for size alone. Both need nightly, for std; plain
-  `cargo build --release` works on stable, without std and the profile.
+* Release (`mise run build`): everything at opt-level "z", std too, which is
+  rebuilt for it. A key and a streamed reply are mostly what the system does for
+  us: with "3" for the crates bytes flow through a key costs the same, a reply of
+  400 KB 2 of its terminal's 17 million cycles less, and the binary is 171 KB
+  larger. A function a measurement finds hot says `#[optimize(speed)]` itself;
+  what it calls is as a rule inlined there only if marked `#[inline]`. The flags
+  are in `.cargo/dist.toml`. It needs nightly, for std; plain
+  `cargo build --release` works on stable, without that.
+* On Linux a recorded profile decides instead (`.cargo/profiled.toml`): crates at
+  "3", then the terminal session in `tests/providers.rs` runs on an instrumented
+  build, and what ran is inlined and laid out for speed, the rest made small.
+  It is recorded with every build; two builds can differ by a few bytes of
+  layout. A crate whose level changes gets new symbol names, so recording and
+  using must share settings (the `record` profile inherits `release`). The steps
+  are the `build:*` tasks.
 * The binary links only what it uses and starts
   without the OS HTTP stack: that loads when the user begins to type.
 * Windows: `harness.manifest` asks for the segment heap (after six long replies
@@ -368,7 +371,8 @@ What sits at which layer:
   fifth fewer cycles). `CreateProcessW` is called directly (`ipc::process`):
   `std::process` is 18 KB there and searches `PATH` each time. A recorded profile
   was tried and left out: 15 KB less, and no faster.
-* The same code is 684 KB there with `build-min` and 613 on Linux: 42 KB are
+* The same code took 684 KB there and 613 on Linux, both without a recorded
+  profile: 42 KB are
   tables for unwinding, which the system's ABI asks for (and which rule out
   LLVM's outliner), the rest mostly its calling convention.
 * Ten open terminals take 4.3 MB together, the hub included (15.6 MB when each

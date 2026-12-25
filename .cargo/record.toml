@@ -1,4 +1,4 @@
-# On top of dist.toml: a build that records what it runs, for `mise run build`
+# On top of profiled.toml: a build that records what it runs, for `mise run build`
 # on Linux. The runtime is linked by hand, from a copy the task makes: rustc
 # would put it into `core` as well, which is rebuilt here.
 [build]

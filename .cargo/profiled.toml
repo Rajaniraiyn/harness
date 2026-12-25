@@ -1,0 +1,36 @@
+# Linux, with a recorded profile (mise.linux.toml): fast and small.
+include = ["dist-common.toml"]
+
+[unstable]
+# None: without std's backtrace symbolizer, which has nothing to work with in
+# a stripped binary (160 KB).
+build-std-features = []
+
+[build]
+artifact-dir = "target/dist"
+
+# (What it makes does not fit Windows' unwind tables.)
+[target.'cfg(not(windows))']
+rustflags = ["-Cllvm-args=-enable-machine-outliner=optimistic-pgo"]
+
+# Speed where bytes flow or keys repaint. What is cold in these crates, the
+# recorded profile makes small again. (Generic code is built where it is used,
+# so with that crate's level.)
+[profile.release.package]
+agent.opt-level = 3
+app.opt-level = 3
+edit.opt-level = 3
+find.opt-level = 3
+json.opt-level = 3
+llm.opt-level = 3
+memchr.opt-level = 3
+paint.opt-level = 3
+rt.opt-level = 3
+sse.opt-level = 3
+text.opt-level = 3
+vt.opt-level = 3
+# std's, at the level of ours.
+core.opt-level = 3
+alloc.opt-level = 3
+hashbrown.opt-level = 3
+compiler_builtins.opt-level = 3
