@@ -6,7 +6,7 @@
 //! * [`env()`]: the [`os::Env`] the app starts with.
 //!
 //! One raw session per process (a lease; a second gets
-//! [`io::ErrorKind::ResourceBusy`]). Whatever way the process ends while raw —
+//! [`ErrorKind::ResourceBusy`](std::io::ErrorKind)). Whatever way the process ends while raw —
 //! [`leave_raw`](os::Terminal::leave_raw), drop, panic (also under `panic = "abort"`), a
 //! fatal signal, a console close — the cooked modes come back and
 //! [`Modes::restore`](os::Modes) is written.
