@@ -2,6 +2,7 @@
 //! of model and effort.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -12,6 +13,7 @@ use proto::{Event, Usage};
 
 use crate::host::{World, fetch};
 use crate::keep::{Keeper, Loaded, texts};
+use crate::line;
 use crate::models::Models;
 use crate::sub;
 
@@ -109,6 +111,8 @@ pub(crate) struct Chat {
     aside: Usage,
     /// When the last turn ended.
     ended: Option<rt::Instant>,
+    /// Until the line to the server is let go.
+    linger: Option<rt::Sleep>,
     /// See [`Config::compact`].
     compact: u64,
     /// Writes it down, where there is a place for that.
@@ -148,6 +152,7 @@ impl Chat {
                 spent,
                 sent: None,
                 asked: None,
+                line: Arc::default(),
             },
             models: Models::new(config.providers),
             agent: None,
@@ -157,6 +162,7 @@ impl Chat {
             warming: None,
             aside: Usage::default(),
             ended: None,
+            linger: None,
             compact: config.compact,
             keeper: None,
         };
@@ -384,6 +390,7 @@ impl Chat {
         if let Some(agent) = &mut self.agent {
             self.begin = agent.log().len();
             self.warming = None;
+            self.linger = None;
             self.turn = Some(Running {
                 turn: Turn::compact(agent, &mut self.world, focus),
                 compacting: Some(from),
@@ -448,6 +455,22 @@ impl Chat {
             if let Ok(usage) = done {
                 add(&mut self.aside, usage);
             }
+        }
+    }
+
+    /// The turn is over: whoever answers right away finds the line open.
+    fn linger(&mut self) {
+        let open = line::lock(&self.world.line).is_open();
+        self.linger = open.then(|| rt::sleep(line::LINGER));
+    }
+
+    /// Let go of it when that is over.
+    pub(crate) fn poll_linger(&mut self, cx: &mut Context<'_>) {
+        if let Some(linger) = &mut self.linger
+            && Pin::new(linger).poll(cx).is_ready()
+        {
+            self.linger = None;
+            line::lock(&self.world.line).hang_up();
         }
     }
 
@@ -548,6 +571,7 @@ impl Chat {
             return false;
         };
         self.aside = sum(self.aside, spent);
+        self.linger = None;
         self.begin = agent.log().len();
         let texts: Vec<&str> = texts.collect();
         if !news {
@@ -612,6 +636,7 @@ impl Chat {
             let compacting = *compacting;
             self.turn = None;
             self.ended = Some(rt::now());
+            self.linger();
             if let Some(from) = compacting {
                 // Once is enough, however it went.
                 self.world.sent = None;
@@ -666,6 +691,7 @@ impl Chat {
         if let (Some(running), Some(agent)) = (self.turn.take(), &mut self.agent) {
             running.turn.cancel(agent);
             self.world.settle();
+            self.linger();
             if running.compacting.is_some() {
                 self.world.sent = None;
             }

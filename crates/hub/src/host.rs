@@ -8,6 +8,8 @@ use std::time::Duration;
 use agent::{Agent, Host, Response, Running, Tool};
 use llm::{Call, Error, Request, ToolResult};
 
+use crate::line::{self, Line};
+
 /// The network and the tools, as an agent sees them.
 pub(crate) struct World {
     pub(crate) client: net::Client,
@@ -19,6 +21,8 @@ pub(crate) struct World {
     pub(crate) sent: Option<rt::Instant>,
     /// When the last one of a turn did.
     pub(crate) asked: Option<rt::Instant>,
+    /// To a server that remembers what it last said.
+    pub(crate) line: Arc<Mutex<Line>>,
 }
 
 impl World {
@@ -33,15 +37,22 @@ impl World {
     }
 }
 
-pub(crate) struct Bytes(net::BodyStream);
+/// A response's body.
+pub(crate) enum Bytes {
+    Http(net::BodyStream),
+    Line(line::Reply),
+}
 
 impl agent::Body for Bytes {
     type Chunk = bytes::Bytes;
 
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<bytes::Bytes, Error>>> {
-        self.0
-            .poll_chunk(cx)
-            .map(|chunk| chunk.map(|c| c.map_err(failed)))
+        match self {
+            Self::Http(body) => body
+                .poll_chunk(cx)
+                .map(|chunk| chunk.map(|c| c.map_err(failed))),
+            Self::Line(reply) => reply.poll_chunk(cx),
+        }
     }
 }
 
@@ -54,9 +65,22 @@ impl Host for World {
     fn send(&mut self, request: Request) -> Self::Sending {
         self.asked = Some(rt::now());
         self.sent = self.asked;
-        let client = self.client.clone();
+        let (client, line) = (self.client.clone(), Arc::clone(&self.line));
         Box::pin(async move {
+            let mut request = request;
+            if let Some(reply) = line::ask(&client, &mut request, &line).await? {
+                return Ok(Response {
+                    status: 200,
+                    retry_after: None,
+                    body: Bytes::Line(reply),
+                });
+            }
+            let refused = request.socket.is_some();
             let response = send(&client, request).await?;
+            // Where only this gets through, only this is used.
+            if refused && response.status.is_success() {
+                line::lock(&line).none = true;
+            }
             Ok(Response {
                 status: response.status.as_u16(),
                 retry_after: response
@@ -64,7 +88,7 @@ impl Host for World {
                     .get("retry-after")
                     .and_then(|v| v.to_str())
                     .map(str::to_owned),
-                body: Bytes(response.body),
+                body: Bytes::Http(response.body),
             })
         })
     }
@@ -137,15 +161,20 @@ async fn post(
     if !encoding.is_empty() {
         to = to.header("content-encoding", encoding).map_err(failed)?;
     }
+    client.send(headed(to, request)?).await.map_err(failed)
+}
+
+/// `to` with the headers of `request`.
+pub(crate) fn headed(mut to: net::Request, request: &Request) -> Result<net::Request, Error> {
     for (name, value) in &request.headers {
         // Some of them are keys, and only the protocol knows which.
         to = to.secret_header(name, value).map_err(failed)?;
     }
-    client.send(to).await.map_err(failed)
+    Ok(to)
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "it is what `map_err` passes")]
-fn failed(e: net::NetError) -> Error {
+pub(crate) fn failed(e: net::NetError) -> Error {
     use net::NetError::{Invalid, Tls, Unsupported};
     Error {
         transient: !matches!(e, Invalid(_) | Tls(_) | Unsupported(_)),

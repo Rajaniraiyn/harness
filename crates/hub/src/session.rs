@@ -797,6 +797,7 @@ impl Session {
         // (A turn goes on without anybody.)
         let watched = !self.viewers.is_empty() || self.chat.is_busy();
         self.chat.poll_warm(cx);
+        self.chat.poll_linger(cx);
         let Some((at, what)) = self.chat.idle().filter(|_| watched) else {
             self.nap = None;
             return false;

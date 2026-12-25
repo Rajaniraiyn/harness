@@ -10,7 +10,8 @@
 //! mid-stream, a head that never comes. The native deadlines (`connect`,
 //! `idle`) are enforced here on virtual time; the total deadline is the
 //! core's. Backpressure and cancellation follow the contract: `set_paused`
-//! stops pushing, `cancel` ends the exchange.
+//! stops pushing, `cancel` ends the exchange. The same server answers on
+//! sockets ([`hub::testing::Sockets`]), which are refused or forget at times.
 //!
 //! The [`ServerLog`] records what each exchange asked and how it ended, by
 //! turn: all exchanges for one user message. It is the ground truth the
@@ -22,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use hub::testing::{SOCKET, Sockets, Trouble};
 use llm::testing::{self, Asked, Script};
 use net::transport::{
     BodyControl, CONNECT_TIMEOUT, ChunkSender, Head, Prepared, Pushed, Transport,
@@ -223,7 +225,9 @@ pub fn provider(claude: bool) -> llm::Provider {
     if claude {
         llm::Provider::new(&llm::Anthropic, CLAUDE, "sim-key")
     } else {
-        llm::Provider::new(&llm::OpenAi, GPT, "sim-key")
+        let mut gpt = llm::Provider::new(&llm::OpenAi, GPT, "sim-key");
+        gpt.sockets = true;
+        gpt
     }
 }
 
@@ -373,7 +377,23 @@ impl SimTransport {
         &self,
         configure: impl FnOnce(net::ClientOptions) -> net::ClientOptions,
     ) -> net::Client {
-        configure(net::Client::builder().transport(Arc::new(self.clone())))
+        let rng = Mutex::new(crate::lock(&self.rng).clone());
+        // Somebody on the way knows nothing of sockets.
+        let never = crate::lock(&rng).chance(1, 4);
+        let troubles = move |message: Option<&str>| {
+            let mut rng = crate::lock(&rng);
+            match message {
+                None => (never || rng.chance(1, 20)).then_some(Trouble::Refused),
+                Some(m) if !m.contains("previous_response_id") => None,
+                Some(_) => match rng.below(20) {
+                    0 => Some(Trouble::Forgets),
+                    1 => Some(Trouble::TooOld),
+                    _ => None,
+                },
+            }
+        };
+        let server = Sockets::new(Arc::new(self.clone()), Box::new(troubles));
+        configure(net::Client::builder().transport(Arc::new(server)))
             .build()
             .expect("sim client")
     }
@@ -605,6 +625,7 @@ impl Transport for SimTransport {
             self.list(claude, tx);
             return Ok(());
         }
+        let socket = req.headers.contains_key(SOCKET);
         let mut asked = read_request(req.body.as_deref());
         let mut note = None;
         if let Ok(asked) = &mut asked {
@@ -628,7 +649,12 @@ impl Transport for SimTransport {
             let rounds = of.filter(|e| e.delivered()).count();
             let fixed = st.fixed.get(&turn).cloned();
             let mut rng = crate::lock(&self.rng);
-            let plan = self.plan(&mut rng, fixed, index, rounds);
+            let mut plan = self.plan(&mut rng, fixed, index, rounds);
+            if socket {
+                // It is connected, and only whole messages count.
+                plan.connect = plan.connect.saturating_sub(CONNECT_TIMEOUT);
+                plan.keepalive = false;
+            }
             let body = match &plan.shape {
                 Shape::Status(code) => {
                     let error = format!(
@@ -678,7 +704,12 @@ impl Transport for SimTransport {
             tx,
             control,
             rng,
-            idle: req.idle,
+            // (Who listens at the socket would give up in the same instant.)
+            idle: match req.idle {
+                Some(idle) if socket => idle.checked_sub(Duration::from_millis(1)),
+                idle => idle,
+            },
+            socket,
         };
         drop(rt::spawn(async move { server.serve(plan, body).await }));
         self.log.notify.bump();
@@ -760,6 +791,8 @@ struct Server {
     control: Arc<Control>,
     rng: Rng,
     idle: Option<Duration>,
+    /// It sends whole events.
+    socket: bool,
 }
 
 impl Server {
@@ -926,6 +959,12 @@ impl Server {
             }
             let max = plan.piece_max.max(1);
             let mut to = (at + self.rng.urange(1, max)).min(body.len());
+            if self.socket {
+                // (And perhaps a byte of the next.)
+                let mut ends = body[to..].windows(2);
+                let end = ends.position(|w| w == b"\n\n" || w == b"\n\r");
+                to = end.map_or(body.len(), |n| (to + n + 3).min(body.len()));
+            }
             if let Some(c) = cut
                 && to >= c
             {
@@ -961,7 +1000,7 @@ impl Server {
                 stalled = true;
                 self.quiet(d).await?;
             }
-            if at < body.len() {
+            if at < body.len() && !(self.socket && stalled) {
                 let gmax = u64::try_from(plan.gap_max.as_millis()).unwrap_or(0);
                 let gap = if self.rng.chance(1, 4) {
                     Duration::ZERO

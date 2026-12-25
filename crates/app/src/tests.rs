@@ -19,6 +19,7 @@ use rt::sim::Sim;
 
 use crate::testing::{MemFs, ScriptTerm, Seen};
 use crate::{Caps, run};
+use hub::testing::{Sockets, Trouble, Troubles};
 use hub::{Config, Hub, Keep, Setup};
 use store::Store;
 use store::testing::{Memory, Op};
@@ -47,6 +48,9 @@ struct Server {
     listed: AtomicUsize,
     /// Sizes of the compressed requests, which it refuses.
     packed: Mutex<Vec<usize>>,
+    /// What goes wrong with its sockets, and those.
+    troubles: Mutex<Option<Troubles>>,
+    sockets: Mutex<Option<Arc<Sockets<Self>>>>,
 }
 
 impl Server {
@@ -247,10 +251,11 @@ impl Running for Counting {
 }
 
 fn client(server: &Arc<Server>) -> net::Client {
-    net::Client::builder()
-        .transport(Arc::clone(server) as Arc<dyn Transport>)
-        .build()
-        .unwrap()
+    let troubles = server.troubles.lock().unwrap().take();
+    let troubles = troubles.unwrap_or_else(|| Box::new(|_| None));
+    let sockets = Arc::new(Sockets::new(Arc::clone(server), troubles));
+    *server.sockets.lock().unwrap() = Some(Arc::clone(&sockets));
+    net::Client::builder().transport(sockets).build().unwrap()
 }
 
 /// A hub whose sessions get `config`.
@@ -1763,4 +1768,218 @@ fn what_it_looks_like() {
     }
     let want = include_str!("screens.txt").replace('\r', "");
     assert!(all == want, "\n{all}");
+}
+
+/// A session with a first-party server, whose sockets fail like this: the
+/// screen, what it was asked, and what went over the sockets, each message by
+/// whether it had all (`all`) or only what is new (`new`).
+fn wired(
+    answers: Vec<Answer>,
+    term: ScriptTerm,
+    troubles: impl Fn(Option<&str>) -> Option<Trouble> + Send + Sync + 'static,
+) -> (Vec<String>, Vec<Asked>, String) {
+    let server = Server::with(answers);
+    *server.troubles.lock().unwrap() = Some(Box::new(troubles));
+    let mut config = config();
+    Arc::make_mut(&mut config.providers[1]).sockets = true;
+    config.model = Some("openai/gpt-6".into());
+    let r = session(1, term, Arc::default(), &server, config);
+    let asked = std::mem::take(&mut *server.asked.lock().unwrap());
+    let sockets = server.sockets.lock().unwrap().take().unwrap();
+    let heard = sockets.heard().into_iter().map(|m| {
+        if m.len() == 1 {
+            m
+        } else if m.contains("previous_response_id") {
+            "new".into()
+        } else {
+            "all".into()
+        }
+    });
+    let heard: Vec<String> = heard.collect();
+    let asked = asked.into_iter().map(|(_, asked)| asked).collect();
+    (r.lines(), asked, heard.join(" "))
+}
+
+/// This goes wrong with message `nth`.
+fn at(nth: usize, trouble: Trouble) -> impl Fn(Option<&str>) -> Option<Trouble> + Send + Sync {
+    let count = AtomicUsize::new(0);
+    move |message| {
+        let now = message.is_some() && count.fetch_add(1, Ordering::Relaxed) == nth;
+        now.then_some(trouble)
+    }
+}
+
+/// Two rounds of tools, an answer, and one to the next message.
+fn rounds() -> (Vec<Answer>, ScriptTerm) {
+    let two = || calls(&[r#"{"to":2}"#]);
+    let answers = vec![two(), two(), text("so far"), text("the end")];
+    let term = ScriptTerm::new(80, 40)
+        .typed(MS, "go\r")
+        .bytes(Duration::from_secs(10), b"and?\r")
+        .bytes(Duration::from_secs(10), b"\x04");
+    (answers, term)
+}
+
+#[test]
+fn only_what_is_new_goes_over_a_socket() {
+    let (answers, term) = rounds();
+    let refused = |message: Option<&str>| message.is_none().then_some(Trouble::Refused);
+    let (plain, all, none) = wired(answers, term, refused);
+    assert_eq!((none.as_str(), all.len()), ("", 4), "all of it by HTTP");
+    let same = |lines: &[String], asked: &[Asked]| {
+        assert_eq!(lines, plain);
+        assert_eq!(asked, all);
+    };
+    let (answers, term) = rounds();
+    let (lines, asked, heard) = wired(answers, term, |_| None);
+    same(&lines, &asked);
+    assert_eq!(heard, "+ all new new new -");
+    // What the server forgot it is told again, and nobody else.
+    for trouble in [Trouble::Forgets, Trouble::TooOld] {
+        let (answers, term) = rounds();
+        let (lines, asked, heard) = wired(answers, term, at(2, trouble));
+        same(&lines, &asked);
+        assert_eq!(heard, "+ all new new - + all new -", "{trouble:?}");
+    }
+}
+
+/// One connection that is refused is enough, if plain requests get through.
+#[test]
+fn a_refused_socket_is_not_tried_again() {
+    let (answers, term) = rounds();
+    let tried = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&tried);
+    let (_, asked, _) = wired(answers, term, move |message| {
+        count.fetch_add(1, Ordering::Relaxed);
+        message.is_none().then_some(Trouble::Refused)
+    });
+    assert_eq!((asked.len(), tried.load(Ordering::Relaxed)), (4, 1));
+}
+
+/// A reply that breaks off is gone on with as one of a plain request is.
+#[test]
+fn a_socket_that_ends_is_a_reply_cut_off() {
+    // (One that ends at once gives no answer away.)
+    for (after, sent, retry) in [
+        (0, "+ all new - + all new new -", 1),
+        (4, "+ all new - + all new -", 2),
+    ] {
+        let (answers, term) = rounds();
+        let (lines, asked, heard) = wired(answers, term, at(1, Trouble::Ends(after)));
+        assert_eq!(heard, sent, "{after}");
+        assert!(
+            lines.iter().any(|l| l.contains("the socket is gone")),
+            "{lines:?}"
+        );
+        let last = asked[retry].users.last().unwrap();
+        assert_eq!(last == agent::CUT, after > 0, "{last}");
+    }
+}
+
+/// Errors that come over a socket are what they are elsewhere.
+#[test]
+fn a_socket_tells_errors() {
+    let errors = || {
+        vec![
+            Answer::Status(500, r#"{"error":{"message":"busy","code":"server_error"}}"#),
+            text("fine"),
+            Answer::Status(
+                429,
+                r#"{"error":{"message":"pay","code":"insufficient_quota"}}"#,
+            ),
+            text("paid"),
+        ]
+    };
+    let term = || {
+        ScriptTerm::new(80, 40)
+            .typed(MS, "go\r")
+            .bytes(Duration::from_secs(5), b"on\r")
+            .bytes(Duration::from_secs(5), b"on\r")
+            .bytes(Duration::from_secs(5), b"\x04")
+    };
+    let refused = |message: Option<&str>| message.is_none().then_some(Trouble::Refused);
+    let (plain, all, _) = wired(errors(), term(), refused);
+    let (lines, asked, heard) = wired(errors(), term(), |_| None);
+    assert_eq!((&lines, &asked), (&plain, &all));
+    assert!(lines.iter().any(|l| l.contains("HTTP 429: pay")));
+    assert_eq!(heard, "+ all - + all new - + all -");
+}
+
+/// Nobody tells the socket that the conversation is another one now.
+#[test]
+fn a_changed_conversation_is_told_anew() {
+    let sec = Duration::from_secs(1);
+    let run = |line: &str, replies: &[&str]| {
+        let term = ScriptTerm::new(80, 40)
+            .typed(MS, "one\r")
+            .bytes(sec, b"two\r")
+            .bytes(sec, line.as_bytes())
+            .bytes(sec, b"\r")
+            // (To rewind puts the message back into the input.)
+            .bytes(sec, b"\x15three\r")
+            .bytes(sec, b"\x04");
+        let answers = replies.iter().map(|r| text(r)).collect();
+        let (_, asked, heard) = wired(answers, term, |_| None);
+        (asked.last().unwrap().users.clone(), heard)
+    };
+    let three = ["a", "b", "c"];
+    let (users, heard) = run("/help", &three);
+    assert_eq!(heard, "+ all new new -");
+    assert_eq!(users, ["one", "two", "three"]);
+    let (users, heard) = run("/rewind 2", &three);
+    assert_eq!(heard, "+ all new - + all -");
+    assert_eq!(users, ["one", "three"]);
+    let (users, heard) = run("/rewind 1", &three);
+    assert_eq!(heard, "+ all new - + all -");
+    assert_eq!(users, ["three"]);
+    for change in ["/effort high", "/model gpt-7"] {
+        let (users, heard) = run(change, &three);
+        assert_eq!(heard, "+ all new - + all -", "{change}");
+        assert_eq!(users, ["one", "two", "three"]);
+    }
+    let (users, heard) = run("/clear", &three);
+    assert_eq!(heard, "+ all new - + all -");
+    assert_eq!(users, ["three"]);
+    // (To ask for the summary is only one more message.)
+    let (users, heard) = run("/compact", &["a", "b", "sum", "c"]);
+    assert_eq!(heard, "+ all new new - + all -");
+    assert!(users[0].ends_with("sum") && users[1..] == ["three"]);
+}
+
+/// To stop a reply is to close the socket; one between tools stays.
+#[test]
+fn a_cancelled_reply_closes_the_socket() {
+    let long = "a b c d ".repeat(20);
+    let term = ScriptTerm::new(60, 20)
+        .bytes(MS, format!("{long}\r").as_bytes())
+        .bytes(20 * MS, b"\x1b")
+        .bytes(Duration::from_secs(1), b"again\r")
+        .bytes(Duration::from_secs(1), b"\x04");
+    let (lines, _, heard) = wired(Vec::new(), term, |_| None);
+    assert_eq!(heard, "+ all - + all -", "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("cancelled")), "{lines:?}");
+
+    let term = ScriptTerm::new(60, 20)
+        .typed(MS, "count\r")
+        .bytes(Duration::from_secs(1), b"\x1b")
+        .bytes(Duration::from_secs(1), b"again\r")
+        .bytes(Duration::from_secs(1), b"\x04");
+    let slow = calls(&[r#"{"to":500}"#]);
+    let (_, asked, heard) = wired(vec![slow, text("ok")], term, |_| None);
+    assert_eq!(heard, "+ all new -");
+    assert_eq!(asked[1].users, ["count", "again"]);
+}
+
+/// Who answers late finds the socket closed, and it was not kept for them.
+#[test]
+fn an_idle_socket_is_closed() {
+    let after = |secs: u64| {
+        let term = ScriptTerm::new(60, 20)
+            .typed(MS, "one\r")
+            .bytes(Duration::from_secs(secs), b"two\r")
+            .bytes(Duration::from_secs(1), b"\x04");
+        wired(Vec::new(), term, |_| None).2
+    };
+    assert_eq!(after(20), "+ all new -");
+    assert_eq!(after(30), "+ all - + all -");
 }

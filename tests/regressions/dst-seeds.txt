@@ -992,3 +992,17 @@ hub 2241  # panic: it left after 97.66s
 hub 2767  # panic: it left after 25.986s
 hub 105  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 11797529032921606514" }, Calling { name: "run" }, Calling { name: "ru
 hub 130  # panic: assertion `left == right` failed: all see the same  left: [Said { by: 1, text: "say 17738160644900933434" }, Text { text: "r00jfvuq stream back\\slash ha
+app 14  # exchange 1: asks again after Some(Cancelled)
+app 17  # exchange 3: asks again after Some(Cancelled)
+app 21  # exchange 1: asks again after Some(Cancelled)
+app 85  # exchange 2: asks again after Some(Cancelled)
+app 105  # exchange 3: asks again after Some(Cancelled)
+app 114  # exchange 2: asks again after Some(Cancelled)
+app 124  # exchange 2: asks again after Some(Cancelled)
+app 185  # exchange 1: asks again after Some(Cancelled)
+search 14  # exchange 1: asks again after Some(Cancelled)
+search 21  # exchange 1: asks again after Some(Cancelled)
+search 105  # exchange 3: asks again after Some(Cancelled)
+search 185  # exchange 1: asks again after Some(Cancelled)
+search 1294  # exchange 3: effort None, want Some("max")
+search 5876  # message m01dbqmq (before /clear) shown too often

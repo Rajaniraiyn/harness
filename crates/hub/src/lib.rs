@@ -16,12 +16,15 @@ mod command;
 mod discover;
 mod host;
 mod keep;
+mod line;
 mod log;
 mod mention;
 mod models;
 mod recall;
 mod session;
 mod sub;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 use std::fmt;
 use std::future::{Future as _, poll_fn};
