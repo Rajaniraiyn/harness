@@ -453,14 +453,6 @@ impl ChunkSender {
         drop(ended);
     }
 
-    /// Clean, empty end ignoring `Content-Length` (a 3xx whose body the
-    /// stack cannot expose).
-    pub fn close_withheld(&self) {
-        let ended = self.shared.lock().terminate(None);
-        self.shared.waker.wake();
-        drop(ended);
-    }
-
     /// `true` once the exchange ended (closed, failed, cancelled):
     /// stop delivering data.
     pub fn is_closed(&self) -> bool {
@@ -854,14 +846,10 @@ pub(crate) mod tests {
         let (n, err, _) = drain(&mut rx);
         assert_eq!(n, 3);
         assert!(matches!(err, Some(NetError::Protocol(m)) if m.contains("3 of 5")));
-        // HEAD, withheld and decoded bodies are exempt.
+        // A HEAD's (and a decoded body) is exempt.
         let (tx, mut rx) = BodyStream::channel(&Method::HEAD);
         tx.respond(head_with_len("5"));
         tx.close();
-        assert_eq!(drain(&mut rx).1, None);
-        let (tx, mut rx) = BodyStream::channel(&Method::GET);
-        tx.respond(head_with_len("5"));
-        tx.close_withheld();
         assert_eq!(drain(&mut rx).1, None);
     }
 

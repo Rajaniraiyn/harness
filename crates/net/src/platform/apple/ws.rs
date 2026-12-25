@@ -13,7 +13,7 @@ use objc2_foundation::{
     NSURLSessionWebSocketTask,
 };
 
-use super::bridge::{bytes_from_nsdata, nsstring_from_utf8, opt_ref, string_bytes};
+use super::bridge::{bytes_from_nsdata, nsstring_from_utf8, string_bytes};
 use super::delegate::ns_error;
 use super::map;
 use crate::error::NetError;
@@ -67,9 +67,9 @@ impl WebSocket {
                 autoreleasepool(|pool| {
                     // SAFETY: Foundation passes null or a valid message for the
                     // duration of the call.
-                    let msg = unsafe { opt_ref(msg) };
+                    let msg = unsafe { msg.as_ref() };
                     // SAFETY: as above, the error.
-                    let err = unsafe { opt_ref(err) };
+                    let err = unsafe { err.as_ref() };
                     rt::os_callback(|| {
                         let _ = tx.complete(match (msg, err) {
                             (_, Some(e)) => Err(ns_error(e, pool)),

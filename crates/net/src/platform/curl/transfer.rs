@@ -61,7 +61,7 @@ pub(super) struct Transfer {
     hops: u32,
     /// The redirect this hop's response decided: its body is read off and
     /// the next hop starts once curl is done.
-    next: Option<policy::Hop>,
+    next: Option<Prepared>,
     pub(super) tx: ChunkSender,
     head_pending: bool,
     /// Head bytes so far (all blocks), then a redirect's read-off body.
@@ -116,19 +116,14 @@ impl Transfer {
     /// The easy is off the multi: deliver the outcome, or hand back the
     /// next hop of a redirect.
     pub(super) fn finish(mut self, result: CurlCode) -> Option<NextHop> {
-        if let Some(next) = self.next.take()
+        if let Some(req) = self.next.take()
             && !self.tx.is_closed()
         {
-            let Self {
-                easy,
-                mut req,
-                mut hops,
-                tx,
-                ..
-            } = self;
-            drop(easy);
-            next.apply(&mut req, &mut hops);
-            return Some(NextHop { req, hops, tx });
+            return Some(NextHop {
+                req,
+                hops: self.hops + 1,
+                tx: self.tx,
+            });
         }
         if result == CURLE_OK {
             self.finalize_head();

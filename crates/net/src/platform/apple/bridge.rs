@@ -108,33 +108,6 @@ pub(super) fn string_bytes(s: &NSString, pool: AutoreleasePool<'_>) -> Bytes {
     Bytes::copy_from_slice(owned_string(s, pool).as_bytes())
 }
 
-/// A null-or-valid object pointer from a block argument.
-///
-/// # Safety
-/// `ptr` is null or points to a valid `T` for `'a`.
-pub(super) unsafe fn opt_ref<'a, T>(ptr: *mut T) -> Option<&'a T> {
-    // SAFETY: the caller's contract.
-    unsafe { ptr.as_ref() }
-}
-
-/// A non-null object pointer from a block argument.
-///
-/// # Safety
-/// `ptr` points to a valid `T` for `'a`.
-pub(super) unsafe fn nn_ref<'a, T>(ptr: NonNull<T>) -> &'a T {
-    // SAFETY: the caller's contract.
-    unsafe { ptr.as_ref() }
-}
-
-/// The byte range an `enumerateByteRangesUsingBlock:` callback received.
-///
-/// # Safety
-/// `ptr` points to at least `len` readable bytes for `'a`.
-pub(super) unsafe fn byte_range<'a>(ptr: NonNull<c_void>, len: usize) -> &'a [u8] {
-    // SAFETY: the caller's contract.
-    unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), len) }
-}
-
 /// An immutable `NSData` as a [`Bytes`] owner: dropping it releases the
 /// object.
 struct ImmutableData(Retained<NSData>);

@@ -175,35 +175,16 @@ impl From<io::Error> for NetError {
     }
 }
 
-impl From<NetError> for io::Error {
-    fn from(err: NetError) -> Self {
-        let kind = match &err {
-            NetError::Timeout { .. } => io::ErrorKind::TimedOut,
-            NetError::Cancelled => io::ErrorKind::Interrupted,
-            NetError::Invalid(_) => io::ErrorKind::InvalidInput,
-            NetError::Unsupported(_) => io::ErrorKind::Unsupported,
-            NetError::Protocol(_) | NetError::BodyLimit(_) => io::ErrorKind::InvalidData,
-            NetError::Connect(_) => io::ErrorKind::ConnectionRefused,
-            NetError::Io(e) => match e.raw_os_error {
-                Some(code) => return Self::from_raw_os_error(code),
-                None => e.kind,
-            },
-            _ => io::ErrorKind::Other,
-        };
-        Self::new(kind, err)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn io_roundtrip_keeps_kind_and_code() {
+    fn io_errors_keep_kind_and_code() {
         let e: NetError = io::Error::from(io::ErrorKind::ConnectionReset).into();
         assert!(matches!(&e, NetError::Io(io) if io.kind() == io::ErrorKind::ConnectionReset));
-        let back: io::Error = NetError::os(2, "open").into();
-        assert_eq!(back.raw_os_error(), Some(2));
+        let code = |e: NetError| matches!(e, NetError::Io(io) if io.raw_os_error() == Some(2));
+        assert!(code(NetError::os(2, "open")) && code(io::Error::from_raw_os_error(2).into()));
         assert!(matches!(
             NetError::from(io::Error::from(io::ErrorKind::TimedOut)),
             NetError::Timeout {
@@ -226,8 +207,6 @@ mod tests {
 
     #[test]
     fn backend_codes_are_not_os_codes() {
-        let back: io::Error = NetError::backend("curl", 7, "couldn't connect").into();
-        assert_eq!(back.raw_os_error(), None);
         assert_eq!(
             NetError::backend("curl", 7, "couldn't connect").to_string(),
             "couldn't connect (curl 7)"

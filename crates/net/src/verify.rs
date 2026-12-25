@@ -9,7 +9,7 @@ use crate::url::Url;
 
 use crate::altsvc::{self, Advert, Attempt, Table};
 use crate::error::NetError;
-use crate::policy::{self, MAX_REDIRECTS, Redirect};
+use crate::policy::{self, Follow, MAX_REDIRECTS};
 use crate::util::{self, MAX_HEAD_FIELDS};
 
 /// 12: `expected_len` agrees with RFC 9110 §8.6 on the given values.
@@ -80,14 +80,15 @@ pub(crate) fn prop_redirect(status: u16, hops: u32, method: u8, from: u8, to: u8
         .parse()
         .expect("static url");
     let redirect_code = matches!(status, 301 | 302 | 303 | 307 | 308);
-    match policy::redirect(hops, status, method, &from, &to) {
-        Redirect::Stop => assert!(!redirect_code, "a redirect is followed"),
-        Redirect::TooMany => assert!(redirect_code && hops >= MAX_REDIRECTS, "too many"),
-        Redirect::Follow {
+    let same = policy::Origin::of(&from) == policy::Origin::of(&to);
+    match policy::redirect(hops, status, method, same) {
+        Ok(None) => assert!(!redirect_code, "a redirect is followed"),
+        Err(_) => assert!(redirect_code && hops >= MAX_REDIRECTS, "too many"),
+        Ok(Some(Follow {
             method: next,
             drop_body,
             strip_credentials,
-        } => {
+        })) => {
             assert!(
                 redirect_code && hops < MAX_REDIRECTS,
                 "follow within the limit"
@@ -97,7 +98,6 @@ pub(crate) fn prop_redirect(status: u16, hops: u32, method: u8, from: u8, to: u8
                 next != *method && next == Method::GET,
                 "body dropped iff rewritten to GET"
             );
-            let same = policy::Origin::of(&from) == policy::Origin::of(&to);
             assert_eq!(
                 strip_credentials, !same,
                 "credentials stripped iff the origin changes"
@@ -462,7 +462,7 @@ pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
             },
             _ => {
                 if len % 2 == 0 {
-                    tx.close_withheld();
+                    tx.close();
                 } else {
                     tx.fail(NetError::Cancelled);
                 }
@@ -475,7 +475,7 @@ pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
         }
     }
     if !ended {
-        tx.close_withheld();
+        tx.close();
     }
     loop {
         match rx.poll_chunk(&mut cx) {
@@ -699,22 +699,21 @@ mod tests {
 #[kani::proof]
 #[kani::unwind(6)]
 fn redirect_decision_total() {
-    use crate::policy::{Redirect, decide};
     let status: u16 = kani::any();
     let hops: u32 = kani::any();
     let get = kani::any::<bool>();
     let method = if get { Method::GET } else { Method::POST };
     let same: bool = kani::any();
-    match decide(hops, status, &method, same) {
-        Redirect::Follow {
+    match policy::redirect(hops, status, &method, same) {
+        Ok(Some(Follow {
             strip_credentials, ..
-        } => {
+        })) => {
             assert!(strip_credentials != same);
             assert!(hops < MAX_REDIRECTS);
             assert!(matches!(status, 301 | 302 | 303 | 307 | 308));
         }
-        Redirect::TooMany => assert!(hops >= MAX_REDIRECTS),
-        Redirect::Stop => {}
+        Err(_) => assert!(hops >= MAX_REDIRECTS),
+        Ok(None) => {}
     }
 }
 

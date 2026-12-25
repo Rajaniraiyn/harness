@@ -24,11 +24,11 @@ use objc2_foundation::{
 };
 use objc2_foundation::{NSURLSessionWebSocketDelegate, NSURLSessionWebSocketTask};
 
-use super::bridge::{self, byte_range, bytes_from_nsdata, nn_ref, nsstring, utf8};
+use super::bridge::{self, bytes_from_nsdata, nsstring, utf8};
 use super::map::{self, Domain};
 use crate::error::NetError;
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo, Pushed};
-use crate::policy::{self, Redirect};
+use crate::policy;
 use crate::util::{self, Table};
 use rt::sync::oneshot;
 
@@ -297,7 +297,8 @@ fn push_data(tx: &ChunkSender, data: &NSData) {
             }
             // SAFETY: Foundation passes `range.length` readable bytes at `bytes`
             // for the duration of this call.
-            let slice = unsafe { byte_range(bytes, range.length) };
+            let slice =
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), range.length) };
             if tx.push(slice) == Pushed::Closed {
                 // SAFETY: `stop` is Foundation's out-flag for this enumeration.
                 unsafe { stop.as_ptr().write(Bool::YES) };
@@ -321,39 +322,34 @@ fn redirect_request(
     let to: Url = unsafe { utf8(&url, pool) }.parse().ok()?;
     let mut hop = util::lock(&pending.hop);
     let status = u16::try_from(response.statusCode()).unwrap_or(0);
-    match policy::redirect(hop.count, status, &hop.method, &hop.url, &to) {
-        Redirect::Stop => None,
-        Redirect::TooMany => {
-            pending.tx.fail(NetError::TooManyRedirects);
+    let same = policy::Origin::of(&hop.url) == policy::Origin::of(&to);
+    let follow = match policy::redirect(hop.count, status, &hop.method, same) {
+        Ok(follow) => follow?,
+        Err(too_many) => {
+            pending.tx.fail(too_many);
             task.cancel();
-            None
+            return None;
         }
-        Redirect::Follow {
-            method,
-            drop_body,
-            strip_credentials,
-        } => {
-            let next = request.mutableCopy();
-            next.setHTTPMethod(&nsstring(method.as_str()));
-            if drop_body {
-                next.setHTTPBody(None);
-                for name in &policy::BODY_HEADERS {
-                    next.setValue_forHTTPHeaderField(None, &nsstring(name.as_str()));
-                }
-            }
-            if strip_credentials {
-                for name in policy::CREDENTIAL_HEADERS.iter().chain(&pending.sensitive) {
-                    next.setValue_forHTTPHeaderField(None, &nsstring(name.as_str()));
-                }
-            }
-            *hop = Hop {
-                count: hop.count + 1,
-                method,
-                url: to,
-            };
-            Some(Retained::into_super(next))
-        }
+    };
+    let next = request.mutableCopy();
+    next.setHTTPMethod(&nsstring(follow.method.as_str()));
+    let remove = |name: &HeaderName| {
+        next.setValue_forHTTPHeaderField(None, &nsstring(name.as_str()));
+    };
+    if follow.drop_body {
+        next.setHTTPBody(None);
+        policy::BODY_HEADERS.iter().for_each(remove);
     }
+    if follow.strip_credentials {
+        let fixed = policy::CREDENTIAL_HEADERS.iter();
+        fixed.chain(&pending.sensitive).for_each(remove);
+    }
+    *hop = Hop {
+        count: hop.count + 1,
+        method: follow.method,
+        url: to,
+    };
+    Some(Retained::into_super(next))
 }
 
 /// An `NSHTTPURLResponse` → [`Head`] (the version arrives later, from the
@@ -368,9 +364,9 @@ fn parse_response(response: &NSURLResponse, pool: AutoreleasePool<'_>) -> Result
     let append = StackBlock::new(
         |key: NonNull<AnyObject>, value: NonNull<AnyObject>, stop: NonNull<Bool>| {
             // SAFETY: Foundation keeps the key alive for this callback.
-            let key = unsafe { nn_ref(key) };
+            let key = unsafe { key.as_ref() };
             // SAFETY: as above, the value.
-            let value = unsafe { nn_ref(value) };
+            let value = unsafe { value.as_ref() };
             let (Some(key), Some(value)) = (
                 key.downcast_ref::<NSString>(),
                 value.downcast_ref::<NSString>(),

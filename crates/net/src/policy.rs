@@ -30,61 +30,49 @@ pub(crate) fn millis(d: Duration, max: u64) -> u64 {
 /// [`NetError::TooManyRedirects`].
 pub const MAX_REDIRECTS: u32 = 10;
 
-/// Outcome of [`redirect`] for one hop.
+/// How to follow one redirect ([`redirect`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    all(windows, not(test)),
-    expect(dead_code, reason = "WinHTTP follows redirects itself")
-)]
-pub(crate) enum Redirect {
-    /// Deliver the 3xx response to the caller.
-    Stop,
-    /// Follow with `method`.
-    Follow {
-        method: Method,
-        /// Drop the request body (method rewritten to `GET`).
-        drop_body: bool,
-        /// The origin changed: strip credentials.
-        strip_credentials: bool,
-    },
-    /// Hop limit exceeded.
-    TooMany,
+pub(crate) struct Follow {
+    pub(crate) method: Method,
+    /// Drop the request body (method rewritten to `GET`).
+    pub(crate) drop_body: bool,
+    /// The origin changed: strip credentials.
+    pub(crate) strip_credentials: bool,
 }
 
-/// Decide one redirect hop (`hops` = redirects already followed). Method
-/// rewriting follows RFC 9110 §15.4 as browsers do (301/302 `POST` → `GET`,
-/// 303 non-`HEAD` → `GET`, 307/308 keep), and credentials are dropped when
-/// the target origin changes.
+/// Decide one redirect hop (`hops` = redirects already followed); `None`:
+/// deliver the response. Method rewriting follows RFC 9110 §15.4 as browsers
+/// do (301/302 `POST` → `GET`, 303 non-`HEAD` → `GET`, 307/308 keep), and
+/// credentials are dropped when the target origin changes.
+///
+/// # Errors
+/// [`NetError::TooManyRedirects`].
 #[cfg_attr(
     all(windows, not(test)),
     expect(dead_code, reason = "WinHTTP follows redirects itself")
 )]
-pub(crate) fn redirect(hops: u32, status: u16, method: &Method, from: &Url, to: &Url) -> Redirect {
-    decide(hops, status, method, Origin::of(from) == Origin::of(to))
-}
-
-/// [`redirect`] once the origin comparison is made (`same_origin`).
-#[cfg_attr(
-    all(windows, not(test)),
-    expect(dead_code, reason = "WinHTTP follows redirects itself")
-)]
-pub(crate) fn decide(hops: u32, status: u16, method: &Method, same_origin: bool) -> Redirect {
+pub(crate) fn redirect(
+    hops: u32,
+    status: u16,
+    method: &Method,
+    same_origin: bool,
+) -> Result<Option<Follow>, NetError> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-        return Redirect::Stop;
+        return Ok(None);
     }
     if hops >= MAX_REDIRECTS {
-        return Redirect::TooMany;
+        return Err(NetError::TooManyRedirects);
     }
     let to_get = match status {
         301 | 302 => *method == Method::POST,
         303 => *method != Method::HEAD && *method != Method::GET,
         _ => false,
     };
-    Redirect::Follow {
+    Ok(Some(Follow {
         method: if to_get { Method::GET } else { method.clone() },
         drop_body: to_get,
         strip_credentials: !same_origin,
-    }
+    }))
 }
 
 /// Credential headers by name: hidden from `Debug`, never sent to another
@@ -164,47 +152,9 @@ impl PartialEq for Origin<'_> {
 
 impl Eq for Origin<'_> {}
 
-/// A decided redirect ([`next_hop`]), applied once the current hop's
-/// request is done with.
-#[derive(Debug)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
-)]
-pub(crate) struct Hop {
-    url: Url,
-    method: Method,
-    drop_body: bool,
-    strip_credentials: bool,
-}
-
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
-)]
-impl Hop {
-    /// Rewrite `req` into the next hop's request (method, URL, body and
-    /// body headers, credentials) and count the hop.
-    pub(crate) fn apply(self, req: &mut Prepared, hops: &mut u32) {
-        if self.drop_body {
-            req.body = None;
-            for h in &BODY_HEADERS {
-                req.headers.remove(h);
-            }
-        }
-        if self.strip_credentials {
-            for name in credentials(&req.headers) {
-                req.headers.remove(name);
-            }
-        }
-        req.method = self.method;
-        req.url = self.url;
-        *hops += 1;
-    }
-}
-
-/// The next request after a `status` response to `req`: `None` = deliver
-/// the response (not a followable redirect, or no usable `Location`).
+/// The next hop's request after a `status` response to `req`: its URL,
+/// method, headers and body as they go on. `None` = deliver the response (not
+/// a followable redirect, or no usable `Location`).
 ///
 /// # Errors
 /// [`NetError::TooManyRedirects`].
@@ -217,24 +167,31 @@ pub(crate) fn next_hop(
     hops: u32,
     status: u16,
     location: Option<&str>,
-) -> Result<Option<Hop>, NetError> {
+) -> Result<Option<Prepared>, NetError> {
     let Some(url) = location.and_then(|l| crate::url::target(&req.url, l)) else {
         return Ok(None);
     };
-    match redirect(hops, status, &req.method, &req.url, &url) {
-        Redirect::Stop => Ok(None),
-        Redirect::TooMany => Err(NetError::TooManyRedirects),
-        Redirect::Follow {
-            method,
-            drop_body,
-            strip_credentials,
-        } => Ok(Some(Hop {
-            url,
-            method,
-            drop_body,
-            strip_credentials,
-        })),
+    let same = Origin::of(&req.url) == Origin::of(&url);
+    let Some(follow) = redirect(hops, status, &req.method, same)? else {
+        return Ok(None);
+    };
+    let mut next = Prepared {
+        url,
+        method: follow.method,
+        ..req.clone()
+    };
+    if follow.drop_body {
+        next.body = None;
+        for name in &BODY_HEADERS {
+            next.headers.remove(name);
+        }
     }
+    if follow.strip_credentials {
+        for name in credentials(&next.headers) {
+            next.headers.remove(name);
+        }
+    }
+    Ok(Some(next))
 }
 
 /// A response's `Location` value, when it is text.
@@ -315,47 +272,25 @@ mod tests {
 
     #[test]
     fn redirect_method_rewrite_and_strip() {
-        let (a, b) = (uri("https://a.com/x"), uri("https://b.com/y"));
-        assert_eq!(
-            redirect(0, 302, &Method::POST, &a, &a),
-            Redirect::Follow {
-                method: Method::GET,
-                drop_body: true,
-                strip_credentials: false
-            }
-        );
-        assert_eq!(
-            redirect(0, 307, &Method::POST, &a, &b),
-            Redirect::Follow {
-                method: Method::POST,
-                drop_body: false,
-                strip_credentials: true
-            }
-        );
-        assert!(matches!(
-            redirect(0, 303, &Method::PUT, &a, &a),
-            Redirect::Follow { method, .. } if method == Method::GET
-        ));
-        assert!(matches!(
-            redirect(0, 303, &Method::HEAD, &a, &a),
-            Redirect::Follow { method, .. } if method == Method::HEAD
-        ));
-        assert_eq!(redirect(10, 301, &Method::GET, &a, &a), Redirect::TooMany);
-        assert_eq!(redirect(0, 304, &Method::GET, &a, &a), Redirect::Stop);
-        assert!(matches!(
-            redirect(0, 301, &Method::GET, &a, &uri("http://a.com/")),
-            Redirect::Follow {
-                strip_credentials: true,
-                ..
-            }
-        ));
-        assert!(matches!(
-            redirect(0, 301, &Method::GET, &a, &uri("https://a.com:443/z")),
-            Redirect::Follow {
-                strip_credentials: false,
-                ..
-            }
-        ));
+        let to = |hops, status, method: &Method, same| redirect(hops, status, method, same);
+        let follow = |method: &Method, drop_body, strip_credentials| {
+            Ok(Some(Follow {
+                method: method.clone(),
+                drop_body,
+                strip_credentials,
+            }))
+        };
+        let (get, post, head) = (&Method::GET, &Method::POST, &Method::HEAD);
+        assert_eq!(to(0, 302, post, true), follow(get, true, false));
+        assert_eq!(to(0, 307, post, false), follow(post, false, true));
+        assert_eq!(to(0, 303, &Method::PUT, true), follow(get, true, false));
+        assert_eq!(to(0, 303, head, true), follow(head, false, false));
+        assert_eq!(to(10, 301, get, true), Err(NetError::TooManyRedirects));
+        assert_eq!(to(0, 304, get, true), Ok(None));
+        let a = uri("https://a.com/x");
+        let same = |to: &str| Origin::of(&a) == Origin::of(&uri(to));
+        assert!(!same("https://b.com/y") && !same("http://a.com/"));
+        assert!(same("https://a.com:443/z"));
     }
 
     #[test]
