@@ -1,0 +1,2 @@
+/// The agent loop as a state machine. No I/O, no clock.
+Package { name: "harness.agent", src: ".", caps: [], deps: [Dep { name: "harness.llm" }], test_deps: [Dep { name: "verify", source: .Blood }] }

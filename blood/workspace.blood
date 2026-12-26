@@ -1,0 +1,4 @@
+Workspace {
+    members: ["text", "llm", "agent", "proto", "hub", "ui", "os"]
+    toolchain: "0.0.24"
+}

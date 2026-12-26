@@ -1,0 +1,12 @@
+/// The system: HTTP, programs, the terminal, and the way to the hub. Each part waits on a thread of
+/// its own and tells the one loop what came, as an `Event`.
+Package {
+    name: "harness.os"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty]
+    deps: [Dep { name: "harness.llm" }, Dep { name: "harness.hub" }]
+    ffi: Ffi {
+        symbols: ["WinHttp*"]
+        windows: Link { libs: ["winhttp"] }
+    }
+}

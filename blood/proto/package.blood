@@ -1,0 +1,2 @@
+/// What a hub and its front ends say to each other.
+Package { name: "harness.proto", src: ".", caps: [], deps: [Dep { name: "harness.llm" }] }

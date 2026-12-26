@@ -1,0 +1,2 @@
+/// One conversation for every provider's API: requests out, replies in. No I/O.
+Package { name: "harness.llm", src: ".", caps: [], deps: [Dep { name: "harness.text" }] }

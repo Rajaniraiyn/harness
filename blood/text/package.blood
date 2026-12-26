@@ -1,0 +1,2 @@
+/// Characters as a terminal shows them.
+Package { name: "harness.text", src: ".", caps: [] }

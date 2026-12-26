@@ -1,0 +1,23 @@
+/// What the parts of the system tell the loop.
+namespace harness.os
+
+pub enum Event {
+    /// Of a request: a piece of its body, and that it is over.
+    Piece { id: u64, bytes: std.bytes.Bytes }
+    Ended { id: u64, error: Option<harness.llm.Error> }
+    /// Of a command: what it printed, and that it is over with this exit code.
+    Printed { id: u64, bytes: std.bytes.Bytes }
+    Exited { id: u64, code: i64 }
+    /// Of the other side of the hub's connection. `Joined`: a new one, for the hub only.
+    Joined { conn: u64 }
+    Said { conn: u64, bytes: std.bytes.Bytes }
+    Gone { conn: u64 }
+    /// Of the terminal, or of a pipe in its place.
+    Typed { bytes: std.bytes.Bytes }
+    Resized { cols: u64, rows: u64 }
+    Closed
+}
+
+/// What of it a source may have sent that the loop has not seen: then the source waits, and with it
+/// whoever feeds it.
+pub const MOST_UNSEEN: u64 = 16
