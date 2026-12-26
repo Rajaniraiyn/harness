@@ -1,16 +1,15 @@
 namespace harness.keys
 
-/// What the bytes do, when nothing comes behind them.
-priv fn pressed(bytes: str) -> Vec<harness.edit.Action> {
-    let d = terminal.input_stream()
-    let b = std.bytes.Bytes.new()
-    b.push_str(bytes)
+/// What the bytes do, in pieces, when nothing comes behind them.
+fn pressed(pieces: [str]) -> Vec<harness.edit.Action> {
+    let k = Keys.new()
     let all: Vec<harness.edit.Action> = []
-    let now: u64 = 1
-    for _ in 0..3 {
-        while next(mut d, mut b, now) is .Do(a) { if !(a is .Ignore) { all.push(a) } }
-        now += 10_000_000_000
+    for p in pieces {
+        k.push(p, 1)
+        while k.next(1) is .Some(a) { all.push(a) }
     }
+    while k.deadline() != NEVER { while k.next(k.deadline()) is .Some(a) { all.push(a) } }
+    assert k.bytes.is_empty() && k.pasted is .None
     all
 }
 
@@ -34,27 +33,66 @@ test "what terminals send for the same key does the same" {
     ]
     for (what, ways) in same {
         for w in ways {
-            let got = pressed(w)
+            let got = pressed([w.clone()])
             assert got.len() == 1 && got[0] == what
         }
     }
 }
 
+test "what is no key does nothing, and takes nothing with it" {
+    for none in ["\x1b[I", "\x1b[?1;2c", "\x1b[?9001;1$$y", "\x1b[<0;3;4M", "\x1bOP", "\x1b[2~", "\x1b[15~", "\x1b[97;1:3u", "\x1b[1;5:3D", "\x1b[12;40R", "\x1b[55296u", "\x00", "\x1b[1\x01"] {
+        assert pressed([none.clone(), "q"]) == [.Insert("q")]
+    }
+    // Begun, and left at that.
+    let k = Keys.new()
+    k.push("\x1b[1;", 5)
+    assert k.next(5) is .None && k.deadline() == 5 + WAIT
+    assert k.next(5 + WAIT) is .None && k.deadline() == NEVER
+    k.push("\x1b", 7)
+    assert k.next(8) is .None && k.next(7 + ESC_WAIT) == .Some(.Dismiss) && k.next(9) is .None
+    assert pressed(["\x1b\x1b"]) == [.Dismiss, .Dismiss]
+    // A character that is none, and a half of one.
+    let bad = Keys.new()
+    bad.push([0xff, 0xc3, 'a', 0xe0, 0x80, 0x80, 0xed, 0xa0, 0x80, 'b'], 1)
+    assert bad.next(1) == .Some(.Insert("a")) && bad.next(1) == .Some(.Insert("b")) && bad.next(1) is .None
+}
+
+test "a paste is one, however long" {
+    let k = Keys.new()
+    k.push("\x1b[200~", 1)
+    let line = "0123456789abcde\n".repeat(4096)
+    for _ in 0..40 {
+        k.push(line, 1)
+        assert k.next(1) is .None && k.deadline() == NEVER && k.bytes.len() <= MOST_PASTED + 200_000
+    }
+    k.push("\x1b[20", 1)
+    assert k.next(1) is .None
+    k.push("1~q", 1)
+    let got = k.next(1)
+    let text = if got is .Some(.Paste(t)) { t.clone() } else { "" }
+    assert text.len() == MOST_PASTED && text.starts_with("0123456789abcde\n0")
+    assert k.next(1) == .Some(.Insert("q"))
+}
+
+/// The same bytes, cut anywhere, are the same keys; and no bytes make it stop.
 test "any bytes in any pieces do the same" {
-    verify.property(trials: 2000, name: "pieces") { mut t =>
-        let parts = ["a", "é", "漢", "\x1b[1;5D", "\x1b[200~x\ry\x1b[201~", "\r", "\x01", "\x1b[13;2u"]
+    verify.property(trials: 5000, name: "pieces") { mut t =>
+        let parts = ["a", "é", "漢", "\x1b[1;5D", "\x1b[200~x\ry\x1b[\x1b[201~", "\r", "\x01", "\x1b[13;2u", "\x1bOA", "\x1b\x1b[A", "\x1bb", "\x1b[?1;2c", "\x1b[27;5;106~"]
         let all = ""
         for _ in 0..1 + t.pick(6) { all.push(parts[t.pick(parts.len())]) }
-        let whole = pressed(all)
-        let d = terminal.input_stream()
-        let b = std.bytes.Bytes.new()
-        let some: Vec<harness.edit.Action> = []
-        let bytes: [u8] = all
-        for c in bytes {
-            b.push_byte(c)
-            while next(mut d, mut b, 1) is .Do(a) { if !(a is .Ignore) { some.push(a) } }
+        let bytes = std.bytes.of_str(all)
+        // (Now and then one that does not belong there.)
+        if t.pick(3) == 0 { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() }
+        let whole = Keys.new()
+        whole.push(bytes, 1)
+        let cut = Keys.new()
+        let (want, got): (Vec<harness.edit.Action>, Vec<harness.edit.Action>) = ([], [])
+        while whole.next(1) is .Some(a) { want.push(a) }
+        for b in bytes {
+            cut.push([b], 1)
+            while cut.next(1) is .Some(a) { got.push(a) }
         }
-        t.show("bytes", all)
-        some == whole
+        t.show("bytes", "$bytes")
+        got == want && cut.deadline() == whole.deadline() && cut.pasted is .None == (whole.pasted is .None)
     }
 }

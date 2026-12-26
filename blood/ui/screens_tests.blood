@@ -1,0 +1,260 @@
+/// Screens as people see them. They were agreed on: a change here is a change of the look.
+namespace harness.front
+
+const MARKDOWN: str = r#"## What it does
+
+The *painter* writes only **what is new**: see [`extend_live`](src/lib.rs:932).
+
+1. It keeps `body`, the bytes it wrote.
+2. It compares.
+   - A line that grew is *appended* to.
+   - Else it paints a frame.
+
+> Nothing wakes while idle.
+
+```rust
+/// Rows of `n`.
+let n: usize = 42; // answer
+println!("{n}");
+```
+
+| Case | Bytes | Notes |
+|---|---:|---|
+| key | **40** | one row |
+| resize | 900 | `a \| b` |
+
+
+---
+That is all."#
+
+/// The front end of a session with `model`, and nothing on the screen yet.
+priv fn at_desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
+    let d = desk(cols, rows)
+    d.f = Front.new(harness.paint.Caps {}, harness.paint.Size { cols, rows }, "/none", harness.edit.History.new())
+    d.term = vt.Terminal.new(rows, cols)
+    d.term.feed_str("\x1b[?2027h")
+    d.f.told(.Opened { session: 1, viewer: 1, background: false, left: 0 })
+    d.f.told(.Model(harness.proto.Model { name: "anthropic/claude-opus-5-6" }))
+    d.f.start("")
+    d.look()
+    d
+}
+
+/// A reply, a word at a time.
+fn Desk.words(mut d: Desk, text: str) needs { std.sys.Fs } {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ' ' || i + 1 == text.len() {
+            d.event(.Text(text[from..i + 1].clone()))
+            from = i + 1
+        }
+    }
+}
+
+fn Desk.say(mut d: Desk, text: str) needs { std.sys.Fs } {
+    d.keys("$text\r")
+    d.event(.Said { by: 1, text: text.clone() })
+}
+
+fn Desk.call(mut d: Desk, nth: u64, title: str, output: str) needs { std.sys.Fs } {
+    d.event(.Calling("say"))
+    d.event(.Started { nth, title: title.clone() })
+    if !output.is_empty() { d.event(.Output { nth, text: output.clone() }) }
+}
+
+priv fn read(requests: u64) -> harness.llm.Usage { harness.llm.Usage { input: 40_000 * requests, cached: 40_000 * requests, output: 7 * requests } }
+
+priv fn is_screen(d: Desk, want: str) -> bool {
+    let rows = [d.term.row_text(r).trim_end().clone() for r in 0..d.term.rows()]
+    let seen = std.text.join(rows, "\n").trim_end().clone()
+    if seen != want { let _ = dbg("\n$seen\n") }
+    seen == want
+}
+
+const DIFF: str = "@@ -12,4 +12,5 @@ fn paint\n     let rows = 3;\n-    let old = rows;\n+    let new = rows + 1;\n+    check(new);\n }\n"
+
+/// Up to the end of the build.
+priv fn build(mut d: Desk) needs { std.sys.Fs } {
+    d.say("rename it")
+    d.words("I will change `paint` and build it.")
+    d.call(0, "edit src/lib.rs", DIFF)
+    d.event(.Finished { nth: 0, error: "" })
+    d.call(1, "$$ cargo build", "\n${std.text.join(["   Compiling part$n\n" for n in 0..9], "")}    Finished in 12s\n")
+}
+
+test "a reply in Markdown, 80 columns" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(80, 44)
+        d.say("what does it do?")
+        d.words(MARKDOWN)
+        d.event(.Done { error: "", usage: read(1) })
+        assert is_screen(d, r#"harness · anthropic/claude-opus-5-6
+> what does it do?
+## What it does
+
+The *painter* writes only **what is new**: see [`extend_live`](src/lib.rs:932).
+
+1. It keeps `body`, the bytes it wrote.
+2. It compares.
+   - A line that grew is *appended* to.
+   - Else it paints a frame.
+
+> Nothing wakes while idle.
+
+```rust
+/// Rows of `n`.
+let n: usize = 42; // answer
+println!("{n}");
+```
+
+| Case | Bytes | Notes |
+|---|---:|---|
+| key | **40** | one row |
+| resize | 900 | `a \| b` |
+
+
+---
+That is all.
+──── 40.0k in (40.0k cached) · 7 out
+> message"#)
+    }
+}
+
+test "a turn with tools: a diff, a build, a failure" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(80, 44)
+        build(mut d)
+        d.event(.Finished { nth: 1, error: "" })
+        d.words("Now the tests.")
+        d.call(2, "$$ cargo test -p paint", "error[E0425]: no `nwe` here\n --> src/lib.rs:12\n\n[exit code: 101]\n")
+        d.event(.Finished { nth: 2, error: "it failed" })
+        d.words("It does not build: `nwe` is a typo.")
+        d.event(.Done { error: "", usage: read(3) })
+        assert is_screen(d, r#"harness · anthropic/claude-opus-5-6
+> rename it
+I will change `paint` and build it.
+
+edit src/lib.rs
+  @@ -12,4 +12,5 @@ fn paint
+       let rows = 3;
+  -    let old = rows;
+  +    let new = rows + 1;
+  +    check(new);
+   }
+
+$ cargo build
+
+     Compiling part0
+     Compiling part1
+  … 5 more lines
+     Compiling part7
+     Compiling part8
+      Finished in 12s
+
+Now the tests.
+
+$ cargo test -p paint
+  error[E0425]: no `nwe` here
+   --> src/lib.rs:12
+
+  [exit code: 101]
+
+It does not build: `nwe` is a typo.
+──── 120.0k in (120.0k cached) · 21 out
+> message"#)
+    }
+}
+
+test "the same while the build runs and a message waits, 40 columns" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(40, 18)
+        build(mut d)
+        d.keys("and tell me what is slow in it\r")
+        assert is_screen(d, r#"I will change `paint` and build it.
+
+edit src/lib.rs
+  @@ -12,4 +12,5 @@ fn paint
+       let rows = 3;
+  -    let old = rows;
+  +    let new = rows + 1;
+  +    check(new);
+   }
+
+$ cargo build
+
+     Compiling part0
+     Compiling part1
+      Finished in 12s
+… running (Esc to stop here and send th
+> and tell me what is slow in it
+> ↑ to edit what waits"#)
+    }
+}
+
+test "requests that fail, and a turn that is stopped" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(80, 24)
+        d.say("hi")
+        d.event(.Retrying { wait: 500, error: "HTTP 529: overloaded" })
+        d.event(.Done { error: "error: HTTP 401: bad key", usage: harness.llm.Usage {} })
+        d.say("again")
+        d.words("I look.")
+        d.call(0, "$$ sleep 99", "")
+        d.keys("\x1b")
+        d.event(.Cancelled(read(1)))
+        d.keys("/nope\r")
+        assert is_screen(d, r#"harness · anthropic/claude-opus-5-6
+> hi
+HTTP 529: overloaded; trying again in 0.5 s
+error: HTTP 401: bad key
+────
+> again
+I look.
+
+$ sleep 99
+cancelled
+──── 40.0k in (40.0k cached) · 7 out
+> /nope
+unknown command /nope (try /help)
+> message"#)
+    }
+}
+
+test "a question" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(80, 12)
+        d.keys("/model\r")
+        d.tell([.Offers { models: [harness.proto.Offer { id: "anthropic/claude-a", name: "Claude A" }, harness.proto.Offer { id: "openai/gpt-a", name: "" }], errors: [] }])
+        d.keys("cl")
+        assert is_screen(d, r#"harness · anthropic/claude-opus-5-6
+> /model
+Enter picks · Esc goes back
+model: cl
+       › anthropic/claude-a  Claude A"#)
+    }
+}
+
+test "commands" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(80, 14)
+        d.keys("/re")
+        assert is_screen(d, r#"harness · anthropic/claude-opus-5-6
+> /re
+  › /resume  [name]  go on with another session, or a saved one
+    /rewind  [number]  go back to before a message (files stay as they are)"#)
+    }
+}
+
+test "a very small terminal" {
+    provide { std.sys.Fs.Empty } {
+        let d = at_desk(24, 5)
+        d.say("hi")
+        d.words("One line that is longer than it.")
+        d.event(.Done { error: "", usage: read(1) })
+        assert is_screen(d, r#"One line that is longer
+than it.
+──── 40.0k in (40.0k cac
+hed) · 7 out
+> message"#)
+    }
+}

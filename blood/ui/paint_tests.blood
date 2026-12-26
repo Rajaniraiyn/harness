@@ -22,7 +22,7 @@ priv fn session(cols: u64, rows: u64) -> Session {
 }
 
 priv fn Session.view(s: Session, notes: u64) -> View {
-    View { prompt: "> ", hint: "message", notes: [(Span { text: "note $k", style: DIM }, Span {}) for k in 0..notes], live: Span { text: s.live.clone() } }
+    View { prompt: "> ", hint: "message", notes: [Note { head: "note $k" } for k in 0..notes], live: Span { text: s.live.clone() } }
 }
 
 priv fn Session.show(mut s: Session, notes: u64) {

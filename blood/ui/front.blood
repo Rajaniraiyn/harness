@@ -112,9 +112,10 @@ pub fn Core.say(mut c: Core, text: str, shown: bool) {
     c.asks.push(.Say(text.clone()))
 }
 
-priv fn Core.cancel(mut c: Core) {
+priv fn Core.cancel(mut c: Core) -> bool {
     c.turn = .Stopping
     c.asks.push(.Cancel)
+    true
 }
 
 priv fn Core.discover(mut c: Core) {
@@ -148,10 +149,18 @@ pub fn Core.run(mut c: Core, cmd: harness.command.Command) -> Then {
                 c.asks.push(.Sessions)
                 return .Pick(id)
             }
-            let number: Option<u64> = try arg.parse_u64()
-            let .Some(n) = number else { return .Failed("no session $arg") }
-            c.request(.Attach(n))
+            let .Some(which) = harness.command.which_of(arg) else { return .Failed("no session $arg") }
+            c.request(.Attach(which))
         },
+        .Rewind => {
+            if arg.is_empty() {
+                c.asks.push(.Points)
+                return .Pick(id)
+            }
+            let number: Option<u64> = try arg.parse_u64()
+            if number is .Some(n) && n > 0 { c.request(.Rewind(n - 1)) } else { return .Failed("no message $arg") }
+        },
+        .Fork => c.request(.Fork),
         .Exit => return .Exit(if arg == "stop" { .Stop } else if arg == "background" && c.background { .Background } else { .Ask }),
     }
     .Wait
@@ -164,8 +173,7 @@ pub struct Front {
     pub picker: Option<harness.command.Picker> = .None
     pub rows: harness.paint.Rows
     pub mentions: harness.files.Mentions
-    priv keys: terminal.InputStream
-    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv keys: harness.keys.Keys = harness.keys.Keys.new()
     priv heard: harness.proto.Reader = harness.proto.Reader.new()
     priv transcript: harness.transcript.Transcript = harness.transcript.Transcript.new()
     /// Lines that wait for the end of the turn: commands, and what comes after them.
@@ -176,14 +184,16 @@ pub struct Front {
     pub quit: Option<Exit> = .None
     /// The history is to be written.
     pub save: bool = false
-    /// Ctrl+Z.
+    /// The shell can stop programs and let them go on.
+    pub jobs: bool = false
+    /// Ctrl+Z was pressed, where there are `jobs`: stop, and call `resumed` behind it.
     pub suspend: bool = false
 }
 
 pub fn Front.new(caps: harness.paint.Caps, size: harness.paint.Size, cwd: str, move history: harness.edit.History) -> Front {
     Front {
-        editor: harness.edit.Editor.new(move history), keys: terminal.input_stream(), mentions: harness.files.Mentions.new(cwd),
-        rows: harness.paint.Rows { painter: harness.paint.Painter.new(caps), prompt: harness.command.PROMPT.clone(), size },
+        editor: harness.edit.Editor.new(move history), mentions: harness.files.Mentions.new(cwd),
+        rows: harness.paint.Rows { painter: harness.paint.Painter.new(caps), prompt: harness.command.PROMPT.clone(), size: harness.paint.fit(size) },
     }
 }
 
@@ -198,19 +208,20 @@ pub fn Front.start(mut f: Front, first: str) {
 // ── from the terminal ───────────────────────────────────────────────────────
 
 /// What was typed, in pieces cut anywhere.
-pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { harness.disk.Disk } {
-    f.typed.push_bytes(bytes)
+pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { std.sys.Fs } {
+    f.keys.push(bytes, now)
     while f.quit is .None && !f.suspend {
-        let .Do(a) = harness.keys.next(mut f.keys, mut f.typed, now) else { return }
+        let .Some(a) = f.keys.next(now) else { return }
         f.key(a)
     }
 }
 
 /// When to call `bytes` again with nothing new: a lone Esc may be the start of something.
 /// The end of time: not at all.
-pub fn Front.deadline(f: Front) -> u64 { f.keys.wait_deadline(std.u64.MAX) }
+pub fn Front.deadline(f: Front) -> u64 { f.keys.deadline() }
 
-pub fn Front.resize(mut f: Front, size: harness.paint.Size) {
+pub fn Front.resize(mut f: Front, to: harness.paint.Size) {
+    let size = harness.paint.fit(to)
     if size != f.rows.size { f.rows.painter.invalidate() }
     f.rows.size = size
     f.dirty = true
@@ -218,6 +229,7 @@ pub fn Front.resize(mut f: Front, size: harness.paint.Size) {
 
 /// Somebody else had the screen.
 pub fn Front.resumed(mut f: Front) {
+    f.suspend = false
     f.rows.painter.invalidate()
     f.dirty = true
 }
@@ -225,18 +237,27 @@ pub fn Front.resumed(mut f: Front) {
 /// The terminal is gone, and nobody left to ask.
 pub fn Front.closed(mut f: Front) { f.quit = .Some(if f.core.can_go_on() { .Background } else { .Stop }) }
 
+/// What the keys are for now.
+@derive(Copy, Eq)
+enum Hears { Line, Menu, Search, Question }
+
+priv fn Front.hears(f: Front) -> Hears {
+    if f.picker is .Some(_) { .Question } else if f.editor.search is .Some(_) { .Search } else if f.editor.menu.is_open() { .Menu } else { .Line }
+}
+
 @inline(never)
-priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.disk.Disk } {
-    let plain = f.picker is .None && !f.editor.menu.is_open() && f.editor.search is .None
-    if f.core.turn is .Running && f.picker is .None && (a is .Interrupt || (a is .Dismiss && plain)) {
-        f.core.cancel()
-        return
+priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { std.sys.Fs } {
+    let hears = f.hears()
+    let running = f.core.turn is .Running
+    let is_done = match hears {
+        .Question => {
+            f.pick(a)
+            true
+        }
+        .Search | .Menu => running && a is .Interrupt && f.core.cancel()
+        .Line => (running && a is .Interrupt | .Dismiss && f.core.cancel()) || (a is .Up && f.unsay())
     }
-    if a is .Up && plain && f.unsay() { return }
-    if f.picker is .Some(_) {
-        f.pick(a)
-        return
-    }
+    if is_done { return }
     if a is .Insert(_) | .Paste(_) && !f.core.warm {
         f.core.warm = true
         f.core.asks.push(.Warm)
@@ -244,10 +265,9 @@ priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.disk.Dis
     if a is .Up | .Down | .Complete | .CompletePrev | .Accept | .Dismiss | .HistoryPrev | .HistoryNext { f.suggest() }
     let pick = if f.editor.menu.is_open() { f.editor.menu.items[f.editor.menu.sel].insert.clone() } else { "" }
     let page = harness.paint.page(f.rows.size)
-    let searching = f.editor.search is .Some(_)
     let out = f.editor.apply(a, mut f.rows, page)
     // (A key that leaves the search may do nothing else.)
-    if searching && f.editor.search is .None { f.dirty = true }
+    if hears is .Search && f.editor.search is .None { f.dirty = true }
     match out {
         .Nothing => {},
         .Bell => f.out.push("\u{7}"),
@@ -272,7 +292,12 @@ priv fn Front.leave_with(mut f: Front, how: Exit) {
     if how is .Ask && f.core.can_go_on() { f.ask(.Exit) } else { f.quit = .Some(how) }
 }
 
+/// Ctrl+Z. Without `jobs` it ends the input on an empty line, as on a console.
 priv fn Front.stop_here(mut f: Front) {
+    if !f.jobs {
+        if f.picker is .None && f.editor.buf.text.is_empty() { f.leave_with(.Ask) }
+        return
+    }
     f.leave()
     f.suspend = true
 }
@@ -306,10 +331,10 @@ priv fn Front.ask(mut f: Front, id: harness.command.Id) {
 }
 
 /// What the question is about is known better now.
-priv fn Front.ask_again(mut f: Front, id: harness.command.Id, sessions: Option<Vec<harness.proto.Info>>) {
+priv fn Front.ask_again(mut f: Front, id: harness.command.Id, listed: Option<harness.command.Listed>) {
     if std.mem.take(mut f.picker) is .Some(p) {
         let q = move p
-        if q.question.about == .Command(id) { q.ask(harness.command.question(id, f.core.model, f.core.offers, sessions)) }
+        if q.question.about == .Command(id) { q.ask(harness.command.question(id, f.core.model, f.core.offers, listed)) }
         f.picker = .Some(move q)
         f.dirty = true
     }
@@ -441,7 +466,8 @@ pub fn Front.told(mut f: Front, move tell: harness.proto.Tell) {
             // (With none, the menu would only ask once more.)
             if !f.core.offers.is_empty() { f.editor.ask_again() }
         },
-        .Sessions(all) => f.ask_again(.Resume, .Some(all.clone())),
+        .Sessions(all) => f.ask_again(.Resume, .Some(.Sessions(all.clone()))),
+        .Points(all) => f.ask_again(.Rewind, .Some(.Points(all.clone()))),
         .Answer(why) => {
             if why.is_empty() {
                 f.say("model: ${harness.command.title(f.core.model)}", DIM)
@@ -480,7 +506,7 @@ priv fn Front.event(mut f: Front, e: harness.proto.Event) {
             f.transcript.part(mut f.rows.painter)
             f.transcript = harness.transcript.Transcript.new()
             let shown = by == f.core.me && f.core.shown
-            if shown { f.core.shown = false } else { f.echo(text) }
+            if shown { f.core.shown = false } else if by == harness.proto.NOBODY { f.say(first_line(text), DIM) } else { f.echo(text) }
         },
         .Cancelled(usage) => {
             f.transcript.stop(mut f.rows.painter)
@@ -517,7 +543,7 @@ pub fn Front.send(mut f: Front, mut to: std.bytes.Bytes) { harness.proto.send(st
 pub fn Front.receive(mut f: Front, bytes: [u8]) -> bool {
     f.heard.push(bytes)
     while f.heard.tell() is .Some(t) { f.told(t.clone()) }
-    !f.heard.bad
+    !f.heard.is_bad()
 }
 
 /// The hub is gone, or was left: what there is of the reply gets printed.
@@ -548,7 +574,7 @@ priv fn Front.echo(mut f: Front, text: str) {
 }
 
 /// Asks for suggestions if the text or the cursor is another than last time.
-priv fn Front.suggest(mut f: Front) needs { harness.disk.Disk } {
+priv fn Front.suggest(mut f: Front) needs { std.sys.Fs } {
     if !f.editor.wants() { return }
     let text = f.editor.buf.text.clone()
     let at = f.editor.buf.at
@@ -565,45 +591,46 @@ priv fn first_line(text: str) -> str {
     if end < text.len() { "${text[..end]} …" } else { text.clone() }
 }
 
-priv fn dim(text: str) -> (harness.paint.Span, harness.paint.Span) { (harness.paint.Span { text: text.clone(), style: DIM }, harness.paint.Span {}) }
-
 /// What is above the input: what is being searched, or what the turn is doing and what waits.
-priv fn Front.notes(f: Front) -> Vec<(harness.paint.Span, harness.paint.Span)> {
-    if f.picker is .Some(_) { return [dim("Enter picks · Esc goes back")] }
+priv fn Front.notes(f: Front) -> Vec<harness.paint.Note> {
+    if f.picker is .Some(_) { return [harness.paint.Note { head: "Enter picks · Esc goes back" }] }
     if f.editor.search is .Some(s) {
         let hit = if s.hit is .Some((i, _)) { f.editor.history.get(i) } else { "" }
-        return [(harness.paint.Span { text: "(${if s.failed { "failed search" } else { "search" }}) '${s.query}': ", style: DIM }, harness.paint.Span { text: first_line(hit) })]
+        return [harness.paint.Note { head: "(${if s.failed { "failed search" } else { "search" }}) '${s.query}': ", text: first_line(hit) }]
     }
-    let notes: Vec<(harness.paint.Span, harness.paint.Span)> = []
+    let notes: Vec<harness.paint.Note> = []
     let waits = f.core.queued()
     for q in f.queue { waits.push(q.clone()) }
-    if !(f.core.turn is .Idle) { notes.push(dim("… ${f.transcript.doing()} (${if waits.is_empty() { "Esc to cancel" } else { "Esc to stop here and send this" }})")) }
+    if !(f.core.turn is .Idle) { notes.push(harness.paint.Note { head: "… ${f.transcript.doing()} (${if waits.is_empty() { "Esc to cancel" } else { "Esc to stop here and send this" }})" }) }
     // (Never "1 more": the message takes no more room.)
     let shown = if waits.len() <= QUEUED + 1 { waits.len() } else { QUEUED }
-    for i in 0..shown { notes.push((harness.paint.Span { text: harness.command.PROMPT.clone(), style: DIM }, harness.paint.Span { text: first_line(waits[i]), style: DIM })) }
-    if shown < waits.len() { notes.push(dim("  … ${waits.len() - shown} more")) }
+    for i in 0..shown { notes.push(harness.paint.Note { head: harness.command.PROMPT.clone(), text: first_line(waits[i]), faint: true }) }
+    if shown < waits.len() { notes.push(harness.paint.Note { head: "  … ${waits.len() - shown} more" }) }
     notes
 }
 
 /// Brings the screen up to date, if anything is different.
-pub fn Front.paint(mut f: Front) needs { harness.disk.Disk } {
+pub fn Front.paint(mut f: Front) needs { std.sys.Fs } {
     if f.picker is .None { f.suggest() }
     if !f.dirty { return }
     f.dirty = false
-    let notes = f.notes()
-    let live = f.transcript.live()
+    let v = bare()
+    v.notes = f.notes()
+    v.live = f.transcript.live()
     let size = f.rows.size
-    let most = std.num.max(size.rows, 2) - 1
+    let rows = std.num.min(harness.edit.ROWS, std.num.max(size.rows, 2) - 1)
     if std.mem.take(mut f.picker) is .Some(p) {
         let q = move p
-        q.editor.menu.rows = std.num.min(harness.edit.ROWS, most)
-        f.rows.painter.frame(q.editor, harness.paint.View { prompt: q.question.prompt.clone(), hint: q.question.hint.clone(), notes, live }, size, mut f.out)
+        q.editor.menu.rows = rows
+        v.prompt = q.question.prompt.clone()
+        v.hint = q.question.hint.clone()
+        f.rows.painter.frame(q.editor, v, size, mut f.out)
         f.picker = .Some(move q)
         return
     }
-    f.editor.menu.rows = std.num.min(harness.edit.ROWS, most)
-    let waits = !f.queue.is_empty() || !f.core.queued().is_empty()
-    f.rows.painter.frame(f.editor, harness.paint.View { prompt: harness.command.PROMPT.clone(), hint: if waits { "↑ to edit what waits" } else { "message" }, notes, live }, size, mut f.out)
+    f.editor.menu.rows = rows
+    if !f.queue.is_empty() || !f.core.queued().is_empty() { v.hint = "↑ to edit what waits" }
+    f.rows.painter.frame(f.editor, v, size, mut f.out)
 }
 
 /// The input as it stays on the screen: without anything around it.

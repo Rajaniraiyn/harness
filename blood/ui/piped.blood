@@ -97,7 +97,7 @@ priv fn Piped.next(mut p: Piped) {
 }
 
 priv fn Piped.state(mut p: Piped, id: harness.command.Id) {
-    if id is .Resume { return p.fail_with("/resume needs a terminal") }
+    if id is .Resume | .Rewind { return p.fail_with("/${if id is .Resume { "resume" } else { "rewind" }} needs a terminal") }
     for l in harness.command.state(id, p.core.model, p.core.offers) { p.print(l) }
 }
 
@@ -106,7 +106,7 @@ pub fn Piped.receive(mut p: Piped, bytes: [u8]) -> bool {
     p.heard.push(bytes)
     while p.heard.tell() is .Some(t) { p.told(t) }
     p.next()
-    !p.heard.bad
+    !p.heard.is_bad()
 }
 
 priv fn Piped.told(mut p: Piped, tell: harness.proto.Tell) {

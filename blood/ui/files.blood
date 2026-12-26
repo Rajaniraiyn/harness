@@ -203,8 +203,8 @@ fn Query.place(q: Query, h: [u8], from: u64) -> Option<(u64, u64)> {
     .Some((i, end))
 }
 
-/// The bytes that match go to `marks`, if somebody wants them.
-priv fn Query.score(q: Query, h: [u8], base: u64, mut marks: Vec<u64>, mark: bool) -> Option<i64> {
+/// Of the first place, which is quickly found; for `NAME`, if it is in the name.
+priv fn Query.quick(q: Query, h: [u8], base: u64) -> Option<i64> {
     let score: i64 = 0
     let place = q.place(h, base)
     if place is .None { place = q.place(h, 0) } else { score = NAME }
@@ -219,21 +219,85 @@ priv fn Query.score(q: Query, h: [u8], base: u64, mut marks: Vec<u64>, mark: boo
             j += 1
             hit = true
             gap = false
-            if mark { marks.push(i) }
         } else {
             score -= if gap { 1 } else { 3 }
             hit = false
             gap = true
         }
     }
-    let name = h[base..]
-    if q.starts(name) {
-        // All of it, but for a `/` or an extension.
-        let next: u8 = if name.len() > q.q.len() { name[q.q.len()] } else { '/' }
-        score += if next == '/' || next == '.' { EXACT } else { PREFIX }
+    .Some(score + q.name_bonus(h[base..]))
+}
+
+/// The best way to get to a byte of the path with one of the query: `run` is what every byte of
+/// the run it is in counts at least, and `from` where the byte before it is.
+@derive(Copy)
+struct Cell { score: i64 = NONE, run: i64 = 0, from: u64 = 0 }
+
+const NONE: i64 = -1_000_000
+/// More than that is not looked at all ways.
+const CELLS: u64 = 4096
+
+/// Of the best of all places in `h[from..]`, a row of `cells` for each byte of the query.
+priv fn Query.best(q: Query, h: [u8], from: u64, mut cells: Vec<Cell>, mut marks: Vec<u64>) -> Option<i64> {
+    let .Some((_, first)) = q.place(h, from) else { return .None }
+    let (m, w) = (q.q.len(), h.len() - from)
+    if m * w > CELLS { return .None }
+    cells.clear()
+    for _ in 0..m * w { cells.push(Cell {}) }
+    for j in 0..m {
+        let gap = NONE
+        let gap_from: u64 = 0
+        for i in 0..w {
+            if j > 0 && i > 1 {
+                let open = cells[(j - 1) * w + i - 2].score - 3
+                gap -= 1
+                if open >= gap {
+                    gap = open
+                    gap_from = i - 2
+                }
+            }
+            if !q.is(j, h[from + i]) { continue }
+            let b = start_bonus(h, from + i)
+            let c = if j == 0 { Cell { score: HIT + 2 * b, run: b } } else { Cell { score: gap + HIT + b, run: b, from: gap_from } }
+            if j > 0 && i > 0 {
+                let before = cells[(j - 1) * w + i - 1]
+                let run = std.num.max(b, std.num.max(before.run, RUN))
+                if before.score + HIT + run >= c.score { c = Cell { score: before.score + HIT + run, run, from: i - 1 } }
+            }
+            // (Not from nowhere.)
+            if c.score > NONE / 2 { cells[j * w + i] = c }
+        }
+    }
+    let at = first - 1 - from
+    for i in at + 1..w { if cells[(m - 1) * w + i].score > cells[(m - 1) * w + at].score { at = i } }
+    let score = cells[(m - 1) * w + at].score
+    marks.clear()
+    for _ in 0..m { marks.push(0) }
+    for k in 0..m {
+        let j = m - 1 - k
+        marks[j] = from + at
+        at = cells[j * w + at].from
     }
     .Some(score)
 }
+
+/// As good as it gets, and the bytes that match.
+priv fn Query.score(q: Query, h: [u8], base: u64, mut cells: Vec<Cell>, mut marks: Vec<u64>) -> i64 {
+    marks.clear()
+    if q.best(h, base, mut cells, mut marks) is .Some(s) { return s + NAME + q.name_bonus(h[base..]) }
+    if q.best(h, 0, mut cells, mut marks) is .Some(s) { return s + q.name_bonus(h[base..]) }
+    q.quick(h, base) ?? 0
+}
+
+priv fn Query.name_bonus(q: Query, name: [u8]) -> i64 {
+    if !q.starts(name) { return 0 }
+    // All of it, but for a `/` or an extension.
+    let next: u8 = if name.len() > q.q.len() { name[q.q.len()] } else { '/' }
+    if next == '/' || (next == '.' && q.mask & kind_of('.') == 0) { EXACT } else { PREFIX }
+}
+
+/// Looked at closely for each one wanted.
+const LOOK: u64 = 8
 
 @derive(Copy)
 struct Hit { score: i64, len: u16, id: u32 }
@@ -258,8 +322,7 @@ pub fn Files.search(mut f: Files, query: str, taken: Vec<str>, limit: u64) -> Ve
     }
     let q = Query.of(query)
     let within = query.ends_with("/")
-    let best: Vec<Hit> = []
-    let none: Vec<u64> = []
+    let likely: Vec<Hit> = []
     let bytes: [u8] = f.paths
     // (Behind a `/` only what is in there counts, which is less than what has it somewhere.)
     let narrow = !f.last.is_empty() && query.starts_with(f.last) && (within || !f.last.ends_with("/"))
@@ -271,20 +334,27 @@ pub fn Files.search(mut f: Files, query: str, taken: Vec<str>, limit: u64) -> Ve
         let e = f.entries[i]
         let h = bytes[e.start.to_u64()..e.start.to_u64() + e.len.to_u64()]
         if within && !std.bytes.starts_with(h, q.q) { continue }
-        if q.score(h, e.base.to_u64(), mut none, false) is .Some(found) {
+        if q.quick(h, e.base.to_u64()) is .Some(score) {
             hits.push(i.to_u32())
-            let score = if taken.any({ t => std.bytes.starts_with(h, t) && t.len() == h.len() }) { found + TAKEN } else { found }
-            best.insert_top_k(Hit { score, len: e.len, id: i.to_u32() }, limit, { a, b => better(a, b) })
+            likely.insert_top_k(Hit { score, len: e.len, id: i.to_u32() }, LOOK * limit, { a, b => better(a, b) })
         }
     }
     f.hits = move hits
     f.last = query.clone()
+    let best: Vec<Hit> = []
+    let cells: Vec<Cell> = []
+    let marks: Vec<u64> = []
+    for l in likely {
+        let e = f.entries[l.id.to_u64()]
+        let h = bytes[e.start.to_u64()..e.start.to_u64() + e.len.to_u64()]
+        let score = q.score(h, e.base.to_u64(), mut cells, mut marks) + if taken.any({ t => std.bytes.starts_with(h, t) && t.len() == h.len() }) { TAKEN } else { 0 }
+        best.insert_top_k(Hit { score, len: l.len, id: l.id }, limit, { a, b => better(a, b) })
+    }
     let out: Vec<Match> = []
     for b in best {
-        let i = b.id.to_u64()
-        let marks: Vec<u64> = []
-        let _ = q.score(f.path(i), f.entries[i].base.to_u64(), mut marks, true)
-        out.push(Match { path: f.path(i), marks: move marks })
+        let path = f.path(b.id.to_u64())
+        let _ = q.score(path, f.entries[b.id.to_u64()].base.to_u64(), mut cells, mut marks)
+        out.push(Match { path: move path, marks: marks.clone() })
     }
     out
 }
@@ -346,7 +416,7 @@ pub struct Mentions {
 pub fn Mentions.new(cwd: str) -> Mentions { Mentions { cwd: cwd.clone() } }
 
 /// For the mention the cursor is in, if it is in one.
-pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harness.edit.Suggestion>)> needs { harness.disk.Disk } {
+pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harness.edit.Suggestion>)> needs { std.sys.Fs } {
     let .Some((at, query, quoted)) = mention(before) else {
         m.checked = .None
         return .None
@@ -369,49 +439,59 @@ pub fn Mentions.taken(mut m: Mentions, insert: str) {
     m.taken.push(path[1..].clone())
 }
 
-priv fn text_of(path: str) -> str needs { harness.disk.Disk } {
-    if harness.disk.Disk.read(path, 1 << 20) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+/// A file, unless it is longer than `most`.
+priv fn read(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return .None
+    if s.len > most { return .None }
+    .Some(std.sys.Fs.read(path) ?? return .None)
 }
-priv fn from(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    if read(path, 1 << 20) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
 
 /// Goes up to the folder that has a `.git`.
-priv fn Mentions.discover(mut m: Mentions) needs { harness.disk.Disk } {
+priv fn Mentions.discover(mut m: Mentions) needs { std.sys.Fs } {
     m.looked = true
     let root = m.cwd.clone()
+    let below = ""
     loop {
         let git = "$root/.git"
-        if harness.disk.Disk.stat(git) is .Some(st) {
+        let there: Option<std.sys.Stat> = try std.sys.Fs.stat(git)
+        if there is .Some(st) {
             if !(st.kind is .Dir) {
                 // A work tree of its own, or a submodule: the file has where it is.
                 let text = text_of(git)
                 if !text.starts_with("gitdir:") { return }
-                git = from(root, text[7..].trim())
+                git = std.path.join(root, text[7..].trim())
             }
             let shared = text_of("$git/commondir").trim()
             // (`objectformat = sha256`, as git writes it.)
-            let config = text_of("${if shared.is_empty() { git } else { from(git, shared) }}/config")
+            let config = text_of("${if shared.is_empty() { git } else { std.path.join(git, shared) }}/config")
             if harness.text.find(config, "objectformat") is .Some(at) {
                 let rest = config[at..]
                 if harness.text.has(rest[..harness.text.find(rest, "\n") ?? rest.len()], "sha256") { m.id = 32 }
             }
             m.index = "$git/index"
-            if m.cwd.len() > root.len() { m.prefix = "${m.cwd[root.len() + 1..]}/" }
+            m.prefix = move below
             return
         }
-        let .Some(cut) = std.bytes.rfind_byte(root, '/') else { return }
-        root = root[..cut].clone()
+        let (.Some(name), .Some(up)) = (std.path.file_name_view(root), std.path.parent_view(root)) else { return }
+        // (Git writes `/` everywhere.)
+        below = "$name/$below"
+        root = up.to_owned()
     }
 }
 
 /// Reads the index, unless it is the one that was read before. What was there stays when it is
 /// no good.
-priv fn Mentions.load(mut m: Mentions) needs { harness.disk.Disk } {
+priv fn Mentions.load(mut m: Mentions) needs { std.sys.Fs } {
     if !m.looked { m.discover() }
     if m.index.is_empty() { return }
-    let .Some(st) = harness.disk.Disk.stat(m.index) else { return }
-    let stamp = (st.len, st.time)
+    let st = std.sys.Fs.stat(m.index) ?? return
+    let stamp = (st.len, st.modified.ns)
     if m.stamp == .Some(stamp) { return }
-    let .Some(bytes) = harness.disk.Disk.read(m.index, MAX_INDEX) else { return }
+    let .Some(bytes) = read(m.index, MAX_INDEX) else { return }
     if (try read_index(bytes, m.id, m.prefix)) is .Ok(paths) {
         m.files = .Some(Files.new(move paths))
         m.stamp = .Some(stamp)

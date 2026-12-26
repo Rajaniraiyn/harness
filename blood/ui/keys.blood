@@ -1,86 +1,299 @@
-/// What each key does. The keys come from `terminal`.
+/// What each key does, and how terminals say keys.
 namespace harness.keys
 
-const CTRL: u8 = terminal.MOD_CTRL
-const ALT: u8 = terminal.MOD_ALT
-const SHIFT: u8 = terminal.MOD_SHIFT
-const SUPER: u8 = terminal.MOD_SUPER
+// ── what each key does ──────────────────────────────────────────────────────
 
-/// Enter and all that is not a character, for whatever is held with it.
-priv fn named(code: u32, mods: u8) -> harness.edit.Action {
-    let (ctrl, alt, shift, sup) = (mods & CTRL != 0, mods & ALT != 0, mods & SHIFT != 0, mods & SUPER != 0)
-    if code == terminal.KEY_ENTER { return if ctrl || alt || shift || sup { .Newline } else { .Accept } }
-    if code == terminal.KEY_TAB { return if ctrl || alt || sup { .Ignore } else if shift { .CompletePrev } else { .Complete } }
-    if code == terminal.KEY_ESCAPE { return if ctrl || alt || sup { .Ignore } else { .Dismiss } }
-    if code == terminal.KEY_BACKSPACE { return if sup { .KillLineStart } else if ctrl || alt { .KillWordLeft } else { .DeleteLeft } }
-    if code == terminal.KEY_DELETE { return if sup { .KillLineEnd } else if ctrl || alt { .KillWordRight } else { .DeleteRight } }
-    if code == terminal.KEY_LEFT { return if sup { .LineStart } else if ctrl || alt { .WordLeft } else { .MoveLeft } }
-    if code == terminal.KEY_RIGHT { return if sup { .LineEnd } else if ctrl || alt { .WordRight } else { .MoveRight } }
-    if code == terminal.KEY_UP { return if sup { .BufStart } else if ctrl { .HistoryPrev } else { .Up } }
-    if code == terminal.KEY_DOWN { return if sup { .BufEnd } else if ctrl { .HistoryNext } else { .Down } }
-    if code == terminal.KEY_HOME { return if ctrl { .BufStart } else { .LineStart } }
-    if code == terminal.KEY_END { return if ctrl { .BufEnd } else { .LineEnd } }
-    if code == terminal.KEY_PAGE_UP { return .PageUp }
-    if code == terminal.KEY_PAGE_DOWN { return .PageDown }
-    .Ignore
+@derive(Copy, Eq)
+enum Key { Char(u32), Enter, Tab, Esc, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown }
+
+/// Held with it, as terminals count it.
+const SHIFT: u32 = 1
+const ALT: u32 = 2
+const CTRL: u32 = 4
+/// Cmd, or the Windows key.
+const SUPER: u32 = 8
+
+/// The strongest of what is held with a key; `Shift` alone matters for few.
+@derive(Copy, Eq)
+enum With { Nothing, Shift, Alt, Ctrl, Super }
+
+priv fn with_of(mods: u32) -> With {
+    if mods & SUPER != 0 { .Super } else if mods & CTRL != 0 { .Ctrl } else if mods & ALT != 0 { .Alt } else if mods & SHIFT != 0 { .Shift } else { .Nothing }
 }
 
-priv fn emacs(c: u32, shift: bool) -> harness.edit.Action {
-    match c {
-        'a' => .LineStart, 'e' => .LineEnd, 'b' => .MoveLeft, 'f' => .MoveRight, 'p' => .Up, 'n' => .Down,
-        'd' => .Eof, 'h' => .DeleteLeft, 'j' => .Newline, 'm' => .Accept, 'w' => .KillWordLeft,
-        'u' => .KillLineStart, 'k' => .KillLineEnd, 'y' => .Yank, 't' => .Transpose, 'r' => .HistorySearch,
-        'g' => .Dismiss, 'l' => .ClearScreen, 'c' => .Interrupt, 'z' => if shift { .Redo } else { .Suspend },
-        'Z' => .Redo, 'i' => .Complete, '_' | '/' | '7' => .Undo, '-' => if shift { .Undo } else { .Ignore },
-        _ => .Ignore,
+priv fn action(key: Key, mods: u32) -> harness.edit.Action {
+    match (key, with_of(mods)) {
+        (.Enter, .Nothing) => .Accept,
+        (.Enter, _) => .Newline,
+        (.Tab, .Nothing) => .Complete,
+        (.Tab, .Shift) => .CompletePrev,
+        (.Esc, .Nothing | .Shift) => .Dismiss,
+        (.Tab | .Esc, _) => .Ignore,
+        (.Backspace, .Super) => .KillLineStart,
+        (.Backspace, .Ctrl | .Alt) => .KillWordLeft,
+        (.Backspace, _) => .DeleteLeft,
+        (.Delete, .Super) => .KillLineEnd,
+        (.Delete, .Ctrl | .Alt) => .KillWordRight,
+        (.Delete, _) => .DeleteRight,
+        (.Left, .Super) => .LineStart,
+        (.Left, .Ctrl | .Alt) => .WordLeft,
+        (.Left, _) => .MoveLeft,
+        (.Right, .Super) => .LineEnd,
+        (.Right, .Ctrl | .Alt) => .WordRight,
+        (.Right, _) => .MoveRight,
+        (.Up, .Super) | (.Home, .Ctrl) => .BufStart,
+        (.Up, .Ctrl) => .HistoryPrev,
+        (.Up, _) => .Up,
+        (.Down, .Super) | (.End, .Ctrl) => .BufEnd,
+        (.Down, .Ctrl) => .HistoryNext,
+        (.Down, _) => .Down,
+        (.Home, _) => .LineStart,
+        (.End, _) => .LineEnd,
+        (.PageUp, _) => .PageUp,
+        (.PageDown, _) => .PageDown,
+        (.Char(c), with) => typed(c, with, mods),
     }
 }
 
-pub fn action(code: u32, mods: u8) -> harness.edit.Action {
-    // (Those that are no character are in the private use area.)
-    if code < 0x20 || code == 0x7f || (code >= 0xe000 && code < 0xe100) { return named(code, mods) }
+priv fn typed(c: u32, with: With, mods: u32) -> harness.edit.Action {
     let shift = mods & SHIFT != 0
-    if mods & CTRL != 0 && mods & ALT == 0 {
-        let a = emacs(code, shift)
-        if !(a is .Ignore) { return a }
-    }
-    if mods & SUPER != 0 {
-        return if code == 'Z' || (code == 'z' && shift) { .Redo } else if code == 'z' { .Undo } else { .Ignore }
-    }
-    if mods & CTRL != 0 {
-        return if mods & ALT != 0 && (code == '_' || code == '/' || code == '7') { .Redo } else { .Ignore }
-    }
-    if mods & ALT != 0 {
-        return match code {
+    match with {
+        .Nothing | .Shift => .Insert(std.text.from_scalar(if shift && c >= 'a' && c <= 'z' { c - 32 } else { c })),
+        .Alt => match c {
             'b' => .WordLeft, 'f' => .WordRight, 'd' => .KillWordRight, 'y' => .YankPop, '<' => .BufStart, '>' => .BufEnd,
             _ => .Ignore,
-        }
+        },
+        .Super => if c == 'Z' || (c == 'z' && shift) { .Redo } else if c == 'z' { .Undo } else { .Ignore },
+        .Ctrl => if mods & ALT != 0 { if c is '_' | '/' | '7' { .Redo } else { .Ignore } } else {
+            match c {
+                'a' => .LineStart, 'e' => .LineEnd, 'b' => .MoveLeft, 'f' => .MoveRight, 'p' => .Up, 'n' => .Down,
+                'd' => .Eof, 'h' => .DeleteLeft, 'j' => .Newline, 'm' => .Accept, 'w' => .KillWordLeft,
+                'u' => .KillLineStart, 'k' => .KillLineEnd, 'y' => .Yank, 't' => .Transpose, 'r' => .HistorySearch,
+                'g' => .Dismiss, 'l' => .ClearScreen, 'c' => .Interrupt, 'z' => if shift { .Redo } else { .Suspend },
+                'Z' => .Redo, 'i' => .Complete, '_' | '/' | '7' => .Undo, '-' => if shift { .Undo } else { .Ignore },
+                _ => .Ignore,
+            }
+        },
     }
-    if code >= 0x80 && code < 0xa0 { return .Ignore }
-    .Insert(std.text.from_scalar(if shift && code >= 'a' && code <= 'z' { code - 32 } else { code }))
 }
 
-pub enum Input { Do(harness.edit.Action), More }
+// ── how terminals say them ──────────────────────────────────────────────────
 
-/// The next key or paste in what has come; `More` when it is not all there. `bytes` keeps what is
-/// still to be looked at.
-pub fn next(mut d: terminal.InputStream, mut bytes: std.bytes.Bytes, now: u64) -> Input {
-    loop {
-        let at = d.cursor.at
-        match terminal.decode(mut d, bytes.view_of(), now) {
-            .Key { code, mods, kind, .. } => {
-                if kind == terminal.KEY_RELEASE { continue }
-                // Ctrl+J, which the decoder takes for Enter.
-                let to = d.cursor.at
-                if to > at && bytes.byte(to - 1) == 0x0a { return .Do(.Newline) }
-                return .Do(action(code, mods))
-            },
-            .Paste { span } => return .Do(.Paste(harness.text.one_break(std.text.from_utf8_lossy(bytes.view_span(span))))),
-            .None => {
-                terminal.compact_input(mut d, mut bytes)
-                return .More
-            },
-            _ => {},
+const ESC: u8 = 0x1b
+const PASTE_END: str = "\u{1b}[201~"
+/// Of a paste; what is more is not kept.
+const MOST_PASTED: u64 = 1 << 20
+/// A lone Esc is one if nothing follows for so long. What was begun otherwise gets longer.
+const ESC_WAIT: u64 = 30_000_000
+const WAIT: u64 = 100_000_000
+
+/// The first of what has come.
+@derive(Copy, Eq)
+enum Found {
+    Key { key: Key, mods: u32, len: u64 }
+    /// Nothing that does something.
+    Other { len: u64 }
+    /// A paste begins behind it.
+    Paste { len: u64 }
+    /// It may go on, for so long.
+    More { wait: u64 }
+}
+
+/// Reads what is typed, in pieces cut anywhere.
+pub struct Keys {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The last of them came then, and nothing can be said about them until `due`.
+    priv came: u64 = 0
+    priv due: u64 = NEVER
+    /// In a paste: up to there its end is not in `bytes`.
+    priv pasted: Option<u64> = .None
+}
+
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Keys.new() -> Keys { Keys {} }
+
+pub fn Keys.push(mut k: Keys, bytes: [u8], now: u64) {
+    if bytes.is_empty() { return }
+    k.bytes.push_bytes(bytes)
+    k.came = now
+}
+
+/// When to ask for the `next` again though nothing came: a lone Esc may be the start of something.
+/// The end of time: not at all.
+pub fn Keys.deadline(k: Keys) -> u64 { k.due }
+
+pub fn Keys.next(mut k: Keys, now: u64) -> Option<harness.edit.Action> {
+    k.due = NEVER
+    let at: u64 = 0
+    let what: Option<harness.edit.Action> = loop {
+        if k.pasted is .Some(from) { break k.paste(from) }
+        if at == k.bytes.len() { break .None }
+        match first(k.bytes.view_of()[at..]) {
+            .Key { key, mods, len } => {
+                at += len
+                let a = action(key, mods)
+                if !(a is .Ignore) { break .Some(move a) }
+            }
+            .Other { len } => at += len,
+            .Paste { len } => {
+                k.bytes.consume(at + len)
+                at = 0
+                k.pasted = .Some(0)
+            }
+            .More { wait } => {
+                if now < k.came.saturating_add(wait) {
+                    k.due = k.came + wait
+                    break .None
+                }
+                // Nothing came: Esc was Esc, and the rest is no key.
+                if k.bytes.byte(at) == ESC && wait == ESC_WAIT {
+                    at += 1
+                    break .Some(.Dismiss)
+                }
+                at = k.bytes.len()
+            }
         }
+    }
+    k.bytes.consume(at)
+    what
+}
+
+/// All of it, once its end is there.
+priv fn Keys.paste(mut k: Keys, from: u64) -> Option<harness.edit.Action> {
+    let n = k.bytes.len()
+    let end = std.bytes.find(k.bytes.view_of(), from, n, PASTE_END)
+    if end == n {
+        if n > MOST_PASTED + 65_536 {
+            let tail = std.slice.to_vec(k.bytes.view_of()[n - PASTE_END.len()..])
+            k.bytes.truncate(MOST_PASTED)
+            k.bytes.push_bytes(tail)
+        }
+        // (The start of the end may be there.)
+        k.pasted = .Some(k.bytes.len().saturating_sub(PASTE_END.len() - 1))
+        return .None
+    }
+    let text = harness.text.one_break(std.text.from_utf8_lossy(k.bytes.view_of()[..std.num.min(end, MOST_PASTED)]))
+    k.bytes.consume(end + PASTE_END.len())
+    k.pasted = .None
+    .Some(.Paste(move text))
+}
+
+priv fn first(b: [u8]) -> Found requires b.len() > 0 {
+    if b[0] != ESC { return plain(b, 0, 0) }
+    if b.len() == 1 { return .More { wait: ESC_WAIT } }
+    match b[1] {
+        '[' => csi(b, 2, 0),
+        'O' => ss3(b, 2, 0),
+        // Esc before a key is Alt, also before one that begins with Esc.
+        ESC => if b.len() == 2 { .More { wait: ESC_WAIT } } else if b[2] == '[' { csi(b, 3, ALT) } else if b[2] == 'O' { ss3(b, 3, ALT) } else { .Key { key: .Esc, mods: 0, len: 1 } },
+        _ => plain(b, 1, ALT),
+    }
+}
+
+/// A character at `at`, or a key that is said by one.
+priv fn plain(b: [u8], at: u64, mods: u32) -> Found {
+    let c = b[at]
+    let len = at + 1
+    match c {
+        '\r' => .Key { key: .Enter, mods, len },
+        '\t' => .Key { key: .Tab, mods, len },
+        0x7f => .Key { key: .Backspace, mods, len },
+        0x08 => if mods == 0 { .Key { key: .Char('h'), mods: CTRL, len } } else { .Key { key: .Backspace, mods, len } },
+        0 => .Key { key: .Char(' '), mods: mods | CTRL, len },
+        _ => if c < 0x1b { .Key { key: .Char(c.to_u32() + 0x60), mods: mods | CTRL, len } }
+            else if c < 0x20 { .Key { key: .Char(c.to_u32() | 0x40), mods: mods | CTRL, len } }
+            else if c < 0x80 { .Key { key: .Char(c.to_u32()), mods, len } }
+            else { wide(b, at, mods) },
+    }
+}
+
+/// A character of more than one byte.
+priv fn wide(b: [u8], at: u64, mods: u32) -> Found {
+    let c = b[at].to_u32()
+    // How many, the bits of the first, and the least that needs so many.
+    let (n, bits, least): (u64, u32, u32) = if c >= 0xc2 && c < 0xe0 { (2, c & 0x1f, 0x80) } else if c >= 0xe0 && c < 0xf0 { (3, c & 0x0f, 0x800) } else if c >= 0xf0 && c < 0xf5 { (4, c & 0x07, 0x1_0000) } else { return .Other { len: at + 1 } }
+    for i in 1..n {
+        if at + i == b.len() { return .More { wait: WAIT } }
+        if b[at + i] & 0xc0 != 0x80 { return .Other { len: at + 1 } }
+        bits = bits << 6 | (b[at + i] & 0x3f).to_u32()
+    }
+    if bits < least || !is_character(bits) { return .Other { len: at + n } }
+    .Key { key: .Char(bits), mods, len: at + n }
+}
+
+/// (Also none of the controls.)
+priv fn is_character(c: u32) -> bool { c >= 0x20 && !(c >= 0x7f && c < 0xa0) && !(c >= 0xd800 && c < 0xe000) && c <= 0x10_ffff }
+
+priv fn letter(end: u8) -> Option<Key> {
+    match end { 'A' => .Some(.Up), 'B' => .Some(.Down), 'C' => .Some(.Right), 'D' => .Some(.Left), 'H' => .Some(.Home), 'F' => .Some(.End), _ => .None }
+}
+
+/// Behind `ESC O`: a key, maybe after what is held with it.
+priv fn ss3(b: [u8], at: u64, mods: u32) -> Found {
+    let i = at
+    let held = mods
+    if i < b.len() && std.text.is_ascii_digit(b[i]) {
+        held |= held_of((b[i] - '0').to_u32())
+        i += 1
+    }
+    if i == b.len() { return .More { wait: WAIT } }
+    if b[i] == 'M' { return .Key { key: .Enter, mods: held, len: i + 1 } }
+    if letter(b[i]) is .Some(key) { .Key { key, mods: held, len: i + 1 } } else { .Other { len: i + 1 } }
+}
+
+/// `n - 1` are the bits; Meta counts as Super.
+priv fn held_of(n: u32) -> u32 {
+    let bits = n.saturating_sub(1)
+    bits & 15 | if bits & 32 != 0 { SUPER } else { 0 }
+}
+
+/// Behind `ESC [`: numbers, and a letter that says what they are.
+priv fn csi(b: [u8], at: u64, mods: u32) -> Found {
+    let n: [u32; 3] = [0; 3]
+    let kind: u32 = 0
+    let (field, part): (u64, u64) = (0, 0)
+    let is_known = true
+    let i = at
+    loop {
+        if i == b.len() { return .More { wait: WAIT } }
+        let c = b[i]
+        i += 1
+        if c >= '0' && c <= '9' {
+            let digit = (c - '0').to_u32()
+            // `n;held:kind`: whether it goes down, is held, or goes up.
+            if field < 3 && part == 0 { n[field] = std.num.min(n[field], 0xf_ffff) * 10 + digit } else if field == 1 && part == 1 { kind = digit }
+        } else if c == ';' {
+            field += 1
+            part = 0
+        } else if c == ':' { part += 1 } else if c >= 0x20 && c < 0x40 { is_known = false } else if c >= 0x40 && c < 0x7f { break } else { return .Other { len: i } }
+    }
+    if !is_known || kind == 3 { return .Other { len: i } }
+    let held = mods | held_of(n[1])
+    match b[i - 1] {
+        'Z' => .Key { key: .Tab, mods: held | SHIFT, len: i },
+        'u' => said(n[0], held, i),
+        '~' => match n[0] {
+            1 | 7 => .Key { key: .Home, mods: held, len: i },
+            3 => .Key { key: .Delete, mods: held, len: i },
+            4 | 8 => .Key { key: .End, mods: held, len: i },
+            5 => .Key { key: .PageUp, mods: held, len: i },
+            6 => .Key { key: .PageDown, mods: held, len: i },
+            27 => said(n[2], held, i),
+            200 => .Paste { len: i },
+            _ => .Other { len: i },
+        },
+        end => if letter(end) is .Some(key) { .Key { key, mods: held, len: i } } else { .Other { len: i } },
+    }
+}
+
+/// A key by the number of its character.
+priv fn said(c: u32, mods: u32, len: u64) -> Found {
+    match c {
+        13 => .Key { key: .Enter, mods, len },
+        9 => .Key { key: .Tab, mods, len },
+        8 | 127 => .Key { key: .Backspace, mods, len },
+        27 => .Key { key: .Esc, mods, len },
+        _ => if is_character(c) { .Key { key: .Char(c), mods, len } } else { .Other { len } },
     }
 }

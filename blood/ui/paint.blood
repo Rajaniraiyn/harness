@@ -9,7 +9,8 @@ pub const MAX_ROWS: u64 = 8
 @derive(Copy, Eq)
 pub struct Size { pub cols: u64 = 80, pub rows: u64 = 24 }
 
-/// What the terminal can do besides moving the cursor and erasing.
+/// What the terminal can do besides moving the cursor and erasing. It goes by the terminal's own
+/// name for itself (`TERM`), and not by the system we run on: over ssh they are not the same.
 @derive(Copy, Eq)
 pub struct Caps { pub marks: bool = true, pub sync: bool = true, pub color: bool = true, pub reflow: bool = true }
 
@@ -232,12 +233,15 @@ pub struct Painter {
 
 pub fn Painter.new(caps: Caps) -> Painter { Painter { caps } }
 
+/// A row above the input: `head` dim, and then `text`.
+pub struct Note { pub head: str = "", pub text: str = "", pub faint: bool = false }
+
 /// What is on the screen besides the input.
 pub struct View {
     pub prompt: str
     pub hint: str = ""
     /// Above the input, one row each.
-    pub notes: Vec<(Span, Span)> = []
+    pub notes: Vec<Note> = []
     /// The line that is still being written, above them.
     pub live: Span = Span {}
 }
@@ -269,11 +273,12 @@ priv fn window(was: u64, cur: u64, total: u64, room: u64) -> (u64, u64) requires
 }
 
 pub fn page(size: Size) -> u64 {
-    let (n, _, _) = budget(std.num.max(size.rows, 1), MAX_ROWS, 0, 0)
+    let (n, _, _) = budget(fit(size).rows, MAX_ROWS, 0, 0)
     std.num.max(n - 1, 1)
 }
 
-priv fn fit(size: Size) -> Size { Size { cols: std.num.max(size.cols, 1), rows: std.num.max(size.rows, 1) } }
+/// A terminal that says nothing of its size, like one on a serial line, says 0.
+pub fn fit(size: Size) -> Size { Size { cols: if size.cols == 0 { 80 } else { size.cols }, rows: if size.rows == 0 { 24 } else { size.rows } } }
 
 /// Start over: after a new size, or when somebody else had the screen.
 pub fn Painter.invalidate(mut p: Painter) { p.force = true }
@@ -373,7 +378,7 @@ impl harness.edit.Layout for Rows {
 
 /// By rows of the screen, keeping to the column it started from.
 pub fn Painter.vertical(mut p: Painter, b: harness.edit.Buf, prompt: str, size: Size, n: u64, up: bool) -> Option<u64> {
-    let w = std.num.max(size.cols, 1)
+    let w = fit(size).cols
     let (ends, row, pos) = measure(b, prompt, w)
     let col = pos.col
     if p.goal is .Some((at, c)) && at == b.at { col = c }
@@ -468,10 +473,11 @@ priv fn Painter.fingerprint(p: Painter, e: harness.edit.Editor, v: View) -> u64 
     for t in e.buf.tokens { h = mix(h ^ (t.start << 32) ^ t.end, t.label) }
     if e.buf.text.is_empty() { h = mix(h, v.hint) }
     if e.menu.is_open() {
-        h = mix(h, "${e.menu.sel} ${e.menu.top} ${e.menu.start} ${e.buf.at}")
+        h = mix(h ^ e.menu.sel ^ (e.menu.top << 16) ^ (e.menu.start << 32), "")
+        h = mix(h ^ e.buf.at, "")
         for s in e.menu.items { h = mix(mix(h, s.label), s.detail) }
     }
-    for (a, b) in v.notes { h = mix(mix(mix(h, a.text), b.text), b.style) }
+    for n in v.notes { h = mix(mix(h, n.head), n.text) }
     mix(h, v.live.style)
 }
 
@@ -527,9 +533,9 @@ priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, 
         body.push("\r\n")
     }
     for i in 0..notes {
-        let (a, b) = v.notes[i]
-        let left = p.note(mut body, a, w - 1)
-        let _ = p.note(mut body, b, left)
+        let n = v.notes[i]
+        let left = p.note(mut body, n.head, DIM, w - 1)
+        let _ = p.note(mut body, n.text, if n.faint { DIM } else { "" }, left)
         body.push("\r\n")
     }
     let last = over + p.input(e, v, ends, mut body, top, end, all, finish)
@@ -595,17 +601,19 @@ priv fn Painter.extend(mut p: Painter, was: str, new: Tail, style: str, mut out:
 }
 
 /// As much of `s` as there is room for, and the room that is left.
-priv fn Painter.note(p: Painter, mut out: str, s: Span, room: u64) -> u64 {
+priv fn Painter.note(p: Painter, mut out: str, s: str, style: str, room: u64) -> u64 {
     if room == 0 { return 0 }
     let clean = ""
-    harness.text.visible(s.text, mut clean)
+    harness.text.visible(s, mut clean)
     let cut = harness.text.col_to_offset(clean, room)
     if cut == 0 { return room }
-    p.styled(mut out, s.style, clean[..cut])
+    p.styled(mut out, style, clean[..cut])
     room - harness.text.cols(clean[..cut])
 }
 
-priv fn Painter.deco(p: Painter, s: str) -> str { if p.caps.color { s.clone() } else { "" } }
+/// `s` where there are colors.
+@inline(never)
+priv fn Painter.ink(p: Painter, mut out: str, s: str) { if p.caps.color { out.push(s) } }
 priv fn Painter.mark(p: Painter, mut out: str, s: str) {
     if p.caps.marks && !p.running {
         out.push("\u{1b}]133;")
@@ -696,21 +704,20 @@ priv fn Painter.lead(p: Painter, mut f: str, i: u64, many: bool, hint: bool, mar
 
 /// `lo..hi` of a row, with `a0..a1` underlined.
 priv fn Painter.run(p: Painter, mut f: str, r: Row, lo: u64, hi: u64, a0: u64, a1: u64) {
-    let reset = p.deco(RESET)
     for g in r.segs {
         let from = std.num.max(g.start, lo)
         let to = std.num.min(g.end, hi)
         if from >= to { continue }
         let (x, y) = (std.num.max(a0, from), std.num.min(a1, to))
         if g.token {
-            f.push(p.deco(TOKEN))
+            p.ink(mut f, TOKEN)
             f.push(r.s[from..to])
-            f.push(reset)
+            p.ink(mut f, RESET)
         } else if x < y {
             f.push(r.s[from..x])
-            f.push(p.deco(ACTIVE))
+            p.ink(mut f, ACTIVE)
             f.push(r.s[x..y])
-            f.push(reset)
+            p.ink(mut f, RESET)
             f.push(r.s[y..to])
         } else { f.push(r.s[from..to]) }
     }
@@ -731,17 +738,16 @@ priv fn Painter.menu(p: Painter, e: harness.edit.Editor, prompt: str, mut f: str
     let (top, _) = window(m.top, m.sel, total, rows)
     let more = if total > rows { " ${m.sel + 1}/$total" } else { "" }
     if more.len() > room { more = "" }
-    let reset = p.deco(RESET)
     for k in 0..rows {
         let item = m.items[top + k]
         let on = top + k == m.sel
         let last = k + 1 == rows
         let left = if last { room - more.len() } else { room }
-        let style = if on { p.deco("\u{1b}[7m") } else { "" }
-        let faint = p.deco(if on { "\u{1b}[2;7m" } else { "\u{1b}[2m" })
+        let style = if on { "\u{1b}[7m" } else { "" }
+        let faint = if on { "\u{1b}[2;7m" } else { "\u{1b}[2m" }
         f.push("\r\n")
         spaces(mut f, indent)
-        f.push(style)
+        p.ink(mut f, style)
         if left > 0 {
             f.push(if on { "›" } else { " " })
             left -= 1
@@ -753,7 +759,7 @@ priv fn Painter.menu(p: Painter, e: harness.edit.Editor, prompt: str, mut f: str
         left -= p.marked(mut f, item.label, 0, item.label_marks, left, style)
         if !item.detail.is_empty() && left > 2 {
             f.push("  ")
-            f.push(faint)
+            p.ink(mut f, faint)
             left -= 2
             // What does not fit is left out at the start.
             let skip: u64 = 0
@@ -772,11 +778,11 @@ priv fn Painter.menu(p: Painter, e: harness.edit.Editor, prompt: str, mut f: str
             left = 0
         }
         if on && left > 0 { f.push(" ") }
-        f.push(reset)
+        p.ink(mut f, RESET)
         if last && !more.is_empty() {
-            f.push(p.deco("\u{1b}[2m"))
+            p.ink(mut f, "\u{1b}[2m")
             f.push(more)
-            f.push(reset)
+            p.ink(mut f, RESET)
         }
     }
 }
@@ -794,12 +800,12 @@ priv fn Painter.marked(p: Painter, mut f: str, s: str, from: u64, marks: Vec<u64
         let hit = k < marks.len() && marks[k] < to
         if hit {
             k += 1
-            f.push(p.deco("\u{1b}[1m"))
+            p.ink(mut f, "\u{1b}[1m")
         }
         harness.text.visible(s[at..to], mut f)
         if hit {
-            f.push(p.deco(RESET))
-            f.push(back)
+            p.ink(mut f, RESET)
+            p.ink(mut f, back)
         }
         used += n
         at = to

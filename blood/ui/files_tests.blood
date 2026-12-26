@@ -135,3 +135,23 @@ test "where a mention starts and ends" {
     }
     for text in ["a@b", "@a b", "@\"a b\" ", "none", ""] { assert mention(text) is .None }
 }
+
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.slice.to_vec(bytes))? }
+
+test "the index is found from a folder below, and where a work tree has it" {
+    provide { std.sys.MemFs() } {
+        for dir in ["/w/.git", "/tree", "/kept/worktrees/one", "/w/src/deep"] { std.sys.Fs.make_dir_all(dir)? }
+        let bytes = index(["README.md", "src/deep/lib.rs", "src/main.rs"], 2, 20)
+        put("/w/.git/index", bytes)?
+        put("/tree/.git", "gitdir: ../kept/worktrees/one\n")?
+        put("/kept/worktrees/one/commondir", "../..\n")?
+        put("/kept/worktrees/one/index", bytes)?
+        for (cwd, want) in [("/w", "README.md"), ("/w/src", "main.rs"), ("/w/src/deep", "lib.rs"), ("/tree", "README.md")] {
+            let m = Mentions.new(cwd)
+            let found = m.suggest("@")
+            assert found is .Some((0, items)) && items.any({ s => s.insert == "@$want " })
+        }
+        let m = Mentions.new("/")
+        assert m.suggest("@") is .None
+    }
+}

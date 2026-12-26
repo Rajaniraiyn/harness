@@ -173,57 +173,51 @@ const UNDO_BYTES: u64 = 2_097_152
 struct Group {
     /// A run of letters, which the next one joins.
     word: bool
-    splices: Vec<Splice>
-    /// Before and after, if they are not the same.
-    tokens: Option<(Vec<Token>, Vec<Token>)>
+    splices: Vec<Splice> = []
+    /// The tokens before and after.
+    was: Vec<Token>
+    is_now: Vec<Token> = []
     before: u64
-    after: u64
-    bytes: u64 = 0
-}
-
-priv fn Group.measure(mut g: Group) {
-    let n: u64 = 64
-    for s in g.splices { n += s.removed.len() + s.inserted.len() }
-    if g.tokens is .Some((a, b)) {
-        for t in a { n += t.label.len() + 32 }
-        for t in b { n += t.label.len() + 32 }
-    }
-    g.bytes = n
+    after: u64 = 0
+    /// About what it takes.
+    bytes: u64 = 64
 }
 
 struct Undo {
-    done: std.VecDeque<Group> = std.VecDeque.new()
+    /// Oldest first.
+    done: Vec<Group> = []
     undone: Vec<Group> = []
     /// A letter may still join the last one.
     open: bool = false
     bytes: u64 = 0
 }
 
+priv fn Group.add(mut g: Group, move s: Splice) {
+    g.bytes += s.removed.len() + s.inserted.len()
+    let n = g.splices.len()
+    if n > 0 && s.removed.is_empty() && g.splices[n - 1].at + g.splices[n - 1].inserted.len() == s.at {
+        g.splices[n - 1].inserted.push(s.inserted)
+    } else { g.splices.push(move s) }
+}
+
 priv fn Undo.record(mut u: Undo, word: bool, move splices: Vec<Splice>, move was: Vec<Token>, b: Buf, before: u64) {
     for g in u.undone { u.bytes -= g.bytes }
     u.undone.clear()
-    let joins = u.open && word && (if u.done.back() is .Some(g) { g.word && g.after == before } else { false })
+    let n = u.done.len()
+    if !(u.open && word && n > 0 && u.done[n - 1].word && u.done[n - 1].after == before) {
+        u.done.push(Group { word, was: move was, before })
+        u.bytes += u.done[n].bytes
+        n += 1
+    }
     u.open = word
-    let g = Group { word, splices: [], tokens: .None, before, after: b.at }
-    let first = move was
-    if joins && u.done.pop_back() is .Some(last) {
-        u.bytes -= last.bytes
-        g.before = last.before
-        g.splices = last.splices.clone()
-        if last.tokens is .Some((a, _)) { first = a.clone() }
-    }
-    for s in move splices {
-        let n = g.splices.len()
-        if n > 0 && joins && s.removed.is_empty() && g.splices[n - 1].at + g.splices[n - 1].inserted.len() == s.at {
-            g.splices[n - 1].inserted.push(s.inserted)
-        } else { g.splices.push(move s) }
-    }
-    if first != b.tokens { g.tokens = .Some((move first, b.tokens.clone())) }
-    g.measure()
-    u.bytes += g.bytes
-    u.done.push_back(move g)
+    u.bytes -= u.done[n - 1].bytes
+    for s in move splices { u.done[n - 1].add(move s) }
+    u.done[n - 1].is_now = b.tokens.clone()
+    u.done[n - 1].after = b.at
+    u.bytes += u.done[n - 1].bytes
     while u.done.len() > 1 && (u.done.len() > UNDO_GROUPS || u.bytes > UNDO_BYTES) {
-        if u.done.pop_front() is .Some(old) { u.bytes -= old.bytes }
+        u.bytes -= u.done[0].bytes
+        let _ = u.done.try_remove(0)
     }
 }
 
@@ -234,7 +228,7 @@ priv fn Buf.replay(mut b: Buf, g: Group, forward: bool) {
         let old = if forward { s.removed.len() } else { s.inserted.len() }
         b.text = "${b.text[..s.at]}${if forward { s.inserted[..] } else { s.removed[..] }}${b.text[s.at + old..]}"
     }
-    if g.tokens is .Some((was, is_now)) { b.tokens = if forward { is_now.clone() } else { was.clone() } }
+    b.tokens = if forward { g.is_now.clone() } else { g.was.clone() }
     b.at = if forward { g.after } else { g.before }
     b.rev += 1
 }
@@ -244,16 +238,17 @@ priv fn Buf.replay(mut b: Buf, g: Group, forward: bool) {
 const KILLS: u64 = 32
 const KILL_BYTES: u64 = 1_048_576
 
-struct Kills { ring: std.VecDeque<str> = std.VecDeque.new(), bytes: u64 = 0 }
+/// The newest last.
+struct Kills { ring: Vec<str> = [], bytes: u64 = 0 }
 
 /// `join`: the key before was one too, and it is one kill.
 priv fn Kills.add(mut k: Kills, text: str, left: bool, join: bool) {
-    let new = text.clone()
     k.bytes += text.len()
-    if join && k.ring.pop_front() is .Some(top) { new = if left { "$text$top" } else { "$top$text" } }
-    k.ring.push_front(move new)
+    let n = k.ring.len()
+    if join && n > 0 { k.ring[n - 1] = if left { "$text${k.ring[n - 1]}" } else { "${k.ring[n - 1]}$text" } } else { k.ring.push(text.clone()) }
     while k.ring.len() > 1 && (k.ring.len() > KILLS || k.bytes > KILL_BYTES) {
-        if k.ring.pop_back() is .Some(old) { k.bytes -= old.len() }
+        k.bytes -= k.ring[0].len()
+        let _ = k.ring.try_remove(0)
     }
 }
 
@@ -265,7 +260,7 @@ pub const HISTORY_HEADER: str = "# harness history v1\n"
 
 pub struct History {
     /// Oldest first; none is empty or the same as the one before.
-    priv entries: std.VecDeque<str> = std.VecDeque.new()
+    priv entries: Vec<str> = []
     priv bytes: u64 = 0
     /// The one shown; behind the last it is the draft.
     priv at: u64 = 0
@@ -319,38 +314,39 @@ pub fn History.read(file: [u8]) -> History {
         let from = end
         while from > 0 && file[from - 1] != '\n' { from -= 1 }
         let line = decode(std.text.from_utf8_lossy(file[from..end]))
-        let again = if h.entries.front() is .Some(f) { f == line } else { false }
-        if !line.is_empty() && !again {
-            if h.entries.len() > 0 && (h.entries.len() == ENTRIES || h.bytes + line.len() > ENTRY_BYTES) { break }
+        let n = h.entries.len()
+        if !line.is_empty() && !(n > 0 && h.entries[n - 1] == line) {
+            if n > 0 && (n == ENTRIES || h.bytes + line.len() > ENTRY_BYTES) { break }
             h.bytes += line.len()
-            h.entries.push_front(move line)
+            h.entries.push(move line)
         }
         if from == 0 { break }
         end = from - 1
     }
+    h.entries.reverse()
     h.at = h.entries.len()
     h
 }
 
 pub fn History.write(h: History) -> str {
     let out = HISTORY_HEADER.clone()
-    for i in 0..h.entries.len() { out.push(encode(h.get(i))) }
+    for e in h.entries { out.push(encode(e)) }
     out
 }
 
-pub fn History.get(h: History, i: u64) -> str { if h.entries.get(i) is .Some(e) { e.to_owned() } else { "" } }
+pub fn History.get(h: History, i: u64) -> str { if i < h.entries.len() { h.entries[i].clone() } else { "" } }
 
 pub fn History.push(mut h: History, line: str) {
     let new = harness.text.one_break(line)
-    if new.is_empty() || (if h.entries.back() is .Some(e) { e == new } else { false }) { return }
-    let at_draft = h.at >= h.entries.len()
+    let n = h.entries.len()
+    if new.is_empty() || (n > 0 && h.entries[n - 1] == new) { return }
+    let at_draft = h.at >= n
     h.bytes += new.len()
-    h.entries.push_back(move new)
+    h.entries.push(move new)
     while h.entries.len() > 1 && (h.entries.len() > ENTRIES || h.bytes > ENTRY_BYTES) {
-        if h.entries.pop_front() is .Some(old) {
-            h.bytes -= old.len()
-            h.at = h.at.saturating_sub(1)
-        }
+        h.bytes -= h.entries[0].len()
+        let _ = h.entries.try_remove(0)
+        h.at = h.at.saturating_sub(1)
     }
     if at_draft { h.at = h.entries.len() }
 }
@@ -368,7 +364,7 @@ priv fn History.find(h: History, query: str, before: u64) -> Option<(u64, u64)> 
     let i = std.num.min(before, h.entries.len())
     while i > 0 {
         i -= 1
-        if h.entries.get(i) is .Some(e) && (try e.rfind(query)) is .Ok(at) { return .Some((i, at)) }
+        if std.bytes.rfind(h.entries[i], query) is .Some(at) { return .Some((i, at)) }
     }
     .None
 }
@@ -435,6 +431,12 @@ pub fn step(sel: u64, n: u64, up: bool) -> u64 requires n > 0 && sel < n ensures
 /// Where a window of `rows` starts that has `sel` in it, moved no more than it must.
 pub fn follow(sel: u64, top: u64, rows: u64) -> u64 requires rows > 0 ensures { r => r <= sel && sel < r + rows } {
     if sel < top { sel } else if sel - top >= rows { sel + 1 - rows } else { top }
+}
+
+/// Starts on another than the first.
+pub fn Menu.choose(mut m: Menu, i: u64) {
+    m.sel = std.num.min(i, m.items.len().saturating_sub(1))
+    m.top = follow(m.sel, m.top, m.rows)
 }
 
 priv fn Menu.move_by(mut m: Menu, up: bool) {
@@ -733,14 +735,14 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
 
 priv fn Buf.word_left(b: Buf) -> u64 { b.out_left(back_over(b.text, back_over(b.text, b.at, false), true)) }
 priv fn Buf.word_right(b: Buf) -> u64 { b.out_right(on_over(b.text, on_over(b.text, b.at, false), true)) }
-priv fn Kills.nth(k: Kills, i: u64) -> str { if k.ring.get(i) is .Some(s) { s.to_owned() } else { "" } }
+priv fn Kills.nth(k: Kills, i: u64) -> str { if i < k.ring.len() { k.ring[k.ring.len() - 1 - i].clone() } else { "" } }
 
 priv fn Editor.rewind(mut e: Editor, forward: bool) -> Outcome {
     e.undo.open = false
-    let g = if forward { e.undo.undone.try_pop() } else { e.undo.done.pop_back() }
+    let g = if forward { e.undo.undone.try_pop() } else { e.undo.done.try_pop() }
     if move g is .Some(g) {
         e.buf.replay(g, forward)
-        if forward { e.undo.done.push_back(move g) } else { e.undo.undone.push(move g) }
+        if forward { e.undo.done.push(move g) } else { e.undo.undone.push(move g) }
         .Changed
     } else { .Bell }
 }
