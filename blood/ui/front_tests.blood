@@ -268,3 +268,12 @@ test "a key and a piece of a reply cost little, however long the reply is" {
         one_piece(mut d.f, .Event(.Text("and more")))
     }
 }
+
+test "what went wrong is red, what is done cyan, what is said beside it dim" {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
+        let d = desk(60, 20)
+        for e in [harness.proto.Event.Unsaved("not saved"), .Note("a note"), .Started { nth: 1, title: "edit a" }, .Done { error: "bad key", usage: took(0) }] { d.f.told(.Event(e.clone())) }
+        d.f.paint()
+        for want in ["\x1b[31mnot saved", "\x1b[2ma note", "\x1b[36medit a", "\x1b[31mbad key"] { assert harness.text.has(d.f.out, want) }
+    }
+}

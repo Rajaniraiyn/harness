@@ -18,7 +18,7 @@ fn an_ask(mut t: std.Tape) -> Ask {
 }
 
 fn a_tell(mut t: std.Tape) -> Tell {
-    match t.pick(25) {
+    match t.pick(26) {
         0 => .Opened { session: number(mut t), viewer: number(mut t), background: t.pick(2) == 0, left: number(mut t) },
         1 => .Model(Model { name: word(mut t), efforts: words(mut t), effort: word(mut t) }),
         2 => .Answer(word(mut t)),
@@ -27,7 +27,7 @@ fn a_tell(mut t: std.Tape) -> Tell {
         5 => .Sessions([Info { which: a_which(mut t), ago: number(mut t), cwd: word(mut t), title: word(mut t), busy: t.pick(2) == 0, viewers: number(mut t) } for _ in 0..t.pick(3)]),
         6 => .Unsaid { kept: number(mut t), texts: words(mut t) },
         7 => .Usage { context: number(mut t), usage: used(mut t) },
-        23 => .Event(.Note(word(mut t))), 24 => .Points([Point { at: number(mut t), text: word(mut t) } for _ in 0..t.pick(3)]),
+        25 => .Event(.Unsaved(word(mut t))), 23 => .Event(.Note(word(mut t))), 24 => .Points([Point { at: number(mut t), text: word(mut t) } for _ in 0..t.pick(3)]),
         8 => .Event(.Said { by: number(mut t), text: word(mut t) }),
         9 => .Event(.Text(word(mut t))), 10 => .Event(.Thinking(word(mut t))), 11 => .Event(.Calling(word(mut t))),
         12 => .Event(.Started { nth: number(mut t), title: word(mut t) }),

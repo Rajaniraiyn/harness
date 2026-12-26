@@ -121,6 +121,8 @@ pub enum Tell {
 pub enum Event {
     /// Something the user should know.
     Note(str),
+    /// What is said from here on is lost with the hub, and why.
+    Unsaved(str),
     /// Viewer `by` said this, and the model hears it: a turn begins, or goes on with it.
     Said { by: u64, text: str },
     Text(str),

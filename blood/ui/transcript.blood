@@ -143,6 +143,7 @@ pub fn Transcript.event(mut t: Transcript, e: harness.proto.Event, mut p: harnes
             if !error.is_empty() { p.say(error, ERROR) }
         },
         .Note(text) => p.say(text, DIM),
+        .Unsaved(why) => p.say(why, ERROR),
         .Said { .. } | .Cancelled(_) | .Cleared => {},
     }
 }

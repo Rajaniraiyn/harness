@@ -150,7 +150,7 @@ fn Session.report(s: Session, error: str) -> harness.llm.Answer {
 fn Session.save(mut s: Session, mut io: Io) needs { Disk } {
     if s.agent.told == s.agent.log.len() || !s.kept.broken.is_empty() { return }
     s.kept.save(mut s.agent, harness.store.About { title: s.title.clone(), model: s.model().name, effort: s.agent.prompt.effort.clone() })
-    if !s.kept.broken.is_empty() { s.tell(.Note(s.kept.broken.clone()), mut io) }
+    if !s.kept.broken.is_empty() { s.tell(.Unsaved(s.kept.broken.clone()), mut io) }
 }
 
 /// Goes on from what was saved.

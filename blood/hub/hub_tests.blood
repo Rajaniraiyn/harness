@@ -105,6 +105,7 @@ fn Desk.shown(mut d: Desk) -> str {
             .Event(.Finished { error, .. }) => if !error.is_empty() { out.push("! $error") },
             .Event(.Done { error, .. }) => out.push(if error.is_empty() { "." } else { error.clone() }),
             .Event(.Note(t)) => out.push("($t)"),
+            .Event(.Unsaved(t)) => out.push("!! $t"),
             .Event(.Cleared) => out.push("cleared"),
             .Answer(t) => out.push("? $t"),
             .Unsaid { texts, .. } => out.push("< ${harness.text.join(texts, "|")}"),
@@ -168,6 +169,7 @@ test "a session is saved as it goes, and comes back; its past can be gone back t
         // The first hub does not know of any of that: it must not write into the file any more.
         d.ask(.Say("mine"))
         assert d.hub.sessions[0].kept.broken.len() > 0
+        assert harness.text.has(d.shown(), "!! another harness")
     }
 }
 
