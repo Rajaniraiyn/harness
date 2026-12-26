@@ -231,12 +231,12 @@ test "what cannot be is said" {
         let mute = h.connect(0)
         h.tick(harness.hub.GREETING)
         assert h.io.conns[0].closing
-        h.gone(mute, GREETING)
+        h.gone(mute, harness.hub.GREETING)
         let odd = h.connect(harness.hub.GREETING)
-        h.receive(odd, [1, 0, 0, 0, 99], GREETING)
-        assert h.io.conns[0].closing && h.deadline() == NEVER
-        h.gone(odd, GREETING)
-        assert h.is_over(GREETING + IDLE)
+        h.receive(odd, [1, 0, 0, 0, 99], harness.hub.GREETING)
+        assert h.io.conns[0].closing && h.deadline() == harness.hub.NEVER
+        h.gone(odd, harness.hub.GREETING)
+        assert h.is_over(harness.hub.GREETING + harness.hub.IDLE)
     }
 }
 
