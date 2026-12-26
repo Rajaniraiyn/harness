@@ -1,0 +1,35 @@
+/// What the loop asks of the system. Each is a service: the loop names it in `needs`, `main` picks
+/// the layer, and a test, another OS or another transport is another layer. No operation waits;
+/// what comes of it arrives as an `Event`.
+namespace harness.os
+
+pub service Http {
+    /// Starts it: `Piece`s, then one `Ended`.
+    fn send(id: u64, request: harness.llm.Request)
+    /// Nobody waits for it any more: no event of it follows.
+    fn drop(id: u64)
+    /// One of its pieces was dealt with.
+    fn seen(id: u64)
+}
+
+pub service Programs {
+    /// Starts it: `Printed`s, then one `Exited`.
+    fn start(id: u64, command: str, cwd: str, env: Vec<str>)
+    /// It ends, with all it started; `Exited` still follows.
+    fn kill(id: u64)
+    fn seen(id: u64)
+}
+
+/// The other side: the hub for a front end, the front ends for a hub.
+pub service Link {
+    fn send(conn: u64, bytes: [u8])
+    fn close(conn: u64)
+    fn seen(conn: u64)
+}
+
+pub service Console {
+    /// Columns and rows.
+    fn size() -> (u64, u64)
+    /// `false`: nobody is there to see it.
+    fn write(bytes: [u8]) -> bool
+}

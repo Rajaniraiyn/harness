@@ -23,7 +23,7 @@ run = "blood build harness.main --opt z --lto full --strip-blame -o build/harnes
 
 [tasks.test]
 description = "Tests, models and simulations: mise run test [-- -k NAME]"
-run = "blood test"
+run = "blood test --release"
 
 [tasks.check]
 description = "Types, effects, ownership, lints"
