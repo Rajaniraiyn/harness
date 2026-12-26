@@ -1,0 +1,201 @@
+/// Values as bytes, for two ends that are the same program: the fields one after the other, numbers
+/// seven bits at a time, texts and lists behind their length, a variant behind its number. Nothing
+/// says what is what. `@derive(harness.wire.Wire)` writes both ways.
+namespace harness.wire
+
+@deriver(harness.wire.derive_wire, uses: [harness.wire.In.number])
+pub trait Wire {
+    fn put(v: Self, mut w: std.bytes.Bytes)
+    /// Something, always: `In.bad` says whether it made sense.
+    fn take(mut r: harness.wire.In) -> Self from {}
+}
+
+/// The longest message anybody may send.
+const MAX: u64 = 64 << 20
+
+/// Puts messages back together: they come cut anywhere.
+pub struct In {
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    /// Where the message at hand ends.
+    priv end: u64 = 0
+    /// Something made no sense: nothing more is read.
+    pub bad: bool = false
+}
+
+pub fn In.new() -> In { In {} }
+/// All that came was read.
+pub fn In.is_empty(r: In) -> bool { r.data.is_empty() }
+pub fn In.push(mut r: In, bytes: [u8]) { r.data.push_bytes(bytes) }
+
+/// Adds `v`, behind its length in four bytes.
+pub fn put<T: Wire>(mut w: std.bytes.Bytes, v: T) {
+    let at = w.len()
+    w.resize(at + 4, 0)
+    Wire.put(v, mut w)
+    let n = w.len() - at - 4
+    w.put_u32_le(at, n.to_u32())
+}
+
+/// The next one, if all of it is there.
+pub fn next<T: Wire>(mut r: In) -> Option<T> {
+    if !r.is_there() { return .None }
+    let v: T = Wire.take(mut r)
+    r.bad = r.bad || r.at != r.end
+    if r.bad { .None } else { .Some(move v) }
+}
+
+@inline(never)
+priv fn In.is_there(mut r: In) -> bool {
+    if r.bad { return false }
+    let left = r.data.len() - r.at
+    if left >= 4 {
+        let n = std.bytes.load_u32_le(r.data, r.at).to_u64()
+        if n == 0 || n > MAX {
+            r.bad = true
+            return false
+        }
+        if left - 4 >= n {
+            r.at += 4
+            r.end = r.at + n
+            return true
+        }
+    }
+    r.data.consume(r.at)
+    r.at = 0
+    false
+}
+
+priv fn In.byte(mut r: In) -> u8 {
+    if r.at >= r.end {
+        r.bad = true
+        return 0
+    }
+    r.at += 1
+    r.data.byte(r.at - 1)
+}
+
+/// Less than `below`, or it makes no sense.
+@inline(never)
+pub fn In.number(mut r: In, below: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..10 {
+        let b = r.byte().to_u64()
+        // (The tenth has room for one bit.)
+        if i == 9 && b > 1 { r.bad = true } else { n |= (b % 128) << (7 * i) }
+        if b < 128 { break }
+    }
+    if n < below { return n }
+    r.bad = r.bad || below != std.u64.MAX
+    if below == std.u64.MAX { n } else { 0 }
+}
+
+/// How many of something follow. (Each takes a byte at least.)
+priv fn In.count(mut r: In) -> u64 {
+    let left = r.end - r.at
+    let n = r.number(left + 1)
+    if n > r.end - r.at { r.bad = true }
+    if r.bad { 0 } else { n }
+}
+
+impl Wire for u64 {
+    @inline(never)
+    fn put(v: u64, mut w: std.bytes.Bytes) {
+        let n = v
+        while n >= 128 {
+            w.push_byte((n % 128 + 128).to_u8())
+            n = n / 128
+        }
+        w.push_byte(n.to_u8())
+    }
+    fn take(mut r: In) -> u64 { r.number(std.u64.MAX) }
+}
+impl Wire for bool {
+    fn put(v: bool, mut w: std.bytes.Bytes) { w.push_byte(if v { 1 } else { 0 }) }
+    fn take(mut r: In) -> bool { r.byte() != 0 }
+}
+impl Wire for str {
+    @inline(never)
+    fn put(v: str, mut w: std.bytes.Bytes) {
+        Wire.put(v.len(), mut w)
+        w.push_str(v)
+    }
+    @inline(never)
+    fn take(mut r: In) -> str {
+        let n = r.count()
+        r.at += n
+        let all: [u8] = r.data
+        std.text.from_utf8_lossy(all[r.at - n..r.at])
+    }
+}
+impl<T: Wire> Wire for Vec<T> {
+    fn put(v: Vec<T>, mut w: std.bytes.Bytes) {
+        Wire.put(v.len(), mut w)
+        for x in v { Wire.put(x, mut w) }
+    }
+    fn take(mut r: In) -> Vec<T> { [Wire.take(mut r) for _ in 0..r.count()] }
+}
+impl Wire for harness.llm.Usage {
+    fn put(u: harness.llm.Usage, mut w: std.bytes.Bytes) {
+        for n in [u.input, u.cached, u.written, u.output, u.cost] { Wire.put(n, mut w) }
+        Wire.put(u.priced, mut w)
+    }
+    fn take(mut r: In) -> harness.llm.Usage {
+        harness.llm.Usage { input: Wire.take(mut r), cached: Wire.take(mut r), written: Wire.take(mut r), output: Wire.take(mut r), cost: Wire.take(mut r), priced: Wire.take(mut r) }
+    }
+}
+
+// ── in the compiler ─────────────────────────────────────────────────────────
+
+priv fn puts(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.Operand>, variant: Option<u64>) -> std.meta.Expr {
+    let w = std.meta.param(mut b, 1)
+    let all: Vec<std.meta.Expr> = []
+    if variant is .Some(n) { all.push(quote { $(s.trait_def).put($n, mut $w) }) }
+    for op in ops {
+        let v = std.meta.read_op(mut b, op)
+        all.push(quote { $(s.trait_def).put($v, mut $w) })
+    }
+    std.meta.block_stmts(mut b, all)
+}
+
+priv fn takes(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<std.meta.FieldInit> {
+    let r = std.meta.param(mut b, 0)
+    [std.meta.FieldInit { name: f.name.clone(), value: quote { $(s.trait_def).take(mut $r) } } for f in fields]
+}
+
+pub fn derive_wire(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let target = s.target
+        let (put, take) = match std.meta.def_info(s, target).shape {
+            .Enum { variants, .. } => {
+                let number = std.meta.declared_use(s, "harness.wire.In.number")?
+                let arms: Vec<std.meta.MatchArm> = []
+                // (A number that makes no sense is read as 0.)
+                let all: Option<std.meta.Expr> = .None
+                for i in 0..variants.len() {
+                    let v = variants[i]
+                    let pat = std.meta.variant_bind_pat(mut b, target, v.name, "f_", v.fields)
+                    let body = puts(mut b, s, std.meta.local_ops("f_", v.fields), .Some(i))
+                    arms.push(std.meta.arm(mut b, pat, body))
+                    let inits = takes(mut b, s, v.fields)
+                    let own = v.name
+                    let made = if v.fields.is_empty() { std.meta.enum_unit(mut b, target, own) } else if std.meta.is_positional(v.fields) { std.meta.positional_variant(mut b, target, own, inits) } else { quote { $target.$own { ..$inits } } }
+                    let n = std.meta.local(mut b, "n")
+                    all = .Some(match all { .None => made, .Some(rest) => quote { if $n == $i { $made } else { $rest } } })
+                }
+                let x = std.meta.param(mut b, 0)
+                let count = variants.len()
+                let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "n", ty: std.meta.u64_ty(mut b), value: quote { $number(mut $x, $count) } }]
+                let .Some(made) = all else { fail std.meta.Refused { field: "", reason: "it has no variants" } }
+                let take = std.meta.seq(mut b, steps, made);
+                (quote { match $x { ..$arms } }, take)
+            }
+            _ => {
+                let inits = takes(mut b, s, s.fields());
+                (puts(mut b, s, std.meta.struct_ops(0, s.fields()), .None), quote { $target { ..$inits } })
+            }
+        }
+        std.meta.emit(b, [std.meta.ImplFn { name: "put", overflow: .Default, body: put }, std.meta.ImplFn { name: "take", overflow: .Default, body: take }])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

@@ -18,7 +18,7 @@ pub fn Log.new() -> Log { Log {} }
 
 priv fn size(e: harness.proto.Event) -> u64 {
     ENTRY + match e {
-        .Text(t) | .Thinking(t) | .Calling(t) => t.len(),
+        .Text(t) | .Thinking(t) | .Calling(t) | .Note(t) => t.len(),
         .Said { text, .. } | .Output { text, .. } => text.len(),
         .Started { title, .. } => title.len(),
         .Finished { error, .. } | .Retrying { error, .. } | .Done { error, .. } => error.len(),

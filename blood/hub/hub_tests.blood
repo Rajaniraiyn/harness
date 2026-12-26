@@ -1,0 +1,287 @@
+/// The hub with a front end, a provider and a shell played by the test, over files in memory.
+namespace harness.hub
+
+struct Desk {
+    hub: Hub
+    conn: u64
+    now: u64 = SECOND
+    heard: harness.proto.Reader = harness.proto.Reader.new()
+    tells: Vec<harness.proto.Tell> = []
+    /// What the hub wants done and was not done yet.
+    todo: Vec<Do> = []
+}
+
+const HOME: str = "/work"
+
+priv fn desk() -> Desk needs { Disk } {
+    let machine = harness.os.Machine { name: "test", shell: "sh", state: .Some("/state"), scratch: "/scratch", env: [] }
+    let hub = Hub.new(true, move machine, SECOND)
+    let conn = hub.connect(SECOND)
+    let d = Desk { hub: move hub, conn }
+    d.ask(.Open(harness.proto.Open { cwd: HOME, env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }))
+    d
+}
+
+fn Desk.ask(mut d: Desk, ask: harness.proto.Ask) needs { Disk } {
+    let w = std.bytes.Bytes.new()
+    harness.proto.put_ask(mut w, ask)
+    d.now += 1
+    d.hub.receive(d.conn, w, d.now)
+    d.see()
+}
+
+/// Takes what the hub said and wants.
+fn Desk.see(mut d: Desk) {
+    assert d.hub.is_sound()
+    let more = std.mem.take(mut d.hub.io.todo)
+    for x in move more { d.todo.push(move x) }
+    for c in mut d.hub.io.conns {
+        if c.id == d.conn { d.heard.push(c.out) }
+        c.out.clear()
+    }
+    while d.heard.tell() is .Some(t) { d.tells.push(move t) }
+}
+
+/// The number of the request that waits.
+fn Desk.request(mut d: Desk) -> u64 {
+    let id: u64 = 0
+    let todo = std.mem.take(mut d.todo)
+    for x in move todo { if id == 0 && x is .Fetch { id: n, .. } { id = n } else { d.todo.push(move x) } }
+    assert id != 0
+    id
+}
+
+/// The command that is to run.
+fn Desk.command(mut d: Desk) -> (u64, str) {
+    let found: Option<(u64, str)> = .None
+    let todo = std.mem.take(mut d.todo)
+    for x in move todo { if found is .None && x is .Run { id, command, .. } { found = .Some((id, command.clone())) } else { d.todo.push(move x) } }
+    found ?? (0, "")
+}
+
+const START: str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
+const END: str = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"STOP\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+
+/// The model answers the request that waits: with a text, or with calls (name, input).
+fn Desk.reply(mut d: Desk, text: str, calls: [(str, str)]) needs { Disk } {
+    let id = d.request()
+    d.reply_to(id, text, calls)
+}
+
+fn Desk.reply_to(mut d: Desk, id: u64, text: str, calls: [(str, str)]) needs { Disk } {
+    let out = START.clone()
+    let n: u64 = 0
+    if !text.is_empty() {
+        out.push("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+        n = 1
+    }
+    for (name, input) in calls {
+        out.push("data: {\"type\":\"content_block_start\",\"index\":$n,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c$n\",\"name\":\"$name\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":$n,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(input)}}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":$n}\n\n")
+        n += 1
+    }
+    out.push(END.replace("STOP", if calls.is_empty() { "end_turn" } else { "tool_use" }))
+    d.now += 1
+    d.hub.piece(id, out, d.now)
+    d.hub.ended(id, .None, d.now)
+    d.see()
+}
+
+fn Desk.exits(mut d: Desk, id: u64, says: str, code: i64) needs { Disk } {
+    d.now += 1
+    if !says.is_empty() { d.hub.output(id, says, d.now) }
+    d.hub.finished(id, code, d.now)
+    d.see()
+}
+
+/// What the user saw since the last time: messages, texts, calls and how turns ended.
+fn Desk.shown(mut d: Desk) -> str {
+    let out: Vec<str> = []
+    for t in std.mem.take(mut d.tells) {
+        match t {
+            .Event(.Said { text, .. }) => out.push("> $text"),
+            .Event(.Text(t)) => out.push(t.clone()),
+            .Event(.Started { title, .. }) => out.push("[$title]"),
+            .Event(.Output { text, .. }) => out.push(text.trim().clone()),
+            .Event(.Finished { error, .. }) => if !error.is_empty() { out.push("! $error") },
+            .Event(.Done { error, .. }) => out.push(if error.is_empty() { "." } else { error.clone() }),
+            .Event(.Note(t)) => out.push("($t)"),
+            .Event(.Cleared) => out.push("cleared"),
+            .Answer(t) => out.push("? $t"),
+            .Unsaid { texts, .. } => out.push("< ${harness.text.join(texts, "|")}"),
+            _ => {}
+        }
+    }
+    harness.text.join(out, " ")
+}
+
+/// What the model got to hear last.
+fn Desk.last(d: Desk, session: u64) -> str {
+    let log = d.hub.sessions[session].agent.log
+    match log[log.len() - 1] { .User(parts) => harness.text.join(parts, "|"), .Tools(all) => harness.text.join([a.text.clone() for a in all], "|"), .Assistant(r) => r.text() }
+}
+
+test "a session is saved as it goes, and comes back; its past can be gone back to" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let d = desk()
+        d.ask(.Say("one"))
+        d.reply("1", [])
+        d.ask(.Say("two"))
+        d.reply("looking", [("sh", "{\"command\":\"ls\"}")])
+        let (id, command) = d.command()
+        assert command == "ls"
+        d.exits(id, "a b", 0)
+        d.reply("2", [])
+        assert d.shown() == "> one 1 . > two looking [$$ ls] a b 2 ."
+
+        // Another hub finds it.
+        let e = desk()
+        e.ask(.Sessions)
+        let which: Option<harness.proto.Which> = .None
+        for t in std.mem.take(mut e.tells) { if t is .Sessions(all) { which = .Some(all[0].which.clone()); assert all.len() == 1 && all[0].title == "one" && all[0].cwd == HOME } }
+        e.ask(.Attach(which ?? .Running(0)))
+        assert e.shown() == "> one 1 . > two looking [$$ ls] a b 2 ."
+
+        // Back to before the second message, and on from there.
+        e.ask(.Points)
+        assert e.tells[e.tells.len() - 1] == .Points([harness.proto.Point { at: 0, text: "one" }, harness.proto.Point { at: 1, text: "two" }])
+        e.ask(.Rewind(1))
+        assert e.shown() == "cleared > one 1 . < two"
+        e.ask(.Say("three"))
+        e.reply("3", [])
+        e.ask(.Points)
+        assert e.tells[e.tells.len() - 1] == .Points([harness.proto.Point { at: 0, text: "one" }, harness.proto.Point { at: 1, text: "three" }])
+        let _ = e.shown()
+
+        // A copy goes its own way; what it began with is in the other file.
+        e.ask(.Fork)
+        assert e.shown().ends_with("(forked; /resume 2 gets back)")
+        e.ask(.Say("four"))
+        e.reply("4", [])
+        e.ask(.Points)
+        assert e.tells[e.tells.len() - 1] is .Points(p) && p.len() == 3
+        e.ask(.Rewind(1))
+        assert e.shown() == "> four 4 . cleared > one 1 . < three"
+        e.ask(.Say("five"))
+        e.reply("5", [])
+        assert e.shown() == "> five 5 ."
+
+        // The first hub does not know of any of that: it must not write into the file any more.
+        d.ask(.Say("mine"))
+        assert d.hub.sessions[0].kept.broken.len() > 0
+    }
+}
+
+test "a command that takes too long goes on, and its end is told" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let d = desk()
+        d.ask(.Say("serve"))
+        d.reply("", [("sh", "{\"command\":\"serve\",\"background\":true}")])
+        let (id, _) = d.command()
+        d.hub.output(id, "ready", d.now)
+        d.now += 2 * SECOND
+        assert d.hub.deadline() <= d.now
+        d.hub.tick(d.now)
+        d.see()
+        assert d.last(0) == "ready\n[still running after 1 s; it goes on in the background as number $id, its output in /scratch/1-$id-${SECOND + 2}.txt]"
+        d.reply("up", [])
+        let _ = d.shown()
+        d.exits(id, " bye", 3)
+        // Nobody said anything, and yet a turn begins.
+        assert d.last(0) == "Background command $id ended (exit code: 3, all of its output: /scratch/1-$id-${SECOND + 2}.txt): $$ serve\n bye"
+        assert std.sys.Fs.read_text("/scratch/1-$id-${SECOND + 2}.txt")? == "ready bye"
+        d.reply("it stopped", [])
+    }
+}
+
+test "agents work for a call, and report" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let d = desk()
+        d.ask(.Say("go"))
+        d.reply("", [("agent", "{\"task\":\"look\"}"), ("agent", "{\"task\":\"see\",\"fork\":true}")])
+        assert d.hub.sessions.len() == 3
+        assert d.last(1).starts_with("look|Nobody can answer") && d.last(2).starts_with("You are that copy, made for this task alone: see|")
+        d.reply("", [("agent", "{\"task\":\"x\"}"), ("sh", "{\"command\":\"ls\"}")])
+        let (id, _) = d.command()
+        d.exits(id, "", 1)
+        assert d.shown() == "> go [agent: look] [agent: see] agent: x $$ ls an agent has none of its own: do it yourself [exit code: 1]"
+        d.reply("seen", [])
+        d.reply("found", [])
+        assert d.hub.sessions.len() == 1 && d.last(0) == "found|seen"
+        // Theirs is counted, too.
+        assert d.hub.sessions[0].agent.turn.input == 4 * 3
+        // And they end with the turn.
+        d.reply("", [("agent", "{\"task\":\"look\"}")])
+        d.ask(.Cancel)
+        assert d.hub.sessions.len() == 1 && !d.hub.sessions[0].is_busy()
+    }
+}
+
+test "over a line only what is new is said" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let d = line_desk()
+        let line = d.hub.sessions[0].line.id
+        assert d.todo[d.todo.len() - 1] is .Open { id, .. } && id == line
+        for m in ["{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6\"}}", "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\"}}", "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"1\"}", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"1\"}]}}", "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}"] { d.hub.piece(line, m, d.now) }
+        d.see()
+        assert !d.hub.sessions[0].is_busy() && d.hub.sessions[0].line.knows == "r1"
+        d.ask(.Say("two"))
+        assert d.todo[d.todo.len() - 1] is .Say { id, text } && id == line && std.text.from_utf8_lossy(text).starts_with("{\"type\":\"response.create\",\"previous_response_id\":\"r1\",")
+        // It has forgotten: all of it, over another.
+        d.hub.piece(line, "{\"type\":\"error\",\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"x\"}}", d.now)
+        d.see()
+        let other = d.hub.sessions[0].line.id
+        assert other != line && d.todo[d.todo.len() - 1] is .Open { id, .. } && id == other
+        // That one cannot be had: a plain request.
+        d.hub.ended(other, .Some(harness.llm.Error { message: "no", transient: true }), d.now)
+        d.see()
+        assert d.hub.sessions[0].line.id == 0 && d.todo[d.todo.len() - 1] is .Fetch { .. }
+    }
+}
+
+/// Somebody said something to a model that answers over a line.
+priv fn line_desk() -> Desk needs { Disk } {
+    let d = desk()
+    let a = d.hub.sessions[0].agent.fork("")
+    a.provider = harness.llm.Provider.new(.OpenAi, "openai", harness.llm.home(.OpenAi).base, "k")
+    a.prompt.model = "gpt-6"
+    d.hub.sessions[0].agent = a.fork("")
+    d.ask(.Say("one"))
+    d
+}
+
+/// Time passes, but for a moment, until the line would be dead; then that, too.
+fn Desk.silence(mut d: Desk, all: bool) needs { Disk } {
+    d.now += SILENCE - (if all { 0 } else { 1 })
+    if d.now >= d.hub.deadline() { d.hub.tick(d.now) }
+    d.see()
+}
+
+test "a line that dies in the middle of a reply is noticed" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let begun = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6\"}}"
+        // Before it said anything: the same is asked in another way.
+        let d = line_desk()
+        let line = d.hub.sessions[0].line.id
+        assert d.hub.deadline() == d.now + SILENCE
+        d.silence(true)
+        assert d.todo.any({ x => x is .Drop(id) && id == line }) && d.todo[d.todo.len() - 1] is .Fetch { .. }
+
+        // As long as it says something it lives. Then the agent tries again.
+        let e = line_desk()
+        let other = e.hub.sessions[0].line.id
+        for _ in 0..3 {
+            e.hub.piece(other, begun, e.now)
+            e.silence(false)
+            assert e.hub.sessions[0].fetch == other
+        }
+        e.now += 1
+        e.hub.tick(e.now)
+        e.see()
+        assert e.todo[e.todo.len() - 1] is .Drop(id) && id == other
+        assert e.hub.sessions[0].agent.state is .Waiting(0) && e.hub.sessions[0].line.id == 0
+        // What still comes of it is nobody's.
+        e.hub.piece(other, begun, e.now)
+        e.see()
+        assert e.hub.sessions[0].agent.state is .Waiting(0)
+    }
+}

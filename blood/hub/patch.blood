@@ -1,0 +1,279 @@
+/// The tool that changes files: exact text for other text.
+///
+/// The shell could do it, but for quoting: what a program's text means to a shell is what models
+/// get wrong. The text is looked for in the file as it is now, so nothing has to be read before or
+/// remembered: if somebody else changed it there, it is not found. All changes are made, or none.
+namespace harness.patch
+
+/// Bytes of the longest file it takes: more is no source.
+const LARGE: u64 = 16 << 20
+/// Bytes of a diff that are shown, and of a line of one.
+const SHOWN: u64 = 8 << 10
+const LINE: u64 = 500
+/// Unchanged lines shown on both sides of a change.
+const AROUND: u64 = 3
+
+@derive(harness.json.Read, std.Json, std.JsonSchema)
+pub struct Change {
+    /// Exact text that is there once. Empty: create the file.
+    pub old: str
+    pub new: str
+    /// Replace every one.
+    pub all: Option<bool> = Option.None
+}
+
+/// Why nothing was changed.
+pub struct Refused { pub why: str }
+
+/// Makes the changes. What the model hears of it, and what the user sees.
+pub fn edit(path: str, changes: [Change]) -> (str, str) needs { std.sys.Fs } fails { Refused } {
+    let creates = changes.len() == 1 && changes[0].old.is_empty()
+    let there = open(path, creates)?
+    let text = there ?? ""
+    let flat = flat(text)
+    let found = find(flat, changes)?
+    let out = made(text, found)
+    try {
+        if there is .Some(_) { std.sys.Fs.write(std.sys.Fs.resolve(path)?, out)? } else {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+            let f = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.write_all(f, out)?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "could not write it: ${kind.message()}" } };
+    (if there is .None { "created" } else if found.len() == 1 { "done" } else { "done in ${found.len()} places" }, diff(flat, found))
+}
+
+/// What is in it; `.None`: it is to be created.
+priv fn open(path: str, creates: bool) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let why = ""
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        let s = std.sys.Fs.stat(real)?
+        why = if !(s.kind is .File) { "it is no file" } else if s.len > LARGE { "it is too large, so use the shell" } else { return .Some(std.sys.Fs.read_text(real)?) }
+    } catch {
+        std.Malformed { .. } => why = "it is not UTF-8: change it with the shell",
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound && creates { return .None }
+            why = if kind is .NotFound { "there is no such file: $path" } else { "could not open it to change it: ${kind.message()}" }
+        }
+    }
+    fail Refused { why }
+}
+
+/// Text to go in for what is in a range of the `flat` text.
+struct Found { from: u64, to: u64, new: str }
+
+/// Where in `text` the changes are to be made, in that order.
+fn find(text: str, changes: [Change]) -> Vec<Found> fails { Refused } {
+    let found: Vec<Found> = []
+    for i in 0..changes.len() {
+        try { place(text, changes[i], mut found)? } catch { Refused { why } => fail Refused { why: if changes.len() == 1 { why } else { "edit ${i + 1}, so none was made: $why" } } }
+    }
+    found.sort_by({ a, b => a.from.cmp(b.from) })
+    for i in 1..std.num.max(found.len(), 1) {
+        if found[i - 1].to > found[i].from { fail Refused { why: "none was made: two are for the same text in line ${line(text, found[i].from)}, so make them one" } }
+    }
+    if found.is_empty() { fail Refused { why: "there are no edits" } }
+    found
+}
+
+/// Adds where `change` is to be made.
+priv fn place(text: str, change: Change, mut found: Vec<Found>) fails { Refused } {
+    // Lines it names.
+    let most: u64 = 9
+    let old = flat(change.old)
+    let new = flat(change.new)
+    let every = change.all ?? false
+    if old.is_empty() {
+        if !text.is_empty() { fail Refused { why: "the file is there already: old has to be what to replace" } }
+        found.push(Found { from: 0, to: 0, new })
+        return
+    }
+    if old == new { fail Refused { why: "old and new are the same" } }
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    while lines.len() < most && harness.text.find(text[from..], old) is .Some(i) {
+        let at = from + i
+        found.push(Found { from: at, to: at + old.len(), new: new.clone() })
+        if every { from = at + old.len() } else {
+            // (Where one is meant they may overlap: then it is not clear which.)
+            lines.push("${line(text, at)}")
+            from = harness.text.next(text, at)
+        }
+    }
+    if from == 0 { fail Refused { why: closest(text, old) } }
+    if lines.len() > 1 { fail Refused { why: "old is there more than once, in lines ${harness.text.join(lines, ", ")}: add what is around the one you mean, or set all" } }
+}
+
+/// `text` with `\n` for line endings.
+priv fn flat(text: str) -> str { if harness.text.has(text, "\r\n") { text.replace("\r\n", "\n") } else { text.clone() } }
+
+priv fn line(text: str, at: u64) -> u64 { 1 + count(text[..at], '\n') }
+
+priv fn count(text: str, c: u8) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = text
+    for x in b { if x == c { n += 1 } }
+    n
+}
+
+/// `text` with the changes made: with the line endings it has, and what was not to change as it was.
+fn made(text: str, changes: Vec<Found>) -> Vec<u8> {
+    let b: [u8] = text
+    let first = std.bytes.find_byte(b, 0, b.len(), '\n')
+    let returns = first > 0 && first < b.len() && b[first - 1] == '\r'
+    let any = harness.text.has(text, "\r\n")
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    // The place in `text`, and the same in the flat one.
+    let (at, flat): (u64, u64) = (0, 0)
+    let done: u64 = 0
+    for c in changes {
+        for (to, is_start) in [(c.from, true), (c.to, false)] {
+            if !any { at = to } else {
+                while flat < to {
+                    if b[at] != '\r' || at + 1 == b.len() || b[at + 1] != '\n' { flat += 1 }
+                    at += 1
+                }
+                // (Between the two of a line's end is before them.)
+                if at > 0 && at < b.len() && b[at] == '\n' && b[at - 1] == '\r' { at -= 1 }
+            }
+            if is_start { out.push_bytes(b[done..at]) }
+        }
+        done = at
+        if returns { out.push_str(c.new.replace("\n", "\r\n")) } else { out.push_str(c.new) }
+    }
+    out.push_bytes(b[done..])
+    out.into_vec()
+}
+
+/// How many bytes two texts have in common at the start, and then at the end.
+priv fn common(a: str, b: str) -> (u64, u64) {
+    let x: [u8] = a
+    let y: [u8] = b
+    let most = std.num.min(x.len(), y.len())
+    let start: u64 = 0
+    while start < most && x[start] == y[start] { start += 1 }
+    let end: u64 = 0
+    while end < most - start && x[x.len() - 1 - end] == y[y.len() - 1 - end] { end += 1 };
+    (start, end)
+}
+
+/// The lines of `text`, up to `most`, without what ends them.
+priv fn lines(text: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() && out.len() < most {
+        let end = std.text.find_byte_in(text, from, text.len(), '\n')
+        out.push(text[from..end].clone())
+        from = end + 1
+    }
+    out
+}
+
+/// What to say when `old` is not there: what is there in its place.
+priv fn closest(text: str, old: str) -> str {
+    let want = lines(old, 40)
+    let have = lines(text, std.u64.MAX)
+    // As much of them as has to be the same: half.
+    let most: u64 = 0
+    for l in want { most += l.trim().len() }
+    let best: Option<u64> = .None
+    for from in 0..have.len() {
+        let score: u64 = 0
+        for i in 0..std.num.min(want.len(), have.len() - from) {
+            let (a, b) = (want[i].trim(), have[from + i].trim())
+            let (start, end) = common(a, b)
+            // (Less by what one is longer.)
+            score += (2 * (start + end)).saturating_sub(std.num.max(a.len(), b.len()) - std.num.min(a.len(), b.len()))
+        }
+        if score > most {
+            best = .Some(from)
+            most = score
+        }
+    }
+    let .Some(at) = best else { return "old is not there, nor anything like it: look at the file again" }
+    // From the first line that is not the same.
+    let same: u64 = 0
+    while same < want.len() && at + same < have.len() && want[same] == have[at + same] { same += 1 }
+    let from = std.num.min(at + same, have.len() - 1)
+    let out = "old is not there. What comes closest, from line ${from + 1}:"
+    for i in from..std.num.min(have.len(), from + std.num.min(want.len(), 6)) { out.push("\n${short(have[i])}") }
+    out
+}
+
+priv fn short(line: str) -> str { line[..line.floor_char_boundary(std.num.min(line.len(), LINE))].clone() }
+
+/// Where the line starts that `at` is in, and where it ends, with what ends it.
+priv fn begins(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+priv fn ends(text: str, at: u64) -> u64 { std.num.min(std.text.find_byte_in(text, at, text.len(), '\n') + 1, text.len()) }
+
+/// The changes as a unified diff, as much of it as is worth showing.
+fn diff(text: str, changes: Vec<Found>) -> str {
+    let out = ""
+    // What of `text` is told, and the next line's number, before and after.
+    let (done, minus, plus): (u64, u64, u64) = (0, 1, 1)
+    let i: u64 = 0
+    while i < changes.len() {
+        // The lines it is in, and what else changes in those.
+        let from = begins(text, changes[i].from)
+        let at = from
+        let to = from
+        let new = ""
+        while i < changes.len() && (to == from || changes[i].from < to) {
+            new.push(text[at..changes[i].from])
+            new.push(changes[i].new)
+            at = changes[i].to
+            to = ends(text, at)
+            i += 1
+            if at == to { break }
+        }
+        new.push(text[at..to])
+
+        // Less the lines that are the same at their start and end.
+        let old = text[from..to].clone()
+        if old == new { continue }
+        let (same, tail) = common(old, new)
+        let head = begins(old, same)
+        let (a, b) = (old.len() - tail, new.len() - tail)
+        if begins(old, a) != a || begins(new, b) != b {
+            let more = ends(old, a) - a
+            a += more
+            b += more
+        }
+        let (gone, come) = (lines(old[head..a], std.u64.MAX), lines(new[head..b], std.u64.MAX))
+        let (start, end) = (from + head, from + a)
+
+        let next = if i < changes.len() { begins(text, changes[i].from) } else { text.len() }
+        let (before, after) = (start, end)
+        for _ in 0..AROUND {
+            if before > done { before = std.num.max(begins(text, before - 1), done) }
+            if after < next { after = ends(text, after) }
+        }
+        let passed = lines(text[done..before], std.u64.MAX).len()
+        minus += passed
+        plus += passed
+        done = after
+        let (ahead, behind) = (lines(text[before..start], std.u64.MAX), lines(text[end..after], std.u64.MAX))
+        let around = ahead.len() + behind.len()
+        let (less, more) = (around + gone.len(), around + come.len())
+        // (Before the first line, if there is none.)
+        out.push("@@ -${minus - (if less == 0 { 1 } else { 0 })},$less +${plus - (if more == 0 { 1 } else { 0 })},$more @@\n")
+        for (mark, all) in [(" ", ahead), ("-", gone), ("+", come), (" ", behind)] {
+            for l in all {
+                if out.len() > SHOWN {
+                    out.push("…\n")
+                    return out
+                }
+                out.push("$mark${short(l)}\n")
+            }
+        }
+        minus += less
+        plus += more
+    }
+    out
+}

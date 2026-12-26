@@ -6,26 +6,28 @@ fn number(mut t: std.Tape) -> u64 { [0u64, 1, 127, 128, 16_384, std.u64.MAX, std
 fn used(mut t: std.Tape) -> harness.llm.Usage {
     harness.llm.Usage { input: number(mut t), cached: number(mut t), written: number(mut t), output: number(mut t), cost: number(mut t), priced: t.pick(2) == 0 }
 }
+fn a_which(mut t: std.Tape) -> Which { if t.pick(2) == 0 { .Running(number(mut t)) } else { .Saved(word(mut t)) } }
 fn to(mut t: std.Tape) -> Change { if t.pick(2) == 0 { .Model(word(mut t)) } else { .Effort(word(mut t)) } }
 
 fn an_ask(mut t: std.Tape) -> Ask {
-    match t.pick(13) {
+    match t.pick(16) {
         0 => .Open(Open { version: number(mut t), cwd: word(mut t), env: words(mut t) }),
-        1 => .Attach(number(mut t)), 2 => .Say(word(mut t)), 3 => .Unsay, 4 => .Cancel, 5 => .Clear, 6 => .Compact(word(mut t)),
-        7 => .Change { to: to(mut t), sure: t.pick(2) == 0 }, 8 => .Discover, 9 => .Sessions, 10 => .Usage, 11 => .Warm, _ => .Quit,
+        1 => .Attach(a_which(mut t)), 2 => .Say(word(mut t)), 3 => .Unsay, 4 => .Cancel, 5 => .Clear, 6 => .Compact(word(mut t)),
+        7 => .Change { to: to(mut t), sure: t.pick(2) == 0 }, 8 => .Discover, 9 => .Sessions, 10 => .Usage, 11 => .Warm, 12 => .Fork, 13 => .Points, 14 => .Rewind(number(mut t)), _ => .Quit,
     }
 }
 
 fn a_tell(mut t: std.Tape) -> Tell {
-    match t.pick(23) {
+    match t.pick(25) {
         0 => .Opened { session: number(mut t), viewer: number(mut t), background: t.pick(2) == 0, left: number(mut t) },
         1 => .Model(Model { name: word(mut t), efforts: words(mut t), effort: word(mut t) }),
         2 => .Answer(word(mut t)),
         3 => .Sure { to: to(mut t), cached: number(mut t), cost: number(mut t) },
         4 => .Offers { models: [Offer { id: word(mut t), name: word(mut t) } for _ in 0..t.pick(3)], errors: words(mut t) },
-        5 => .Sessions([Info { session: number(mut t), cwd: word(mut t), title: word(mut t), busy: t.pick(2) == 0, viewers: number(mut t) } for _ in 0..t.pick(3)]),
+        5 => .Sessions([Info { which: a_which(mut t), ago: number(mut t), cwd: word(mut t), title: word(mut t), busy: t.pick(2) == 0, viewers: number(mut t) } for _ in 0..t.pick(3)]),
         6 => .Unsaid { kept: number(mut t), texts: words(mut t) },
         7 => .Usage { context: number(mut t), usage: used(mut t) },
+        23 => .Event(.Note(word(mut t))), 24 => .Points([Point { at: number(mut t), text: word(mut t) } for _ in 0..t.pick(3)]),
         8 => .Event(.Said { by: number(mut t), text: word(mut t) }),
         9 => .Event(.Text(word(mut t))), 10 => .Event(.Thinking(word(mut t))), 11 => .Event(.Calling(word(mut t))),
         12 => .Event(.Started { nth: number(mut t), title: word(mut t) }),
@@ -60,7 +62,7 @@ test "what is said on one side is heard on the other, however it is cut" {
             while front.tell() is .Some(x) { told.push(x.clone()) }
             at = to
         }
-        asked == asks && told == tells && !hub.bad && !front.bad && hub.data.is_empty() && front.data.is_empty()
+        asked == asks && told == tells && !hub.is_bad() && !front.is_bad() && hub.in.is_empty() && front.in.is_empty()
     }
 }
 

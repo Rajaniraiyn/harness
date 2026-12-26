@@ -1,0 +1,31 @@
+namespace harness.models
+
+test "what is known of a model, by its vendor's id or as others write it" {
+    let own = "https://api.anthropic.com"
+    let opus = facts(own, "claude-opus-5-6")
+    assert opus.window == 1_000_000 && opus.output == 128_000 && opus.levels() == ["low", "medium", "high", "xhigh", "max"]
+    let .Some(p) = opus.price else { fail std.NotFound {} }
+    assert p.rates == Rates { input: 4000, cached: 200, written: 5000, output: 20_000 } && p.of(harness.llm.Usage { input: 10, cached: 5, written: 2, output: 1 }) == 43_000
+    // Elsewhere it is the same model, at a price nobody knows.
+    let there = facts("https://proxy.example", "anthropic/claude-opus-5.6-20260105")
+    assert there.window == opus.window && there.levels() == opus.levels() && there.price is .None
+    // Long prompts cost more.
+    let .Some(gpt) = facts("https://api.openai.com/v1", "gpt-6.2-sol").price else { fail std.NotFound {} }
+    let (short, long) = (gpt.of(harness.llm.Usage { input: gpt.over }), gpt.of(harness.llm.Usage { input: gpt.over + 1 }))
+    assert short == gpt.over * 2000 && long == (gpt.over + 1) * 4000
+    assert facts(own, "gpt-6.2-solo") == Facts {} && facts(own, "") == Facts {}
+}
+
+test "every row is found again as it was written" {
+    let n: u64 = 0
+    for row in ROWS.lines() {
+        let words: Vec<str> = [w.clone() for w in row.split(" ")]
+        if words.len() < 5 { continue }
+        n += 1
+        let base = "https://none"
+        for (url, name) in HOSTS { if name == words[1] { base = "https://$url/v1" } }
+        let f = facts(base, words[0])
+        assert f.window == words[2].parse_u64()? && f.output == words[3].parse_u64()? && (words.len() > 5) == (f.price is .Some(_))
+    }
+    assert n > 300
+}

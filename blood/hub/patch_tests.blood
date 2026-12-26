@@ -1,0 +1,53 @@
+namespace harness.patch
+
+priv fn one(old: str, new: str) -> Vec<Change> { [Change { old: old.clone(), new: new.clone() }] }
+
+priv fn told(text: str, changes: Vec<Change>) -> str needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let _ = try std.sys.Fs.write("/f", bytes.into_vec())
+    try {
+        let (said, diff) = edit("/f", changes)?
+        "$said\n$diff${std.sys.Fs.read_text("/f") ?? "?"}"
+    } catch { Refused { why } => why }
+}
+
+test "exact text is replaced, or it says why not" (seed: u64) {
+    provide { std.sys.MemFs } {
+        assert told("a\nb\nc\n", one("b\n", "x\ny\n")) == "done\n@@ -1,3 +1,4 @@\n a\n-b\n+x\n+y\n c\na\nx\ny\nc\n"
+        // The line endings it has stay.
+        assert told("a\r\nb\r\nc", one("a\nb", "a\nB\n")) == "done\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n+\n c\na\r\nB\r\n\r\nc"
+        assert told("aa a", one("a", "b")) == "old is there more than once, in lines 1, 1, 1: add what is around the one you mean, or set all"
+        assert told("aa a", [Change { old: "a", new: "b", all: .Some(true) }]) == "done in 3 places\n@@ -1,1 +1,1 @@\n-aa a\n+bb b\nbb b"
+        assert told("one\nlet two = 2\nthree\n", one("let two = 3\nthree", "x")) == "old is not there. What comes closest, from line 2:\nlet two = 2\nthree"
+        assert told("one\n", one("qqqqqqqq", "x")) == "old is not there, nor anything like it: look at the file again"
+        assert told("a\n", one("a", "a")) == "old and new are the same" && told("a\n", []) == "there are no edits"
+        assert told("a\n", one("", "x")) == "the file is there already: old has to be what to replace"
+        assert told("abc", [Change { old: "ab", new: "1" }, Change { old: "bc", new: "2" }]).starts_with("none was made: two are for the same text in line 1")
+        assert told("a\nb\n", [Change { old: "a", new: "1" }, Change { old: "z", new: "2" }]).starts_with("edit 2, so none was made: old is not there")
+        assert edit("/d/new", one("", "x\n"))? == ("created", "@@ -0,0 +1,1 @@\n+x\n") && std.sys.Fs.read_text("/d/new")? == "x\n"
+        assert (try edit("/none", one("a", "b"))) is .Err(e) && e.why == "there is no such file: /none"
+    }
+}
+
+/// Text of few characters, so that there is much to confuse.
+priv fn some(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most) { out.push(["a", "b", "\n", "\r\n", "é"][t.pick(5)]) }
+    out
+}
+
+test "what is made is what replacing by hand makes" {
+    verify.property(trials: 4000, name: "made") { mut t =>
+        let (text, old, new) = (some(mut t, 30), some(mut t, 4), some(mut t, 4))
+        let flat = text.replace("\r\n", "\n")
+        let o = old.replace("\r\n", "\n")
+        let n = new.replace("\r\n", "\n")
+        let found: Result<Vec<Found>, Refused> = try find(flat, [Change { old, new, all: .Some(true) }])
+        if found is .Ok(f) {
+            let out = std.text.from_utf8_lossy(made(text, f))
+            let _ = diff(flat, f)
+            o.is_empty() || out.replace("\r\n", "\n") == flat.replace(o, n)
+        } else { o.is_empty() || !harness.text.has(flat, o) || o == n }
+    }
+}

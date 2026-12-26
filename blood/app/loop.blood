@@ -8,7 +8,7 @@ const GOODBYE: u64 = 2 * SECOND
 /// Bytes sent at once.
 const PIECE: u64 = 65_536
 
-pub bundle Hands = { harness.os.Events, harness.os.Http, harness.os.Programs }
+pub bundle Hands = { harness.os.Events, harness.os.Http, harness.os.Socket, harness.os.Programs }
 
 // ── the way to a hub ────────────────────────────────────────────────────────
 
@@ -26,14 +26,14 @@ pub struct Way {
     broken: bool = false
 }
 
-pub fn Way.new(far: Option<u64>, system: str, now: u64) -> Way {
-    let own = harness.server.Server.new(false, system, now)
+pub fn Way.new(far: Option<u64>, move machine: harness.os.Machine, now: u64) -> Way needs { harness.hub.Disk } {
+    let own = harness.server.Server.new(false, move machine, now)
     let conn = if far is .None { own.hub.connect(now) } else { 0 }
     Way { far, own: move own, conn }
 }
 
 /// Moves what there is.
-priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.disk.Disk } {
+priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.hub.Disk } {
     if w.far is .Some(conn) {
         if !w.sending && !w.asks.is_empty() {
             w.sending = true
@@ -45,7 +45,7 @@ priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.d
         w.own.hub.receive(w.conn, w.asks, now)
         w.asks.clear()
     }
-    w.own.work(now)
+    w.own.work()
     for c in mut w.own.hub.io.conns {
         if w.tells.is_empty() { std.mem.swap(mut w.tells, mut c.out) }
         if c.closing { w.broken = true }
@@ -53,7 +53,7 @@ priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.d
 }
 
 /// An event, if it is of the hub; else it is given back.
-priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> needs { harness.os.Link } {
+priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> needs { harness.os.Link, harness.hub.Disk } {
     if w.far is .None { return w.own.heard(move event, now) }
     match move event {
         .Said { conn, bytes } => {
@@ -67,15 +67,15 @@ priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<
     .None
 }
 
-priv fn Way.tick(mut w: Way, now: u64) needs { harness.os.Programs } { if w.far is .None { w.own.tick(now) } }
+priv fn Way.tick(mut w: Way, now: u64) needs { harness.hub.Disk } { if w.far is .None && now >= w.own.hub.deadline() { w.own.hub.tick(now) } }
 
-priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.deadline() } else { harness.hub.NEVER } }
+priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.hub.deadline() } else { harness.hub.NEVER } }
 
 /// Everything asked for is on its way.
 priv fn Way.is_said(w: Way) -> bool { w.asks.is_empty() && !w.sending }
 
 /// Ends the session, or leaves it to the hub.
-priv fn Way.leave(mut w: Way, stop: bool) needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
+priv fn Way.leave(mut w: Way, stop: bool) needs { Hands, harness.os.Link, harness.hub.Disk } {
     if stop { harness.proto.send([.Quit], mut w.asks) }
     let end = std.sys.Clock.now() + GOODBYE
     loop {
@@ -92,7 +92,7 @@ priv fn Way.leave(mut w: Way, stop: bool) needs { Hands, harness.os.Link, harnes
 
 /// `keep`: called with what was typed so far, for the next time.
 pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }) -> u8
-    needs { Hands, harness.os.Link, harness.os.Console, harness.disk.Disk, std.sys.Clock } {
+    needs { Hands, harness.os.Link, harness.os.Console, harness.hub.Disk } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let started = false
     loop {
@@ -152,7 +152,7 @@ priv fn show(mut f: harness.front.Front) -> bool needs { harness.os.Console } {
 // ── a pipe ──────────────────────────────────────────────────────────────────
 
 pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
-    needs { Hands, harness.os.Link, harness.os.Console, harness.disk.Disk, std.sys.Clock } {
+    needs { Hands, harness.os.Link, harness.os.Console, harness.hub.Disk } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let p = harness.piped.Piped.new()
     p.start(first)
@@ -196,14 +196,14 @@ pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
 /// The connections by the number they have here and in the hub, and whether one is being sent to.
 struct Seat { conn: u64, id: u64, sending: bool = false }
 
-/// Until nobody has needed it for a while. `retire`: nobody new gets in from now on; `false` if
-/// somebody just did.
-pub fn serve(mut s: harness.server.Server, retire: || -> bool from { retire })
-    needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
+/// Until nobody has needed it for a while. (Who comes from then on finds the way closed, and starts
+/// another.)
+pub fn serve(mut s: harness.server.Server)
+    needs { Hands, harness.os.Link, harness.hub.Disk } {
     let seats: Vec<Seat> = []
     loop {
         let now = std.sys.Clock.now()
-        s.work(now)
+        s.work()
         let over: Vec<u64> = []
         for c in mut s.hub.io.conns {
             let .Some(i) = seats.find_index { x => x.id == c.id } else { continue }
@@ -219,11 +219,11 @@ pub fn serve(mut s: harness.server.Server, retire: || -> bool from { retire })
             harness.os.Link.close(conn)
             gone(mut s, mut seats, conn, now)
         }
-        if s.hub.is_over(now) && retire() { return }
+        if s.hub.is_over(now) { return }
 
-        let event = harness.os.Events.next(s.deadline())
+        let event = harness.os.Events.next(s.hub.deadline())
         let later = std.sys.Clock.now()
-        s.tick(later)
+        if later >= s.hub.deadline() { s.hub.tick(later) }
         while move event is .Some(e) {
             if s.heard(move e, later) is .Some(mine) {
                 match mine {
@@ -242,7 +242,7 @@ pub fn serve(mut s: harness.server.Server, retire: || -> bool from { retire })
     }
 }
 
-priv fn gone(mut s: harness.server.Server, mut seats: Vec<Seat>, conn: u64, now: u64) {
+priv fn gone(mut s: harness.server.Server, mut seats: Vec<Seat>, conn: u64, now: u64) needs { harness.hub.Disk } {
     let .Some(i) = seats.find_index { x => x.conn == conn } else { return }
     s.hub.gone(seats[i].id, now)
     let _ = seats.try_remove(i)

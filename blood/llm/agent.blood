@@ -3,24 +3,55 @@
 /// code follows the model.
 namespace harness.agent
 
-/// How often a request was sent again after a passing failure.
-pub type Retry = u64 where self <= 4
+/// How often a request was sent again after a passing failure: for two minutes, if the server does
+/// not say how long to wait.
+pub type Retry = u64 where self <= 8
 /// How long to wait before that, in milliseconds.
 pub type Wait = u64 where self <= 60_000
 
-pub const CANCELLED: str = "The user cancelled this."
+const NEVER: u64 = std.u64.MAX
 
-/// What the model is asked in order to `compact`.
-const COMPACT: str = r#"Pause the work and sum up this conversation. Your summary takes its place: you will go on with nothing but that, so write it for yourself. It needs:
-- what the user wants, in their own words where the wording matters, and which of it is done;
-- what was decided and why, and what the user corrected or ruled out;
-- what you learned that would take work to find again: files, names, commands, errors, numbers, exactly as they are;
-- where the work stands, and the next step.
+/// How often in a row a reply that ran into its output limit is continued.
+const MAX_LENGTHS: u64 = 3
+/// How often in a row the same calls may have the same answers before the model is told,
+const SAME: u64 = 5
+/// and before the turn ends.
+const MAX_SAME: u64 = 10
+/// Bytes left of an answer that was too long, at first and then.
+const ANSWERS: [u64; 2] = [8 * 1024, 1024]
+/// Bytes of the last of a conversation that stay when it is too long even to be summed up.
+const LAST: u64 = 16 * 1024
+
+// What the model reads that nobody else says.
+pub const CANCELLED: str = "The user cancelled this."
+/// Ahead of what became of a command in the background: its number follows.
+pub const ENDED: str = "Background command "
+const LOST: str = "The program ended before this was done."
+/// What it is asked in order to `compact`.
+const COMPACT: str = r#"Pause the work and sum up this conversation. Your summary takes its place: you will go on with nothing but that, so write it for yourself. If the conversation begins with an earlier summary, carry over everything in it that still matters. Use these headings, and say so where there is nothing:
+Goal: what the user wants, in their own words where the wording matters, and which of it is done.
+Rules: what the user corrected, ruled out or wants done a certain way.
+Decisions: what was decided, and why.
+Files: every file you changed or made, and how; others you will need.
+Findings: what would take work to find again: names, commands, errors, numbers, exactly as they are.
+Failed: what was tried and did not work.
+Next: where the work stands, and the next step.
 Leave out what no longer matters, and never repeat passwords or keys. Call no tools; answer with the summary alone."#
-/// Ahead of the summary.
+/// Ahead of the summary,
 const COMPACTED: str = "The conversation so far, summed up by you to make room:"
+/// and ahead of that, where the rest is.
+const KEPT: str = "All that was said is still in this file, a line of JSON for each message. Search there for what is missing here: "
 /// Behind it, in the middle of a turn.
 const GO_ON: str = "Go on with the work from there."
+/// Behind a reply the connection cut,
+const CUT: str = "The connection broke there; calls you were making were not run. Go on from where your text stops."
+/// and one that reached the output limit.
+const LENGTH: str = "Your reply ran into its output limit; calls you were making were not run. Go on from where your text stops, writing less at a time."
+const AGAIN: str = "You made the same calls several times now, and nothing changed. Try something else, or say what is in the way."
+const LEFT: str = "The conversation so far was too long to read. This is how it began:"
+
+/// Whether the loop itself says that in the user's place.
+pub fn is_note(text: str) -> bool { text.starts_with(ENDED) || text == CUT || text == LENGTH || text == AGAIN || text == GO_ON }
 
 @derive(Copy, Eq, Show)
 pub enum State {
@@ -63,12 +94,15 @@ pub enum Next {
 pub struct Agent {
     pub provider: harness.llm.Provider
     pub prompt: harness.llm.Prompt
-    /// The most tokens the model reads; 0: nobody knows. Before the conversation gets there it is
-    /// summed up.
+    /// The most tokens the model reads; 0: nobody knows.
     pub window: u64 = 0
+    /// The file that has all of the conversation, if there is one.
+    pub history: str = ""
     /// What the model gets to see. It is only ever added to, so that the provider's cache stays
     /// good, until a summary takes its place.
     pub log: Vec<harness.llm.Message> = []
+    /// How much of it whoever keeps the conversation has. (`kept`)
+    pub told: u64 = 0
     pub state: State = State.Idle
     /// The reply under way,
     pub draft: harness.llm.Draft
@@ -78,6 +112,11 @@ pub struct Agent {
     pub answers: Vec<Option<harness.llm.Answer>> = []
     /// Said during the turn, for the next request.
     pub said: Vec<str> = []
+    /// How many summaries took the place of a conversation; and where in the log the last turn began.
+    pub summaries: u64 = 0
+    pub began: u64 = NEVER
+    /// How many of the last replies ran into the output limit.
+    priv lengths: u64 = 0
     /// What the last turn took, and everything.
     pub turn: harness.llm.Usage = harness.llm.Usage {}
     pub total: harness.llm.Usage = harness.llm.Usage {}
@@ -88,6 +127,37 @@ pub struct Agent {
 pub fn Agent.new(move provider: harness.llm.Provider, move prompt: harness.llm.Prompt) -> Agent {
     let draft = harness.llm.Draft.new(provider)
     Agent { provider, prompt, draft }
+}
+
+/// A conversation that was had before. Calls nobody answered are answered now.
+pub fn Agent.resume(mut a: Agent, move log: Vec<harness.llm.Message>) requires !a.is_busy() {
+    a.told = log.len()
+    a.log = move log
+    a.began = NEVER
+    let open = if a.log.len() > 0 && a.log[a.log.len() - 1] is .Assistant(r) { r.calls() } else { 0 }
+    if open > 0 { a.log.push(.Tools([harness.llm.Answer { text: LOST, is_error: true } for _ in 0..open])) }
+}
+
+/// Another conversation that has come as far as this one, without the turn under way. `answer`: to
+/// the calls that still run here.
+pub fn Agent.fork(a: Agent, answer: str) -> Agent {
+    let other = Agent.new(a.provider.clone(), a.prompt.clone())
+    other.window = a.window
+    other.history = a.history.clone()
+    other.summaries = a.summaries
+    let end = a.log.len() - (if a.is_compacting() { 1 } else { 0 })
+    other.log = [a.log[i].clone() for i in 0..end]
+    if a.state is .Running { other.log.push(.Tools([x.clone() ?? harness.llm.Answer { text: answer.clone() } for x in a.answers])) }
+    other
+}
+
+/// The part of the log that is new or changed since the last time, for whoever keeps it. After a
+/// summary that is all of it. (The last entry may only ask for a summary.)
+pub fn Agent.fresh(mut a: Agent) -> (u64, u64) {
+    let end = a.log.len() - (if a.is_compacting() { 1 } else { 0 })
+    let from = std.num.min(a.told, end)
+    a.told = end;
+    (from, end)
 }
 
 pub fn Agent.is_busy(a: Agent) -> bool { !(a.state is .Idle) }
@@ -112,6 +182,8 @@ pub fn Agent.warm(a: Agent) -> Option<harness.llm.Request> {
 pub fn Agent.start(mut a: Agent, move parts: Vec<str>) -> Step requires !a.is_busy() {
     a.turn = harness.llm.Usage {}
     a.said = []
+    a.lengths = 0
+    a.began = a.log.len()
     a.go_on(move parts)
 }
 
@@ -124,6 +196,7 @@ pub fn Agent.steer(mut a: Agent, text: str) { if a.is_busy() { a.said.push(text.
 pub fn Agent.compact(mut a: Agent, focus: str) -> Step requires !a.is_busy() {
     a.turn = harness.llm.Usage {}
     a.said = []
+    a.lengths = 0
     a.sum_up(focus, .Stop)
 }
 
@@ -136,6 +209,10 @@ priv fn Agent.sum_up(mut a: Agent, focus: str, move next: Next) -> Step {
 /// Start over.
 pub fn Agent.clear(mut a: Agent) requires !a.is_busy() {
     a.log = []
+    a.told = 0
+    a.summaries = 0
+    a.began = NEVER
+    a.history = ""
     a.said = []
     a.turn = harness.llm.Usage {}
     a.total = harness.llm.Usage {}
@@ -149,29 +226,32 @@ priv fn Agent.go_on(mut a: Agent, move parts: Vec<str>) -> Step {
     a.send(0)
 }
 
-/// Whether the conversation, with `more`, takes most of what the model reads: the last reply says
-/// how much there was, the rest is guessed. (Without a reply since the last summary, another one
-/// would not help.)
-priv fn Agent.is_full(a: Agent, more: Vec<str>) -> bool {
-    if a.window == 0 { return false }
-    let new = size(more) + size(a.said)
+/// From how many tokens on the conversation is summed up. All of it is read again with every
+/// request, and read worse the longer it is, so that is well before the window ends where that is
+/// large, and before a longer prompt costs more.
+pub fn Agent.full(a: Agent) -> u64 {
+    let enough: u64 = 100_000
+    // (Where nobody knows, the server says when it is too much.)
+    let full = if a.window == 0 { enough } else { std.num.min(std.num.max(a.window / 4, enough), a.window / 5 * 4) }
+    match a.provider.facts(a.prompt.model).price { .Some(p) => std.num.min(full, p.over / 10 * 9), .None => full }
+}
+
+/// Whether the conversation, with `more`, is as long as it should get: the last reply says how much
+/// there was, the rest is guessed. (Without a reply since the last summary, another one would not
+/// help.)
+priv fn Agent.is_full(a: Agent, more: [str]) -> bool {
+    let new = harness.llm.size(more) + harness.llm.size(a.said)
     let i = a.log.len()
     while i > 0 {
         i -= 1
         match a.log[i] {
-            .User(parts) => new += size(parts),
+            .User(parts) => new += harness.llm.size(parts),
             .Tools(all) => for x in all { new += x.text.len() },
             // (Code has fewer bytes to a token than prose.)
-            .Assistant(r) => if r.usage.input > 0 { return r.usage.input + r.usage.output + new / 3 > a.window / 100 * 85 },
+            .Assistant(r) => if r.usage.input > 0 { return r.usage.input + r.usage.output + new / 3 > a.full() },
         }
     }
     false
-}
-
-priv fn size(parts: Vec<str>) -> u64 {
-    let n: u64 = 0
-    for p in parts { n += p.len() }
-    n
 }
 
 /// About how many tokens the conversation has: the input of the last request that said; just summed
@@ -183,7 +263,7 @@ pub fn Agent.context(a: Agent) -> u64 {
         i -= 1
         match a.log[i] {
             .Assistant(r) => if r.usage.input > 0 { return r.usage.input },
-            .User(parts) => guess += size(parts),
+            .User(parts) => guess += harness.llm.size(parts),
             .Tools(_) => {}
         }
     }
@@ -234,8 +314,11 @@ pub fn Agent.bytes(mut a: Agent, src: [u8], mut show: Vec<harness.llm.Delta>) ->
 /// The response is over, or failed at any point: no connection, an error status, a cut body.
 pub fn Agent.ended(mut a: Agent, move error: Option<harness.llm.Error>) -> Step {
     let .Calling(retries) = a.state else { return .Go }
+    // (Why it stops can be said before all is. Only its last event says that this was all.)
+    let is_whole = a.draft.is_done
+    if !is_whole { a.draft.reply.stop = .Unfinished }
     let reply = a.take_draft()
-    let failed: Option<harness.llm.Error> = if error is .Some(_) || !(reply.stop is .Unfinished) {
+    let failed: Option<harness.llm.Error> = if error is .Some(_) || is_whole {
         move error
     } else {
         .Some(harness.llm.Error { message: "the connection closed before the reply was complete", transient: true })
@@ -244,8 +327,10 @@ pub fn Agent.ended(mut a: Agent, move error: Option<harness.llm.Error>) -> Step 
     match failed {
         .None => a.replied(move reply),
         .Some(e) => {
-            // Once something was said, asking again would say it twice.
-            if e.transient && (a.is_compacting() || reply.blocks.len() == 0) && retries < 4 {
+            if e.too_long && (a.is_compacting() || reply.blocks.is_empty()) && a.too_long(Retry(retries)) is .Some(step) { return step }
+            if e.transient && retries < 8 {
+                // What was said is not said again: it goes on from there.
+                if !a.is_compacting() { a.interrupted(move reply) }
                 a.state = .Waiting(retries)
                 let ms = if e.wait_ms > 0 { e.wait_ms } else { 500 << retries }
                 return .Pause { ms: Wait(std.num.min(ms, 60_000)), why: e.message.clone() }
@@ -254,6 +339,93 @@ pub fn Agent.ended(mut a: Agent, move error: Option<harness.llm.Error>) -> Step 
             a.over(.Failed(e.message.clone()))
         }
     }
+}
+
+/// The model cannot read that much: ask with less. `.None`: there is no less. (`retries` goes on, or
+/// a server that cuts and refuses in turns would keep it busy for ever.)
+priv fn Agent.too_long(mut a: Agent, retries: Retry) -> Option<Step> {
+    // It reads less than it was thought to: less than this.
+    let known = a.last_tokens()
+    if known > 0 { a.window = if a.window == 0 { known } else { std.num.min(a.window, known) } }
+    if a.is_compacting() {
+        if a.compacting is .Some(.Stop) { return .None }
+        a.not_compacted()
+    } else {
+        for most in ANSWERS { if a.cut_answers(most) { return .Some(a.send(retries)) } }
+    }
+    if a.log.len() < 2 { return .None }
+    let left = a.left()
+    a.replace([move left]);
+    .Some(a.send(retries))
+}
+
+/// What the last reply that says so took, with all before it.
+priv fn Agent.last_tokens(a: Agent) -> u64 {
+    let i = a.log.len()
+    while i > 0 {
+        i -= 1
+        if a.log[i] is .Assistant(r) { if r.usage.input > 0 { return r.usage.input + r.usage.output } }
+    }
+    0
+}
+
+/// Cut the answers the model did not see yet to `most` bytes. (Those it did see are part of what
+/// its reasoning is bound to.) Whether that changed any.
+priv fn Agent.cut_answers(mut a: Agent, most: u64) -> bool {
+    let i = a.log.len()
+    let any = false
+    while i > 0 && !(a.log[i - 1] is .Assistant(_)) {
+        i -= 1
+        let .Tools(all) = a.log[i] else { continue }
+        // (With room for the line that says so.)
+        if !(all.any { x => x.text.len() > most + 100 }) { continue }
+        let cut: Vec<harness.llm.Answer> = []
+        for x in all { cut.push(harness.llm.Answer { text: harness.text.ends(x.text, most), is_error: x.is_error }) }
+        a.log[i] = .Tools(move cut)
+        a.told = std.num.min(a.told, i)
+        any = true
+    }
+    any
+}
+
+/// How the conversation began and the last of it, as text.
+priv fn Agent.left(a: Agent) -> str {
+    let last: Vec<str> = []
+    let sum: u64 = 0
+    let i = a.log.len()
+    while i > 1 {
+        i -= 1
+        let text = harness.text.ends(says(a.log[i]), ANSWERS[1])
+        sum += text.len()
+        if sum > LAST { break }
+        last.push(move text)
+    }
+    let out = "${a.kept()}$LEFT\n\n${harness.text.ends(says(a.log[0]), ANSWERS[0])}\n\nAnd this is the last of it:"
+    while last.try_pop() is .Some(piece) {
+        out.push("\n\n")
+        out.push(piece)
+    }
+    out
+}
+
+/// Where the rest of the conversation is, ahead of a part of it.
+priv fn Agent.kept(a: Agent) -> str { if a.history.is_empty() { "" } else { "$KEPT${a.history}\n\n" } }
+
+/// What a message says, as text.
+priv fn says(m: harness.llm.Message) -> str {
+    match m {
+        .User(parts) => harness.text.join(parts, "\n"),
+        .Tools(all) => harness.text.join([x.text.clone() for x in all], "\n"),
+        .Assistant(r) => harness.text.join([if b.kind is .Call { "${b.name} ${b.text}" } else { b.text.clone() } for b in r.blocks if !(b.kind is .Raw) && !b.text.is_empty()], "\n"),
+    }
+}
+
+/// This is the conversation now.
+priv fn Agent.replace(mut a: Agent, move parts: Vec<str>) {
+    a.log = [.User(move parts)]
+    a.told = 0
+    a.summaries += 1
+    a.began = NEVER
 }
 
 priv fn Agent.over(mut a: Agent, move outcome: Outcome) -> Step {
@@ -265,7 +437,7 @@ priv fn Agent.over(mut a: Agent, move outcome: Outcome) -> Step {
 priv fn Agent.take_draft(mut a: Agent) -> harness.llm.Reply {
     let reply = std.mem.replace(mut a.draft, harness.llm.Draft.new(a.provider)).reply
     if reply.usage.input + reply.usage.output > 0 || reply.blocks.len() > 0 {
-        harness.price.apply(a.provider, mut reply)
+        a.provider.charge(mut reply)
         // (Nobody told all that one cut off took.)
         if reply.stop is .Unfinished { reply.usage.priced = false }
         a.turn.add(reply.usage)
@@ -277,16 +449,16 @@ priv fn Agent.take_draft(mut a: Agent) -> harness.llm.Reply {
 /// The wait is over.
 pub fn Agent.retry(mut a: Agent) -> Step {
     let .Waiting(retries) = a.state else { return .Go }
+    if !a.is_compacting() && a.log[a.log.len() - 1] is .Assistant(r) && r.stop is .Unfinished { a.log.push(.User([CUT])) }
     a.send(Retry(retries + 1))
 }
 
-/// The input of call `nth`, if it still has to run.
-pub fn Agent.pending(a: Agent, nth: u64) -> Option<str> {
+/// Call `nth`, if it still has to run: the tool's name, and its input.
+pub fn Agent.pending(a: Agent, nth: u64) -> Option<(str, str)> {
     if !(a.state is .Running) || nth >= a.answers.len() || a.answers[nth] is .Some(_) { return .None }
-    match a.log[a.log.len() - 1] {
-        .Assistant(reply) => reply.call(nth).map({ move b => if b.text.is_empty() { "{}" } else { b.text } }),
-        _ => .None,
-    }
+    let .Assistant(reply) = a.log[a.log.len() - 1] else { return .None }
+    let .Some(i) = reply.call(nth) else { return .None };
+    .Some((reply.blocks[i].name.clone(), if reply.blocks[i].text.is_empty() { "{}" } else { reply.blocks[i].text.clone() }))
 }
 
 /// Call `nth` is done. An answer nobody waits for is ignored.
@@ -300,7 +472,43 @@ pub fn Agent.answer(mut a: Agent, nth: u64, move answer: harness.llm.Answer) -> 
 priv fn Agent.answered(mut a: Agent) -> Step {
     for x in a.answers { if x is .None { return .Go } }
     a.log_answers()
-    a.go_on([])
+    let same = a.same()
+    if same >= MAX_SAME { return a.over(.Stopped("it made the same calls over and over")) }
+    a.go_on(if same == SAME { [AGAIN] } else { [] })
+}
+
+/// How often in a row the model made the last calls and got the last answers.
+priv fn Agent.same(a: Agent) -> u64 {
+    let n: u64 = 0
+    let i = a.log.len()
+    let end = i
+    while i >= 2 && n < MAX_SAME {
+        if a.log[i - 1] is .User(parts) && parts.len() == 1 && parts[0] == AGAIN {
+            i -= 1
+            continue
+        }
+        if !is_same(a.log[i - 1], a.log[end - 1]) || !is_same(a.log[i - 2], a.log[end - 2]) { break }
+        n += 1
+        i -= 2
+    }
+    n
+}
+
+/// Whether these are the same calls, or answers.
+priv fn is_same(a: harness.llm.Message, b: harness.llm.Message) -> bool {
+    match a {
+        .Tools(x) => if b is .Tools(y) { x == y } else { false },
+        .Assistant(x) => {
+            let .Assistant(y) = b else { return false }
+            if x.calls() != y.calls() { return false }
+            for n in 0..x.calls() {
+                let (.Some(i), .Some(j)) = (x.call(n), y.call(n)) else { return false }
+                if x.blocks[i].name != y.blocks[j].name || x.blocks[i].text != y.blocks[j].text { return false }
+            }
+            true
+        }
+        .User(_) => false,
+    }
 }
 
 priv fn Agent.log_answers(mut a: Agent) {
@@ -351,14 +559,14 @@ priv fn Agent.compacted(mut a: Agent, reply: harness.llm.Reply, move outcome: Ou
         return a.over(if outcome is .Finished { .Stopped("the model wrote no summary") } else { move outcome })
     }
     a.summed = reply.usage.input
-    let all: Vec<str> = ["$COMPACTED\n\n$text"]
+    let all: Vec<str> = ["${a.kept()}$COMPACTED\n\n$text"]
     let next = std.mem.take(mut a.compacting)
     let goes_on = next is .Some(.GoOn(_))
     if next is .Some(.GoOn(parts)) {
         if parts.is_empty() { all.push(GO_ON.clone()) }
         for p in parts { all.push(p.clone()) }
     }
-    a.log = [.User(move all)]
+    a.replace(move all)
     if goes_on { a.send(0) } else { a.over(.Finished) }
 }
 
@@ -378,15 +586,21 @@ priv fn Agent.replied(mut a: Agent, move reply: harness.llm.Reply) -> Step {
         for b in last.blocks {
             if !(b.kind is .Call) { continue }
             // What cannot be run is answered here.
-            a.answers.push(if b.name != a.prompt.tool.name {
+            a.answers.push(if !(a.prompt.tools.any { t => t.name == b.name }) {
                 .Some(harness.llm.Answer { text: "There is no tool named \"${b.name}\".", is_error: true })
-            } else if !b.text.is_empty() && !harness.llm.is_object(b.text) {
+            } else if !b.text.is_empty() && !harness.json.is_object(b.text) {
                 .Some(harness.llm.Answer { text: "INVALID_JSON: the input is not a JSON object.", is_error: true })
             } else {
                 .None
             })
         }
     }
+    if outcome is .Length && a.lengths < MAX_LENGTHS {
+        a.lengths += 1
+        // (Where it had not begun to say anything, there is nothing to go on from.)
+        return a.go_on(if a.log[a.log.len() - 1] is .Assistant(_) { [LENGTH] } else { [] })
+    }
+    a.lengths = 0
     if a.answers.is_empty() { return a.over(move outcome) }
     a.state = .Running
     let step = a.answered()

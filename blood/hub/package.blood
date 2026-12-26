@@ -4,6 +4,6 @@ Package {
     name: "harness.hub"
     src: "."
     caps: []
-    deps: [Dep { name: "harness.llm" }]
+    deps: [Dep { name: "harness.llm" }, Dep { name: "harness.os" }]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

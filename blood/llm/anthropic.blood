@@ -1,0 +1,238 @@
+/// Anthropic's Messages API, which others speak too.
+namespace harness.llm
+
+/// Models whose declined requests the server can hand to another one.
+priv fn falls_back(model: str) -> bool {
+    for m in ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5-6"] {
+        if model.starts_with(m) { return true }
+    }
+    false
+}
+
+fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) {
+    let own = to.is_first_party()
+    // (Without output there is nothing to stream, nor to fall back for.)
+    w.push_str(if p.warm { "{\"stream\":false,\"max_tokens\":" } else { "{\"stream\":true,\"max_tokens\":" })
+    w.push_u64(if p.warm { 0 } else { std.num.min(p.max_output, MAX_OUTPUT) })
+    harness.json.put(mut w, "model", p.model)
+    // The growing end of the conversation; the mark at `system` keeps its fixed start.
+    w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    if to.thinks(p.model) {
+        w.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}")
+    }
+    if p.effort.len() > 0 {
+        w.push_str(",\"output_config\":{\"effort\":")
+        std.json.push_str(mut w, p.effort)
+        w.push_byte('}')
+    }
+    if own && !p.warm && falls_back(p.model) { harness.json.put(mut w, "fallbacks", "default") }
+    w.push_str(",\"tools\":[")
+    for t in p.tools {
+        harness.json.comma(mut w)
+        w.push_str("{\"input_schema\":")
+        w.push_str(t.schema)
+        harness.json.put(mut w, "name", t.name)
+        harness.json.put(mut w, "description", t.description)
+        if own { w.push_str(",\"eager_input_streaming\":true") }
+        w.push_byte('}')
+    }
+    w.push_str("],\"system\":[{\"type\":\"text\"")
+    harness.json.put(mut w, "text", p.system)
+    w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[")
+    for i in 0..log.len() {
+        let at = w.len()
+        harness.json.comma(mut w)
+        match log[i] {
+            .User(parts) => {
+                w.push_str("{\"role\":\"user\",\"content\":[")
+                for part in parts {
+                    harness.json.comma(mut w)
+                    w.push_str("{\"type\":\"text\"")
+                    harness.json.put(mut w, "text", part)
+                    w.push_byte('}')
+                }
+            }
+            .Tools(answers) => {
+                w.push_str("{\"role\":\"user\",\"content\":[")
+                for n in 0..answers.len() {
+                    harness.json.comma(mut w)
+                    w.push_str("{\"type\":\"tool_result\"")
+                    harness.json.put(mut w, "tool_use_id", answered_id(log, i, n, to))
+                    harness.json.put(mut w, "content", answers[n].text)
+                    if answers[n].is_error { w.push_str(",\"is_error\":true") }
+                    w.push_byte('}')
+                }
+            }
+            .Assistant(reply) => {
+                w.push_str("{\"role\":\"assistant\",\"content\":[")
+                let start = w.len()
+                let known = reply.is_from(to)
+                let nth: u64 = 0
+                for b in reply.blocks {
+                    anthropic_block(mut w, b, known, own, call_id(b, known, i, nth))
+                    if b.kind is .Call { nth += 1 }
+                }
+                if w.len() == start {
+                    // Nothing in it that this server could read.
+                    w.truncate(at)
+                    continue
+                }
+            }
+        }
+        w.push_str("]}")
+    }
+    w.push_str("]}")
+}
+
+priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
+    match b.kind {
+        .Text => {
+            harness.json.comma(mut w)
+            w.push_str("{\"type\":\"text\"")
+            harness.json.put(mut w, "text", b.text)
+        }
+        .Thinking => {
+            // Another server cannot read it; without its signature the first refuses it, while others
+            // want it back.
+            if !known || (own && b.native.len() == 0) { return }
+            harness.json.comma(mut w)
+            w.push_str("{\"type\":\"thinking\"")
+            harness.json.put(mut w, "thinking", b.text)
+            harness.json.put(mut w, "signature", b.native)
+        }
+        .Call => {
+            harness.json.comma(mut w)
+            w.push_str("{\"type\":\"tool_use\"")
+            harness.json.put(mut w, "id", id)
+            harness.json.put(mut w, "name", b.name)
+            w.push_str(",\"input\":")
+            w.push_str(input(b.text))
+        }
+        .Raw => {
+            if !known { return }
+            harness.json.comma(mut w)
+            w.push_str(b.native)
+            return
+        }
+    }
+    w.push_byte('}')
+}
+
+// ── what comes back ─────────────────────────────────────────────────────────
+
+/// An event of a stream.
+@derive(harness.json.Read)
+priv enum Claude {
+    MessageStart { message: ClaudeMessage }
+    ContentBlockStart { index: u64, content_block: harness.json.Raw }
+    ContentBlockDelta { index: u64, delta: ClaudeDelta }
+    MessageDelta { delta: ClaudeEnd, usage: ClaudeUsage }
+    MessageStop
+    Error { error: Fault }
+    /// `ping`, `content_block_stop`, and events yet to be invented.
+    Other
+}
+
+/// (A whole reply, too.)
+@derive(harness.json.Read)
+struct ClaudeMessage { model: str, usage: ClaudeUsage }
+
+@derive(harness.json.Read)
+priv enum ClaudeBlock {
+    Text { text: str }
+    Thinking { thinking: str, signature: str }
+    /// Its input is a placeholder; the real one follows in pieces.
+    ToolUse { id: str, name: str }
+    Other
+}
+
+@derive(harness.json.Read)
+priv enum ClaudeDelta {
+    TextDelta { text: str }
+    ThinkingDelta { thinking: str }
+    InputJsonDelta { partial_json: str }
+    SignatureDelta { signature: str }
+    Other
+}
+
+@derive(harness.json.Read)
+priv struct ClaudeEnd { stop_reason: str, stop_details: ClaudeStop }
+@derive(harness.json.Read)
+priv struct ClaudeStop { category: str, explanation: str }
+
+/// Counts are totals so far; an event repeats only some of them.
+@derive(harness.json.Read)
+struct ClaudeUsage {
+    input_tokens: Option<u64>
+    output_tokens: Option<u64>
+    cache_read_input_tokens: u64
+    cache_creation_input_tokens: u64
+    cache_creation: ClaudeWritten
+}
+@derive(harness.json.Read)
+struct ClaudeWritten {
+    @harness.json.Read(name: "ephemeral_5m_input_tokens") short: u64
+    @harness.json.Read(name: "ephemeral_1h_input_tokens") long: u64
+}
+
+@derive(harness.json.Read)
+struct Fault { @harness.json.Read(name: "type") kind: str, code: str, message: str }
+
+@inline(never)
+fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
+    let e: Claude = harness.json.read(data)?
+    match move e {
+        .MessageStart { message: m } => {
+            d.reply.model = m.model.clone()
+            d.anthropic_usage(m.usage)
+        }
+        .ContentBlockStart { index, content_block } => {
+            let c: ClaudeBlock = harness.json.read(content_block.text)?
+            let b = match move c {
+                .Text { text } => Block { kind: .Text, text },
+                .Thinking { thinking, signature } => Block { kind: .Thinking, text: thinking, native: signature },
+                .ToolUse { id, name } => Block { kind: .Call, id, name },
+                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(std.json.Cursor.new(content_block.text))), native: content_block.text.clone() },
+            }
+            d.begin(index, move b, mut show)
+        }
+        .ContentBlockDelta { index, delta } => match delta {
+            .TextDelta { text } | .ThinkingDelta { thinking: text } | .InputJsonDelta { partial_json: text } => d.grow(index, text, mut show)?,
+            .SignatureDelta { signature } => {
+                let i = d.slot(index)?
+                d.reply.blocks[i].native.push(signature)
+            }
+            .Other => {}
+        },
+        .MessageDelta { delta: c, usage } => {
+            d.anthropic_usage(usage)
+            if !c.stop_reason.is_empty() { d.reply.stop = match c.stop_reason {
+                "end_turn" | "stop_sequence" => .End,
+                "tool_use" => .Tools,
+                "max_tokens" | "model_context_window_exceeded" => .Length,
+                // The server withdrew the reply: nothing in it may be used.
+                "schema_enforcement_failed" => .Refused("the output did not match its schema"),
+                "refusal" => .Refused(if c.stop_details.explanation.is_empty() { c.stop_details.category.clone() } else { c.stop_details.explanation.clone() }),
+                _ => .Other(c.stop_reason.clone()),
+            } }
+        }
+        .MessageStop => d.is_done = true,
+        .Error { error: c } => fail Error {
+            message: c.message.clone(),
+            too_long: is_too_long(c.message),
+            transient: match c.kind { "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error" => true, _ => false },
+        },
+        .Other => {}
+    }
+}
+
+fn Draft.anthropic_usage(mut d: Draft, u: ClaudeUsage) {
+    if u.input_tokens is .Some(fresh) {
+        d.reply.usage.cached = u.cache_read_input_tokens
+        d.reply.usage.written = u.cache_creation_input_tokens
+        // (All that is read is as old as the shortest of it.)
+        d.reply.keeps = if u.cache_creation.short > 0 { 5 * MINUTE } else if u.cache_creation.long > 0 { 60 * MINUTE } else { d.reply.keeps }
+        d.reply.usage.input = fresh.saturating_add(d.reply.usage.cached).saturating_add(d.reply.usage.written)
+    }
+    if u.output_tokens is .Some(n) { d.reply.usage.output = n }
+}

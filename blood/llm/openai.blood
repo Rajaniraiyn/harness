@@ -1,0 +1,310 @@
+/// OpenAI's Responses API, which others speak too (vLLM, Ollama, OpenRouter, …).
+namespace harness.llm
+
+/// FNV-1a over what a conversation begins with: its requests should all go to one machine.
+@overflow(wrap)
+pub fn fnv(hash: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let h = hash
+    for c in b { h = (h ^ c.to_u64()) * 0x0100_0000_01b3 }
+    h
+}
+
+/// The last reply in it, if the server remembers that just as it is there: it came over a line, and
+/// nothing of it was left out or changed.
+fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) -> Option<Follows> {
+    let own = to.is_first_party()
+    w.push_str(if p.warm { "{\"stream\":false,\"prompt_cache_options\":{\"prewarm\":true}" } else { "{\"stream\":true" })
+    // (Claude behind a gateway caches only if asked to.)
+    if p.model.starts_with("anthropic/") { w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+    w.push_str(",\"store\":false,\"include\":[\"reasoning.encrypted_content\"]")
+    harness.json.put(mut w, "model", p.model)
+    let reasons = to.thinks(p.model)
+    if reasons || p.effort.len() > 0 {
+        w.push_str(",\"reasoning\":{\"summary\":")
+        w.push_str(if reasons { "\"auto\"" } else { "null" })
+        if p.effort.len() > 0 { harness.json.put(mut w, "effort", p.effort) }
+        w.push_byte('}')
+    }
+    let hash = fnv(0xcbf2_9ce4_8422_2325, p.system)
+    if log.len() > 0 && log[0] is .User(parts) && parts.len() > 0 { hash = fnv(hash, parts[0]) }
+    w.push_str(",\"prompt_cache_key\":\"")
+    w.push_hex(hash, 16, .Lower)
+    w.push_str("\",\"tools\":[")
+    for t in p.tools {
+        harness.json.comma(mut w)
+        w.push_str("{\"type\":\"function\",\"strict\":false,\"parameters\":")
+        w.push_str(t.schema)
+        harness.json.put(mut w, "name", t.name)
+        harness.json.put(mut w, "description", t.description)
+        w.push_byte('}')
+    }
+    w.push_byte(']')
+    if !own { harness.json.put(mut w, "instructions", p.system) }
+    w.push_str(",\"input\":[")
+    let input = w.len()
+    let follows: Option<Follows> = .None
+    // The first-party server caches it as the first message.
+    if own { openai_message(mut w, "developer", p.system) }
+    for i in 0..log.len() {
+        match log[i] {
+            .User(parts) => {
+                harness.json.comma(mut w)
+                w.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+                for part in parts {
+                    harness.json.comma(mut w)
+                    w.push_str("{\"type\":\"input_text\"")
+                    harness.json.put(mut w, "text", part)
+                    w.push_byte('}')
+                }
+                w.push_str("]}")
+            }
+            .Tools(answers) => {
+                for n in 0..answers.len() {
+                    harness.json.comma(mut w)
+                    w.push_str("{\"type\":\"function_call_output\"")
+                    harness.json.put(mut w, "call_id", answered_id(log, i, n, to))
+                    harness.json.put(mut w, "output", answers[n].text)
+                    w.push_byte('}')
+                }
+            }
+            .Assistant(reply) => {
+                let known = reply.is_from(to)
+                let from = w.len()
+                let nth: u64 = 0
+                for b in reply.blocks {
+                    // (What was cut is no item of the server's.)
+                    openai_item(mut w, b, known && !(reply.stop is .Unfinished), own, call_id(b, known, i, nth))
+                    if b.kind is .Call { nth += 1 }
+                }
+                follows = if known && !reply.id.is_empty() { .Some(Follows { id: reply.id.clone(), input, from, to: w.len() }) } else { .None }
+            }
+        }
+    }
+    w.push_str("]}")
+    follows
+}
+
+priv fn openai_message(mut w: std.bytes.Bytes, role: str, text: str) {
+    harness.json.comma(mut w)
+    w.push_str("{\"type\":\"message\"")
+    harness.json.put(mut w, "role", role)
+    harness.json.put(mut w, "content", text)
+    w.push_byte('}')
+}
+
+@inline(never)
+priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
+    if known && b.native.len() > 0 && (!(b.kind is .Call) || harness.json.is_object(b.text)) {
+        // Reasoning the server cannot read again it refuses.
+        if b.kind is .Thinking && own && !is_sealed(b.native) { return }
+        harness.json.comma(mut w)
+        w.push_str(b.native)
+        return
+    }
+    match b.kind {
+        .Text => openai_message(mut w, "assistant", b.text),
+        .Call => {
+            harness.json.comma(mut w)
+            w.push_str("{\"type\":\"function_call\"")
+            harness.json.put(mut w, "call_id", id)
+            harness.json.put(mut w, "name", b.name)
+            harness.json.put(mut w, "arguments", input(b.text))
+            w.push_byte('}')
+        }
+        .Thinking | .Raw => {}
+    }
+}
+
+priv fn is_sealed(item: str) -> bool {
+    try { std.json.Cursor.new(item).opt_str_raw("encrypted_content")? is .Some(_) } catch { std.json.Bad { .. } => false }
+}
+
+// ── what comes back ─────────────────────────────────────────────────────────
+
+/// An event of a stream.
+@derive(harness.json.Read)
+priv enum Gpt {
+    @harness.json.Read(name: "response.created") Created { response: GptResponse }
+    @harness.json.Read(name: "response.output_item.added") Added { output_index: u64, item: harness.json.Raw }
+    @harness.json.Read(name: "response.output_item.done") Done { output_index: u64, item: harness.json.Raw }
+    @harness.json.Read(name: "response.output_text.delta|response.function_call_arguments.delta|response.reasoning_summary_text.delta|response.reasoning_text.delta")
+    Grows { output_index: u64, delta: str }
+    @harness.json.Read(name: "response.refusal.delta") Refuses { output_index: u64, delta: str }
+    @harness.json.Read(name: "response.reasoning_summary_part.added") Part { output_index: u64, summary_index: u64 }
+    @harness.json.Read(name: "response.completed") Completed { response: GptResponse }
+    @harness.json.Read(name: "response.incomplete") Incomplete { response: GptResponse }
+    @harness.json.Read(name: "response.failed") Failed { response: GptResponse }
+    Error(Fault)
+    Other
+}
+
+@derive(harness.json.Read)
+struct GptResponse { id: str, model: str, usage: GptUsage, incomplete_details: GptWhy, error: Option<Fault> }
+@derive(harness.json.Read)
+struct GptWhy { reason: str }
+
+@derive(harness.json.Read)
+priv enum GptItem {
+    Message
+    Reasoning
+    FunctionCall { call_id: str, name: str, arguments: str }
+    Other
+}
+
+@derive(harness.json.Read)
+struct GptUsage { input_tokens: u64, output_tokens: u64, @harness.json.Read(name: "input_tokens_details") details: GptCached }
+@derive(harness.json.Read)
+struct GptCached { cached_tokens: u64, cache_write_tokens: u64, @harness.json.Read(name: "cache_write_tokens_details") written: GptWritten }
+@derive(harness.json.Read)
+struct GptWritten { @harness.json.Read(name: "ttl_30m_tokens") short: u64, @harness.json.Read(name: "ttl_12h_tokens") long: u64 }
+
+@inline(never)
+fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
+    let e: Gpt = harness.json.read(data)?
+    match move e {
+        .Created { response } => d.reply.model = response.model.clone(),
+        .Added { output_index, item } => {
+            let c: GptItem = harness.json.read(item.text)?
+            let b = match move c {
+                .Message => Block { kind: .Text },
+                .Reasoning => Block { kind: .Thinking },
+                .FunctionCall { call_id, name, arguments } => Block { kind: .Call, id: call_id, name, text: arguments },
+                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(std.json.Cursor.new(item.text))), native: item.text.clone() },
+            }
+            d.begin(output_index, move b, mut show)
+        }
+        // The item's own account of what was streamed: complete, and what goes back.
+        .Done { output_index, item } => {
+            let i = d.slot(output_index)?
+            let c: GptItem = harness.json.read(item.text)?
+            if move c is .FunctionCall { call_id, name, arguments } {
+                d.reply.blocks[i].id = call_id
+                d.reply.blocks[i].name = name
+                d.reply.blocks[i].text = arguments
+            }
+            d.reply.blocks[i].native = item.text.clone()
+        }
+        .Grows { output_index, delta } => d.grow(output_index, delta, mut show)?,
+        .Refuses { output_index, delta } => {
+            d.reply.stop = .Refused("")
+            d.grow(output_index, delta, mut show)?
+        }
+        .Part { output_index, summary_index } => if summary_index > 0 { d.grow(output_index, "\n\n", mut show)? },
+        .Completed { response } => {
+            d.openai_usage(response.usage)
+            d.reply.id = response.id.clone()
+            if d.reply.stop is .Unfinished { d.reply.stop = if d.reply.calls() > 0 { .Tools } else { .End } }
+            d.is_done = true
+        }
+        .Incomplete { response } => {
+            d.openai_usage(response.usage)
+            d.reply.stop = match response.incomplete_details.reason {
+                "max_output_tokens" => .Length,
+                "content_filter" => .Refused("content filter"),
+                why => .Other(if why.is_empty() { "incomplete" } else { why.clone() }),
+            }
+            d.is_done = true
+        }
+        .Failed { response } => {
+            if response.error is .Some(c) { fail openai_error(c) }
+            fail Error { message: "the response failed", transient: true }
+        }
+        .Error(c) => fail openai_error(c),
+        .Other => {}
+    }
+}
+
+priv fn openai_error(c: Fault) -> Error {
+    let passing = c.code.is_empty() || ["server", "overloaded", "rate_limit", "timeout"].any { w => harness.text.has(c.code, w) }
+    let too_long = is_too_long(c.code) || is_too_long(c.message)
+    Error { message: c.message.clone(), transient: passing && !too_long, too_long }
+}
+
+fn Draft.openai_usage(mut d: Draft, u: GptUsage) {
+    d.reply.usage.input = u.input_tokens
+    d.reply.usage.output = u.output_tokens
+    d.reply.usage.cached = u.details.cached_tokens
+    d.reply.usage.written = u.details.cache_write_tokens
+    let w = u.details.written
+    d.reply.keeps = if w.short > 0 { 30 * MINUTE } else if w.long > 0 { 720 * MINUTE } else { d.reply.keeps }
+}
+
+// ── over a line ─────────────────────────────────────────────────────────────
+//
+// Over a WebSocket a message asks, and the events of the reply come a message each. While the line
+// is open its server remembers the last reply and all before it: then the next message needs only
+// what is new. A request says itself what has to be known for that (`Follows`); whoever has the
+// line compares.
+
+/// What a request's body has at first, and a message in its place; and how both end.
+const HTTP: str = "{\"stream\":true,"
+const MESSAGE: str = "{\"type\":\"response.create\","
+const END: u64 = 2
+
+/// A hash of all the request says: what the server knows of it once it has answered.
+pub fn Request.says(r: Request) -> u64 {
+    let .Some(body) = r.body else { return 0 }
+    let all: [u8] = body
+    r.hash(all[..all.len() - END])
+}
+
+/// The same of the request that the last reply in it answered.
+pub fn Request.follows_on(r: Request) -> u64 {
+    let .Some(body) = r.body else { return 0 }
+    let .Some(f) = r.follows else { return 0 }
+    let all: [u8] = body
+    r.hash(all[..f.from])
+}
+
+@overflow(wrap)
+priv fn Request.hash(r: Request, said: [u8]) -> u64 {
+    let h = fnv(0xcbf2_9ce4_8422_2325, r.url)
+    for x in r.headers { h = fnv(h, x) }
+    std.hash.xxh64(said, h)
+}
+
+/// The message with only what is new, or with all of it.
+pub fn Request.message(r: Request, only_new: bool) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    if r.body is .Some(body) {
+        let b: [u8] = body
+        w.push_str(MESSAGE)
+        if only_new && r.follows is .Some(f) {
+            w.push_str("\"previous_response_id\":")
+            std.json.push_str(mut w, f.id)
+            w.push_byte(',')
+            w.push_bytes(b[HTTP.len()..f.input])
+            // (Without the comma behind the reply.)
+            w.push_bytes(b[std.num.min(f.to + 1, b.len() - END)..])
+        } else { w.push_bytes(b[HTTP.len()..]) }
+    }
+    w
+}
+
+/// What a message means for the line it came over.
+@derive(Eq, Show)
+pub enum Heard {
+    /// The reply goes on.
+    More,
+    /// That was all, and the server remembers it by this name.
+    Known(str),
+    /// That was all, and it is not remembered.
+    End,
+    /// The line is too old, or the server has forgotten: nothing was done. Another line takes the
+    /// whole request.
+    Stale,
+}
+
+pub fn heard(message: [u8]) -> Heard {
+    let all = Option<std.json.Cursor>.Some(std.json.Cursor.new(message))
+    match harness.json.kind(all) {
+        "response.completed" => .Known(harness.json.Read.read(harness.json.member(harness.json.member(all, "response"), "id"))),
+        "error" => {
+            let all = std.text.from_utf8_lossy(message)
+            if harness.text.has(all, "previous_response_not_found") || harness.text.has(all, "websocket_connection_limit_reached") { .Stale } else { .End }
+        }
+        "response.incomplete" | "response.failed" => .End,
+        _ => .More,
+    }
+}

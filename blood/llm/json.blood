@@ -1,0 +1,154 @@
+/// Reading JSON into the types that say what we want of it. `@derive(harness.json.Read)` writes
+/// the reader, and is lenient where `std.Json` is strict: what is missing or `null` is empty, and
+/// an event nobody knows is the variant `Other`. (For both APIs this adds 4 KB, `std.Json` 34.)
+namespace harness.json
+
+@deriver(harness.json.derive_read, attrs: harness.json.Attrs, uses: [harness.json.member, harness.json.kind])
+pub trait Read {
+    /// `.None`: there is nothing.
+    fn read(at: Option<std.json.Cursor>) -> Self from {}
+}
+
+pub struct Attrs {
+    /// Of a field or variant, if it is not its name in snake case; of a variant also several, with
+    /// `|` between them.
+    pub name: str = ""
+}
+
+/// Bytes of JSON as they came.
+@derive(Eq)
+pub struct Raw { pub text: str }
+
+impl Read for str {
+    @inline(never)
+    fn read(at: Option<std.json.Cursor>) -> str { if at is .Some(c) { c.as_str() ?? "" } else { "" } }
+}
+impl Read for u64 {
+    @inline(never)
+    fn read(at: Option<std.json.Cursor>) -> u64 { if at is .Some(c) { c.as_u64() ?? 0 } else { 0 } }
+}
+impl Read for Raw {
+    @inline(never)
+    fn read(at: Option<std.json.Cursor>) -> Raw { Raw { text: if at is .Some(c) { std.text.from_utf8_lossy(c.raw() ?? []) } else { "" } } }
+}
+impl<T: Read> Read for Option<T> {
+    fn read(at: Option<std.json.Cursor>) -> Option<T> { if at is .Some(_) { .Some(Read.read(at)) } else { .None } }
+}
+
+impl Read for bool {
+    @inline(never)
+    fn read(at: Option<std.json.Cursor>) -> bool { if at is .Some(c) { c.as_bool() ?? false } else { false } }
+}
+impl<T: Read> Read for Vec<T> {
+    fn read(at: Option<std.json.Cursor>) -> Vec<T> {
+        let out: Vec<T> = []
+        if at is .Some(all) {
+            let rest = all
+            while (rest.next_elem() ?? Option<std.json.Cursor>.None) is .Some(one) { out.push(Read.read(.Some(one))) }
+        }
+        out
+    }
+}
+
+/// All of `text`, if it is JSON. (Then every part of it is, too: no other check is needed.)
+pub fn read<T: Read>(text: [u8]) -> T fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    Read.read(docs.next_doc()?)
+}
+
+@inline(never)
+pub fn member(at: Option<std.json.Cursor>, name: str) -> Option<std.json.Cursor> {
+    if at is .Some(c) { c.opt_field(name) ?? .None } else { .None }
+}
+
+/// What tells the variants apart.
+@inline(never)
+pub fn kind(at: Option<std.json.Cursor>) -> str { Read.read(member(at, "type")) }
+
+/// Whether `s` is one JSON object.
+pub fn is_object(s: str) -> bool {
+    let b: [u8] = s
+    let at = std.json.skip_ws(b, 0)
+    if at >= b.len() || b[at] != '{' { return false }
+    try {
+        std.json.skip_value(b, mut at)?
+        std.json.skip_ws(b, at) == b.len()
+    } catch { std.json.Bad { .. } => false }
+}
+
+// ── writing ─────────────────────────────────────────────────────────────────
+
+/// `,"key":"value"`
+pub fn put(mut w: std.bytes.Bytes, key: str, value: str) {
+    put_key(mut w, key)
+    std.json.push_str(mut w, value)
+}
+
+/// `,"key":1`
+pub fn put_u64(mut w: std.bytes.Bytes, key: str, value: u64) {
+    put_key(mut w, key)
+    w.push_u64(value)
+}
+
+pub fn put_key(mut w: std.bytes.Bytes, key: str) {
+    w.push_str(",\"")
+    w.push_str(key)
+    w.push_str("\":")
+}
+
+/// Between two elements.
+pub fn comma(mut w: std.bytes.Bytes) { if w.byte(w.len() - 1) != '[' { w.push_byte(',') } }
+
+// ── the reader's writer, in the compiler ────────────────────────────────────
+
+priv fn name_of(own: str, attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let given = std.meta.attr_str(attrs, "name", "")?
+    if given != "" { given } else { std.text.camel_case(own, '_') }
+}
+
+/// `f: Read.read(member(at, "f")?)?` for each field.
+priv fn inits(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let find = std.meta.declared_use(s, "harness.json.member")?
+    let out: Vec<std.meta.FieldInit> = []
+    let at = std.meta.param(mut b, 0)
+    for f in fields {
+        // (Without a name it is all of the object.)
+        let value = if f.name == "0" { quote { $(s.trait_def).read($at) } } else {
+            let name = name_of(f.name, f.attrs)?
+            quote { $(s.trait_def).read($find($at, $name)) }
+        }
+        out.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+    out
+}
+
+pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let target = s.target
+        let body = match std.meta.def_info(s, target).shape {
+            .Enum { variants, .. } => {
+                let kind = std.meta.declared_use(s, "harness.json.kind")?
+                let arms: Vec<std.meta.MatchArm> = []
+                for v in variants {
+                    if v.name == "Other" { continue }
+                    for name in name_of(v.name, v.attrs)?.split("|") {
+                        let all = inits(mut b, s, v.fields)?
+                        let own = v.name
+                        let made = if v.fields.is_empty() { std.meta.enum_unit(mut b, target, own) } else if std.meta.is_positional(v.fields) { std.meta.positional_variant(mut b, target, own, all) } else { quote { $target.$own { ..$all } } }
+                        let pat = std.meta.str_pat(mut b, name)
+                        arms.push(std.meta.arm(mut b, pat, made))
+                    }
+                }
+                let at = std.meta.param(mut b, 0)
+                let other = std.meta.enum_unit(mut b, target, "Other")
+                quote { match $kind($at) { ..$arms, _ => $other } }
+            }
+            _ => {
+                let all = inits(mut b, s, s.fields())?
+                quote { $target { ..$all } }
+            }
+        }
+        std.meta.emit_one(b, "read", .Default, body)
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

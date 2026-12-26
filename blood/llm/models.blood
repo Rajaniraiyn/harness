@@ -1,0 +1,529 @@
+/// What is known of the models: how much they read and write, how hard they can be asked to think,
+/// what they cost. What a server's own list says comes first; what is in neither is not known,
+/// rather than guessed.
+namespace harness.models
+
+/// Billionths of a dollar for a token: in no cache, read from the cache, written to it, and said.
+@derive(Copy, Eq, Show)
+pub struct Rates { pub input: u64 = 0, pub cached: u64 = 0, pub written: u64 = 0, pub output: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Price {
+    pub rates: Rates
+    /// A prompt of more tokens than this costs more, and how much.
+    pub over: u64 = std.u64.MAX
+    pub long: Rates = Rates {}
+}
+
+/// 0: nobody knows.
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    /// The most tokens it reads,
+    pub window: u64 = 0
+    /// and says.
+    pub output: u64 = 0
+    /// A bit for each of `LEVELS`.
+    priv efforts: u8 = 0
+    /// At this server.
+    pub price: Option<Price> = Option.None
+}
+
+/// Least first, and how `ROWS` has them.
+const LEVELS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+const LETTERS: str = "nilmhxM"
+
+/// How hard it can be asked to think.
+pub fn Facts.levels(f: Facts) -> Vec<str> { [LEVELS[i].clone() for i in 0u64..7u64 if f.efforts & (1u8 << i.to_u8()) != 0] }
+
+/// What a request that used `u` costs.
+pub fn Price.of(p: Price, u: harness.llm.Usage) -> u64 {
+    let r = if u.input > p.over { p.long } else { p.rates }
+    let fresh = u.input.saturating_sub(u.cached).saturating_sub(u.written)
+    fresh.saturating_mul(r.input).saturating_add(u.cached.saturating_mul(r.cached))
+        .saturating_add(u.written.saturating_mul(r.written)).saturating_add(u.output.saturating_mul(r.output))
+}
+
+/// The servers with facts and prices of their own: number 1 and up, and what `ROWS` calls them.
+const HOSTS: [(str, str); 7] = [
+    ("api.anthropic.com", "anthropic"), ("api.openai.com", "openai"), ("api.grok.com", "xai"), ("api.deepseek.com", "deepseek"),
+    ("api.minimax.io", "minimax"), ("api.moonshot.ai", "moonshotai"), ("api.z.ai", "zai"),
+]
+
+/// 0: any other.
+priv fn host(base: str) -> u8 {
+    if !base.starts_with("https://") { return 0 }
+    let rest = base[8..]
+    let name = rest[..std.text.find_byte_in(rest, 0, rest.len(), '/')]
+    for i in 0u64..7u64 { if std.text.eq_ignore_ascii_case(HOSTS[i].0, name) { return i.to_u8() + 1 } }
+    0
+}
+
+/// What is known of `model` at the server at `base`. The id may have a vendor in front and a date
+/// behind; `.` is as good as `-`.
+pub fn facts(base: str, model: str) -> Facts {
+    let here = host(base)
+    let id = model[(try { model.rfind("/")? + 1 } catch { std.NotFound => 0 })..]
+    let found = Facts {}
+    let own = false
+    // How much of `id` the entry begins with.
+    let same: u64 = 0
+    let at: u64 = 0
+    while at < MODELS.len() {
+        let (shared, more) = (MODELS[at].to_u64(), MODELS[at + 1].to_u64())
+        at += 2
+        if shared <= same {
+            same = shared
+            while same < shared + more && same < id.len() && MODELS[at + same - shared] == plain(id.byte(same)) { same += 1 }
+        }
+        at += more
+        // (The longest id comes last, and behind the others' the server's.)
+        let known = MODELS[at] & SERVER
+        let entry = read(mut at)
+        if same == shared + more && (known == here || (known == 0 && !own)) && is_date(id[same..]) {
+            found = entry
+            own = known != 0
+        }
+    }
+    found
+}
+
+priv fn plain(c: u8) -> u8 { if c == '.' { '-' } else { std.text.ascii_lower(c) } }
+
+/// Nothing, or the date behind an id: `-20260105`, `-2026-01-05`.
+priv fn is_date(rest: str) -> bool {
+    if rest.is_empty() { return true }
+    if !rest.starts_with("-20") || (rest.len() != 9 && rest.len() != 11) { return false }
+    let b: [u8] = rest
+    for c in b { if c != '-' && !std.text.is_ascii_digit(c) { return false } }
+    true
+}
+
+/// What is behind the id of the entry at `at`, which goes on to the next.
+priv fn read(mut at: u64) -> Facts {
+    let head = MODELS[at]
+    let f = Facts { efforts: MODELS[at + 1] }
+    at += 2
+    f.window = number(mut at)
+    f.output = number(mut at)
+    if head & PRICED != 0 {
+        let p = Price { rates: rates(mut at) }
+        if head & LONG != 0 {
+            p.over = number(mut at)
+            p.long = rates(mut at)
+        }
+        f.price = .Some(p)
+    }
+    f
+}
+
+priv fn rates(mut at: u64) -> Rates { Rates { input: number(mut at), cached: number(mut at), written: number(mut at), output: number(mut at) } }
+
+@inline(never)
+priv fn number(mut at: u64) -> u64 {
+    let n = MODELS[at].to_u64()
+    at += 1
+    if n >= 0x80 {
+        n = (n - 0x80) * 256 + MODELS[at].to_u64()
+        at += 1
+    }
+    NUMBERS[n].to_u64()
+}
+
+// ── the table ───────────────────────────────────────────────────────────────
+//
+// `ROWS` is for us; the compiler makes `MODELS` and `NUMBERS` of it, and only those are in the
+// program. An entry of `MODELS` begins with how many bytes of its id are those of the one before,
+// how many follow, and those; then the server's number with `PRICED` and `LONG`, the efforts, and
+// the row's other numbers: of each its place in `NUMBERS`, in one byte or two.
+
+const PRICED: u8 = 0x80
+const LONG: u8 = 0x40
+const SERVER: u8 = 0x0f
+
+priv struct Packed { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), numbers: Vec<u32> = [] }
+
+priv fn Packed.number(mut p: Packed, digits: str) {
+    let n = (digits.parse_u64() ?? 0).to_u32()
+    let at = p.numbers.len()
+    for i in 0..p.numbers.len() { if p.numbers[i] == n { at = i } }
+    if at == p.numbers.len() { p.numbers.push(n) }
+    if at >= 0x80 { p.bytes.push_byte((at / 256 + 0x80).to_u8()) }
+    p.bytes.push_byte((at % 256).to_u8())
+}
+
+priv fn pack(rows: str) -> Packed {
+    let p = Packed {}
+    let before = ""
+    for row in rows.lines() {
+        let words: Vec<str> = [w.clone() for w in row.split(" ")]
+        if words.len() < 5 { continue }
+        let id = words[0].clone()
+        let same: u64 = 0
+        while same < id.len() && same < before.len() && id.byte(same) == before.byte(same) { same += 1 }
+        p.bytes.push_byte(same.to_u8())
+        p.bytes.push_byte((id.len() - same).to_u8())
+        p.bytes.push_str(id[same..])
+        before = move id
+        let head: u8 = if words.len() > 7 { PRICED | LONG } else if words.len() > 5 { PRICED } else { 0 }
+        for i in 0u64..7u64 { if HOSTS[i].1 == words[1] { head += i.to_u8() + 1 } }
+        p.bytes.push_byte(head)
+        let efforts: u8 = 0
+        for i in 0u64..7u64 { if harness.text.has(words[4], LETTERS[i..i + 1]) { efforts |= 1u8 << i.to_u8() } }
+        p.bytes.push_byte(efforts)
+        p.number(words[2])
+        p.number(words[3])
+        for i in 5..words.len() { for n in words[i].split("/") { p.number(n) } }
+    }
+    p
+}
+
+const MODELS: [u8; 4075] = models()
+const NUMBERS: [u32; 127] = numbers()
+
+/// (An array's length has to be written out: a wrong one does not compile.)
+priv fn models() -> [u8; 4075] {
+    let p = pack(ROWS)
+    let out: [u8; 4075] = [0; 4075]
+    assert p.bytes.len() == out.len()
+    for i in 0..out.len() { out[i] = p.bytes.byte(i) }
+    out
+}
+
+priv fn numbers() -> [u32; 127] {
+    let p = pack(ROWS)
+    let out: [u32; 127] = [0; 127]
+    assert p.numbers.len() == out.len()
+    for i in 0..out.len() { out[i] = p.numbers[i] }
+    out
+}
+
+/// Id, server (`-`: all others), the most it reads and says, efforts (`LETTERS`), rates, from where
+/// on a prompt is long, rates for that. From models.dev; sorted.
+const ROWS: str = r#"
+beam-1-0-501b-a23b - 1048576 131072 lmhxM
+claude-fable-5 - 1000000 128000 lmhxM
+claude-fable-5 anthropic 1000000 128000 lmhxM 10000/1000/12500/50000
+claude-fable-5-1 - 1000000 128000 lmhxM
+claude-fable-5-1 anthropic 1000000 128000 lmhxM 10000/250/12500/50000
+claude-fable-5-2 - 1000000 128000 lmhxM
+claude-fable-5-2 anthropic 1000000 128000 lmhxM 8000/200/10000/40000
+claude-haiku-4-5 - 200000 64000 -
+claude-haiku-4-5 anthropic 200000 64000 - 1000/100/1250/5000
+claude-haiku-5-5 - 1000000 128000 lmhxM
+claude-haiku-5-5 anthropic 1000000 128000 lmhxM 100/10/125/500 100000 500/50/625/2500
+claude-mythos-5 anthropic 1000000 128000 lmhxM 10000/1000/12500/50000
+claude-mythos-5-1 anthropic 1000000 128000 lmhxM 10000/250/12500/50000
+claude-mythos-5-2 anthropic 1000000 128000 lmhxM 8000/200/10000/40000
+claude-opus-4-1 - 200000 32000 -
+claude-opus-4-5 - 200000 64000 lmh
+claude-opus-4-5 anthropic 200000 64000 - 5000/500/6250/25000
+claude-opus-4-6 - 1000000 128000 lmhM
+claude-opus-4-6 anthropic 1000000 128000 lmhM 5000/500/6250/25000
+claude-opus-4-7 - 1000000 128000 lmhxM
+claude-opus-4-7 anthropic 1000000 128000 lmhxM 5000/500/6250/25000
+claude-opus-4-8 - 1000000 128000 lmhxM
+claude-opus-4-8 anthropic 1000000 128000 lmhxM 5000/500/6250/25000
+claude-opus-5 - 1000000 128000 lmhxM
+claude-opus-5 anthropic 1000000 128000 lmhxM 5000/500/6250/25000
+claude-opus-5-5 - 1000000 128000 lmhxM
+claude-opus-5-5 anthropic 1000000 128000 lmhxM 4000/200/5000/20000
+claude-opus-5-6 - 1000000 128000 lmhxM
+claude-opus-5-6 anthropic 1000000 128000 lmhxM 4000/200/5000/20000
+claude-sonnet-4-5 - 200000 64000 -
+claude-sonnet-4-6 - 1000000 128000 lmhM
+claude-sonnet-4-6 anthropic 1000000 128000 lmhM 3000/300/3750/15000
+claude-sonnet-5 - 1000000 128000 lmhxM
+claude-sonnet-5 anthropic 1000000 128000 lmhxM 2000/200/2500/10000
+claude-sonnet-5-5 - 1000000 128000 lmhxM
+claude-sonnet-5-5 anthropic 1000000 128000 lmhxM 2000/100/2500/10000
+claude-sonnet-5-6 - 1000000 128000 lmhxM
+claude-sonnet-5-6 anthropic 1000000 128000 lmhxM 2000/100/2500/10000
+deepseek-flash - 1000000 384000 lhM
+deepseek-flash deepseek 1048576 393216 lhM
+deepseek-flash minimax 1000000 393216 lhM
+deepseek-r1-0528 - 163840 32768 -
+deepseek-v3 - 131072 8192 -
+deepseek-v3-1 - 128000 8192 -
+deepseek-v3-2 - 128000 32768 -
+deepseek-v4-1-flash - 1000000 384000 lhM
+deepseek-v4-1-flash-1017 - 1000000 384000 nlhM
+deepseek-v4-1-flash-1017-fast - 1048576 262144 nlhM
+deepseek-v4-1-flash-1214 - 1000000 384000 nlhM
+deepseek-v4-1-flash-fast - 1000000 65536 nlhM
+deepseek-v4-flash - 1000000 384000 lhM
+deepseek-v4-flash deepseek 1048576 393216 lhM
+deepseek-v4-flash-0731 - 1000000 384000 nlhM
+deepseek-v4-flash-vision-exp - 1000000 262144 nlhM
+deepseek-v4-flash-vision-exp deepseek 1048576 393216 lhM
+deepseek-v4-pro - 1000000 384000 lhM
+deepseek-v4-pro deepseek 1048576 393216 lhM
+deepseek-v4-pro-0813 - 1000000 384000 lhM
+ember-1 - 1048576 131072 nlhM
+ergo-1-0 - 1048568 131072 lmhM
+fugu-max - 1000000 128000 hxM
+fugu-ultra - 1000000 128000 hxM
+gemini-2-5-flash - 1048576 65535 -
+gemini-2-5-flash-lite - 1048576 65535 -
+gemini-2-5-pro - 1048576 65536 -
+gemini-3-1-flash-lite - 1048576 65536 ilmh
+gemini-3-1-pro-preview - 1048576 65536 lmh
+gemini-3-1-pro-preview-customtools - 1048576 65536 lmh
+gemini-3-5-flash - 1048576 65536 ilmh
+gemini-3-5-flash-lite - 1048576 65536 ilmh
+gemini-3-6-flash - 1048576 65536 ilmh
+gemini-3-7-flash - 1048576 65536 lmh
+gemini-3-8-flash - 1048576 65536 lmh
+gemini-3-flash-preview - 1048576 65536 ilmh
+gemini-4-argon - 1048576 65536 lmh
+gemini-4-carbon - 1048576 65536 lmh
+gemini-4-hydrogen - 1048576 65536 lmhx
+gemini-4-neon - 1048576 65536 lmhx
+gemini-helium - 1048576 65536 ilmhx
+gemma-3-12b-it - 131072 16384 -
+gemma-3-27b-it - 128000 16384 -
+gemma-4-26b-a4b-it - 262144 32768 -
+gemma-4-31b-it - 262000 32768 -
+glm-4-32b-0414-128k zai 128000 16384 - 100/100/100/100
+glm-4-5 - 128000 98304 -
+glm-4-5 zai 131072 98304 - 600/110/600/2200
+glm-4-5-air - 128000 98304 -
+glm-4-5-air zai 131072 98304 - 200/30/200/1100
+glm-4-5-flash zai 131072 98304 - 0/0/0/0
+glm-4-5v - 65536 16000 -
+glm-4-5v zai 65536 16384 - 600/110/600/1800
+glm-4-6 - 200000 131072 -
+glm-4-6 zai 202752 131072 - 600/110/600/2200
+glm-4-6v - 131072 32768 -
+glm-4-6v zai 131072 32768 - 300/50/300/900
+glm-4-6v-flash zai 131072 32768 - 0/0/0/0
+glm-4-7 - 202752 131072 -
+glm-4-7 zai 202752 131072 - 600/110/600/2200
+glm-4-7-flash - 131072 128000 -
+glm-4-7-flash zai 202752 131072 - 0/0/0/0
+glm-4-7-flashx - 200000 128000 -
+glm-4-7-flashx zai 202752 131072 - 70/10/70/400
+glm-5 - 202752 128000 -
+glm-5 zai 202752 131072 - 1000/200/1000/3200
+glm-5-1 - 202752 128000 -
+glm-5-1 zai 202752 131072 - 1400/260/1400/4400
+glm-5-2 - 1000000 131072 hM
+glm-5-2 zai 1000000 131072 hM 1400/260/1400/4400
+glm-5-2-fast - 1000000 131072 h
+glm-5-3 - 1000000 131072 lhM
+glm-5-3 zai 1000000 131072 lhM 1400/260/1400/4400
+glm-5-3-fast - 1000000 131072 lhM
+glm-5-3-flash - 1000000 131072 lhM
+glm-5-3-flash zai 1000000 131072 lhM 150/30/150/500
+glm-5-3-flashx - 1000000 131072 lhM
+glm-5-3-flashx zai 1000000 131072 lhM 370/75/370/1250
+glm-5-3-flashx-legal - 1000000 131072 lhM
+glm-5-3-flashx-legal zai 1000000 131072 lhM 370/75/370/1250
+glm-5-4 - 1000000 131072 lhM
+glm-5-4 zai 1000000 131072 lhM 1400/260/1400/4400
+glm-5-turbo - 200000 131072 -
+glm-5-turbo zai 202752 131072 - 1200/240/1200/4000
+glm-5v-turbo - 202752 131072 -
+glm-5v-turbo zai 202752 131072 - 1200/240/1200/4000
+gpt-4-1 - 1047576 32768 -
+gpt-4-1 openai 1047576 32768 - 2000/500/2000/8000
+gpt-4-1-mini - 1047576 32768 -
+gpt-4-1-mini openai 1047576 32768 - 400/100/400/1600
+gpt-4-1-nano - 1047576 32768 -
+gpt-4o - 128000 16384 -
+gpt-4o openai 128000 16384 - 2500/1250/2500/10000
+gpt-4o-mini - 128000 16384 -
+gpt-4o-mini openai 128000 16384 - 150/75/150/600
+gpt-5 - 272000 128000 ilmh
+gpt-5-1 - 272000 128000 nlmh
+gpt-5-1 openai 272000 128000 nlmh 1250/125/1250/10000
+gpt-5-1-codex - 272000 128000 lmh
+gpt-5-1-codex-max - 272000 128000 lmhx
+gpt-5-1-codex-mini - 272000 128000 lmh
+gpt-5-2 - 272000 128000 nlmhx
+gpt-5-2 openai 272000 128000 nlmhx 1750/175/1750/14000
+gpt-5-2-codex - 272000 128000 lmhx
+gpt-5-2-pro - 272000 128000 mhx
+gpt-5-2-pro openai 272000 128000 mhx 21000/21000/21000/168000
+gpt-5-3-codex - 272000 128000 nlmhx
+gpt-5-3-codex openai 272000 128000 nlmhx 1750/175/1750/14000
+gpt-5-4 - 922000 128000 nlmhx
+gpt-5-4 openai 922000 128000 nlmhx 2500/250/2500/15000 272000 5000/500/5000/22500
+gpt-5-4-mini - 272000 128000 nlmhx
+gpt-5-4-mini openai 272000 128000 nlmhx 750/75/750/4500
+gpt-5-4-nano - 272000 128000 nlmhx
+gpt-5-4-nano openai 272000 128000 nlmhx 200/20/200/1250
+gpt-5-4-pro - 922000 128000 mhx
+gpt-5-4-pro openai 922000 128000 mhx 30000/30000/30000/180000 272000 60000/60000/60000/270000
+gpt-5-5 - 922000 128000 nlmhx
+gpt-5-5 openai 922000 128000 nlmhx 5000/500/5000/30000 272000 10000/1000/10000/45000
+gpt-5-5-pro - 922000 128000 mhx
+gpt-5-5-pro openai 922000 128000 mhx 30000/30000/30000/180000 272000 60000/60000/60000/270000
+gpt-5-6 openai 922000 128000 nlmhxM 5000/500/6250/30000 272000 10000/1000/12500/45000
+gpt-5-6-luna - 922000 128000 nlmhxM
+gpt-5-6-luna openai 922000 128000 nlmhxM 200/20/250/1200 272000 400/40/500/1800
+gpt-5-6-sol - 922000 128000 nlmhxM
+gpt-5-6-sol openai 922000 128000 nlmhxM 5000/500/6250/30000 272000 10000/1000/12500/45000
+gpt-5-6-terra - 922000 128000 nlmhxM
+gpt-5-6-terra openai 922000 128000 nlmhxM 2000/200/2500/12000 272000 4000/400/5000/18000
+gpt-5-codex - 272000 128000 lmh
+gpt-5-mini - 272000 128000 ilmh
+gpt-5-nano - 272000 128000 ilmh
+gpt-5-pro - 272000 128000 h
+gpt-6-1-sol - 922000 128000 lmhxM
+gpt-6-1-sol openai 922000 128000 lmhxM 2000/100/2500/10000 272000 4000/200/5000/15000
+gpt-6-1-sol-healthcare openai 922000 128000 lmhxM 2000/100/2000/10000 272000 4000/200/4000/15000
+gpt-6-1-terra - 922000 128000 nlmhxM
+gpt-6-1-terra openai 922000 128000 nlmhxM 1000/50/1250/5000 272000 2000/100/2500/7500
+gpt-6-1-terra-healthcare openai 922000 128000 nlmhxM 1000/50/1250/5000 272000 2000/100/2500/7500
+gpt-6-2-astra - 922000 128000 lmhxM
+gpt-6-2-astra openai 922000 128000 lmhxM 8000/400/10000/40000 272000 16000/800/20000/60000
+gpt-6-2-astra-healthcare openai 922000 128000 lmhxM 8000/400/10000/40000 272000 16000/800/20000/60000
+gpt-6-2-sol - 922000 128000 lmhxM
+gpt-6-2-sol openai 922000 128000 lmhxM 2000/100/2500/10000 272000 4000/200/5000/15000
+gpt-6-2-sol-healthcare openai 922000 128000 lmhxM 2000/100/2500/10000 272000 4000/200/5000/15000
+gpt-6-3-astra - 922000 128000 lmhxM
+gpt-6-3-astra openai 922000 128000 lmhxM 8000/400/10000/40000 272000 16000/800/20000/60000
+gpt-6-3-astra-healthcare openai 922000 128000 lmhxM 8000/400/10000/40000 272000 16000/800/20000/60000
+gpt-6-astra - 922000 128000 lmhxM
+gpt-6-astra openai 922000 128000 lmhxM 10000/1000/12500/50000 272000 20000/2000/25000/75000
+gpt-6-astra-healthcare openai 922000 128000 lmhxM 10000/1000/10000/50000 272000 20000/2000/20000/75000
+gpt-6-luna - 922000 128000 nlmhxM
+gpt-6-luna openai 922000 128000 nlmhxM 100/10/125/500 272000 200/20/250/750
+gpt-6-luna-healthcare openai 922000 128000 nlmhxM 100/10/125/500 272000 200/20/250/750
+gpt-6-sol - 922000 128000 nlmhxM
+gpt-6-sol openai 922000 128000 nlmhxM 2000/200/2500/10000 272000 4000/400/5000/15000
+gpt-daybreak-blue-latest openai 922000 128000 nlmhxM 5000/500/6250/30000 272000 10000/1000/12500/45000
+gpt-daybreak-red-latest openai 272000 128000 nlmhxM 12500/1250/15625/75000
+gpt-oss-120b - 131000 65536 lmh
+gpt-oss-20b - 131000 32766 lmh
+gpt-oss-safeguard-20b - 131072 65536 lmh
+grok-4-1-fast-reasoning - 128000 30000 -
+grok-4-20-0309-non-reasoning xai 1000000 30000 - 1250/200/1250/2500 200000 2500/400/2500/5000
+grok-4-20-0309-reasoning xai 1000000 30000 - 1250/200/1250/2500 200000 2500/400/2500/5000
+grok-4-20-non-reasoning - 1000000 30000 -
+grok-4-20-reasoning - 1000000 30000 -
+grok-4-3 - 1000000 30000 nlmh
+grok-4-3 xai 1000000 30000 nlmhx 1250/200/1250/2500 200000 2500/400/2500/5000
+grok-4-5 - 500000 500000 lmh
+grok-4-5 xai 500000 500000 lmhx 2000/300/2000/6000 200000 4000/600/4000/12000
+grok-4-6 - 500000 450000 lmhx
+grok-4-6 xai 500000 500000 lmhx 2000/500/2000/6000 200000 4000/1000/4000/12000
+grok-4-7 - 500000 500000 lmhx
+grok-4-7 xai 500000 500000 lmhx 2000/500/2000/6000 200000 4000/1000/4000/12000
+hy3 - 192000 128000 nlh
+hy4 - 983040 65536 nh
+hy4-flash - 983040 65536 nh
+hy4-preview - 983040 65536 nh
+inkling - 262144 65536 nilmh
+inkling-2-mini - 1048576 65536 nilmhxM
+inkling-2-small - 524288 131072 nilmhM
+inkling-small - 524288 262144 nilmhM
+kimi-k2-5 - 262144 98304 -
+kimi-k2-6 - 262144 256000 -
+kimi-k2-6 moonshotai 262144 262144 - 950/160/950/4000
+kimi-k2-7-code - 262144 256000 -
+kimi-k2-7-code moonshotai 262144 262144 - 950/190/950/4000
+kimi-k2-7-code-highspeed - 262144 65536 -
+kimi-k2-7-code-highspeed moonshotai 262144 262144 - 1900/380/1900/8000
+kimi-k2-thinking - 256000 100000 -
+kimi-k3 - 1048576 1024000 lhM
+kimi-k3 moonshotai 1048576 1048576 lhM 3000/300/3000/15000
+kimi-k3-1-pro - 1048576 943718 lhM
+kimi-k3-1-pro moonshotai 1048576 1048576 lhM 2000/200/2000/10000
+kimi-k3-1-pro-highspeed - 1048576 1048576 lhM
+kimi-k3-1-pro-highspeed moonshotai 1048576 1048576 lhM 4000/200/4000/20000
+kimi-k3-fast - 1000000 1000000 lmhM
+ling-3-0-flash - 262144 32768 -
+ling-3-1-flash - 262144 32768 -
+ling-3-2-flash - 262144 32768 -
+llama-3-1-8b-instruct - 128000 4096 -
+llama-3-3-70b-instruct - 128000 16384 -
+mimo-v2-6-flash - 1048576 131072 -
+mimo-v2-6-pro - 1048576 131072 -
+mimo-v2-6-pro-ultraspeed - 1048576 131072 -
+minimax-m2 - 204000 128000 -
+minimax-m2 minimax 204800 131072 - 300/300/300/1200
+minimax-m2-1 - 200000 131072 -
+minimax-m2-1 minimax 204800 131072 - 300/30/375/1200
+minimax-m2-5 - 196608 65536 -
+minimax-m2-5 minimax 204800 131072 - 300/30/375/1200
+minimax-m2-5-highspeed - 204800 131072 -
+minimax-m2-5-highspeed minimax 204800 131072 - 600/30/600/2400
+minimax-m2-7 - 196608 131072 -
+minimax-m2-7 minimax 204800 131072 - 300/60/375/1200
+minimax-m2-7-highspeed - 204800 131072 -
+minimax-m2-7-highspeed minimax 204800 131072 - 600/60/600/2400
+minimax-m3 - 524288 262144 -
+minimax-m3 minimax 1000000 524288 - 300/60/300/1200 512000 600/120/600/2400
+minimax-m3-1-flash - 1000000 524288 lmhxM
+minimax-m3-1-flash minimax 1000000 524288 lmhxM 150/15/150/600
+minimax-m4 - 1000000 262144 lmhxM
+minimax-m4 minimax 1000000 262144 lmhxM 800/50/800/3100
+minimax-m4-highspeed - 1000000 262144 lmhxM
+minimax-m4-highspeed minimax 1000000 262144 lmhxM 1600/100/1600/6200
+ministral-14b-2512 - 262144 209715 -
+ministral-3b-2512 - 131072 104857 -
+ministral-8b-2512 - 262144 209715 -
+mistral-5-flash - 1048576 262144 lhM
+mistral-5-nano - 1048576 262144 lhM
+mistral-large-2512 - 262144 128000 -
+mistral-large-4 - 524288 262144 h
+mistral-medium-3-5 - 262144 209715 nh
+mistral-small-2603 - 262144 209715 nh
+muse-ember-1-0 - 1048576 524288 ilmhxM
+muse-ember-1-1 - 1048576 524288 ilmhxM
+muse-glimmer-1-5 - 1048576 943718 lmhx
+muse-glimmer-30b - 131072 32768 lmhx
+muse-spark-1-1 - 1048576 131072 ilmhx
+muse-spark-1-2 - 1048576 131072 ilmhx
+muse-spark-1-3 - 1048576 131072 ilmhxM
+muse-spark-open - 1048576 131072 lmhx
+muse-wonder-1-0 - 1048576 131072 ilmhxM
+nemotron-3-5-super-vl - 262144 8192 nh
+nemotron-3-super-120b-a12b - 262144 16384 nlm
+nemotron-3-ultra-550b-a55b - 262144 65536 nmh
+o3 - 200000 100000 lmh
+qwen-flash - 1000000 32768 -
+qwen-plus - 1000000 32768 -
+qwen3-14b - 40960 16384 -
+qwen3-235b-a22b-instruct-2507 - 250000 16384 -
+qwen3-30b-a3b - 40960 8192 -
+qwen3-30b-a3b-instruct-2507 - 262000 16384 -
+qwen3-32b - 40000 16384 -
+qwen3-5-122b-a10b - 262144 65536 -
+qwen3-5-27b - 262144 65536 -
+qwen3-5-35b-a3b - 262144 65536 -
+qwen3-5-397b-a17b - 262000 65536 -
+qwen3-5-9b - 262144 32768 -
+qwen3-5-flash - 1000000 65536 -
+qwen3-5-plus - 1000000 65536 -
+qwen3-6-27b - 256000 32768 -
+qwen3-6-35b-a3b - 262144 65536 -
+qwen3-6-flash - 1000000 65536 -
+qwen3-6-plus - 991000 65536 -
+qwen3-7-flash - 991000 65536 -
+qwen3-7-max - 1000000 67072 -
+qwen3-7-plus - 1000000 65536 -
+qwen3-8-2-4t-a95b - 262144 131072 lmx
+qwen3-8-27b - 262144 128000 lmx
+qwen3-8-flash - 1000000 131072 lmx
+qwen3-8-flash-next - 262144 64000 lmx
+qwen3-8-max - 1000000 131072 lmx
+qwen3-8-max-0902 - 991000 131072 lmx
+qwen3-8-omni-flash - 1000000 131072 nlmx
+qwen3-coder-30b-a3b-instruct - 262000 65536 -
+qwen3-coder-480b-a35b-instruct - 262000 65536 -
+qwen3-coder-flash - 1000000 65536 -
+qwen3-coder-next - 262144 65536 -
+qwen3-next-80b-a3b-instruct - 131072 16384 -
+qwen3-vl-235b-a22b-instruct - 131072 32768 -
+qwen3-vl-30b-a3b-instruct - 131072 16384 -
+qwen3-vl-8b-instruct - 262000 32768 -
+qwen3-vl-plus - 262000 32768 -
+qwen4-35b-a3b - 991808 65536 nlhx
+qwen4-max - 1000000 131072 nlhx
+step-3-5-flash - 256000 256000 lh
+step-3-7-flash - 256000 256000 lmh
+step-5 - 1000000 64000 lmhxM
+step-5-preview - 1000000 65536 lmh
+"#

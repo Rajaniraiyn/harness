@@ -1,0 +1,256 @@
+/// The hub as a model: two front ends that come, say something, stop the turn, leave or quit, in
+/// every order, while a model and a command answer; and the real `Hub` held against it, from every
+/// state with everything that can happen there.
+namespace harness.hub
+
+@derive(Eq, Hash, Show, Copy)
+priv enum Phase { Idle, Calling, Running }
+
+@derive(Eq, Hash, Show, Copy)
+priv struct S {
+    /// Who watches.
+    here: [bool; 2] = [false, false]
+    session: bool = false
+    /// Something was said in it.
+    begun: bool = false
+    phase: Phase = Phase.Idle
+    /// Said during the turn, and not heard: by each, and by some who left since.
+    queued: [u8; 2] = [0, 0]
+    left: u8 = 0
+    /// Nobody needs the hub.
+    over: bool = false
+    /// What each sees is the session's log, once and in its order; every turn in it ends once.
+    same: bool = true
+    ends: bool = true
+    // How often somebody still comes, and how much there is to say.
+    comes: u8 = 3
+    says: u8 = 3
+    calls: u8 = 2
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum A { Come(u8), Go(u8), Quit(u8), Say(u8), Unsay(u8), Cancel(u8), Reply, Call, Exit, Wait }
+
+@derive(Eq, Copy)
+priv enum Fault { None, EndsWithViewers, ForgetsQueued, NeverOver }
+
+@derive(Copy)
+priv struct Viewers { fault: Fault = Fault.None }
+
+priv fn set<T: Copy>(a: [T; 2], i: u8, to: T) -> [T; 2] { if i == 0 { [to, a[1]] } else { [a[0], to] } }
+priv fn waits(s: S) -> bool { s.queued[0] + s.queued[1] + s.left > 0 }
+
+/// The turn is over; what nobody heard begins the next.
+priv fn ended(s: S) -> S { S { phase: if waits(s) { .Calling } else { .Idle }, queued: [0, 0], left: 0, ..s } }
+
+/// `i` is gone. What it said stays.
+priv fn gone(s: S, i: u8) -> S {
+    let s = S { here: set(s.here, i, false), left: s.left + s.queued[i.to_u64()], queued: set(s.queued, i, 0), ..s }
+    if s.here[0] || s.here[1] || s.phase is .Calling | .Running || s.begun { s } else { none(s) }
+}
+priv fn none(s: S) -> S { S { session: false, begun: false, phase: .Idle, queued: [0, 0], left: 0, ..s } }
+
+impl verify.Model<S, A> for Viewers {
+    fn init(_m: Self, mut out: Vec<S>) { out.push(S {}) }
+    fn actions(_m: Self, _s: S, mut out: Vec<A>) {
+        for i in 0u8..2u8 { for a in [A.Come(i), A.Go(i), A.Quit(i), A.Say(i), A.Unsay(i), A.Cancel(i)] { out.push(a) } }
+        for a in [A.Reply, A.Call, A.Exit, A.Wait] { out.push(a) }
+    }
+    fn step(m: Self, s: S, a: A) -> Option<S> {
+        if s.over { return .None }
+        let who = match a { .Go(i) | .Quit(i) | .Say(i) | .Unsay(i) | .Cancel(i) => if s.here[i.to_u64()] { i } else { return .None }, _ => 0 }
+        match a {
+            .Come(i) => if s.here[i.to_u64()] || s.comes == 0 { .None } else { .Some(S { here: set(s.here, i, true), session: true, comes: s.comes - 1, ..s }) },
+            .Go(_) => .Some(gone(s, who)),
+            .Quit(_) => {
+                let last = !s.here[1 - who.to_u64()]
+                if last || m.fault is .EndsWithViewers { .Some(none(S { here: set(s.here, who, false), ..s })) } else { .Some(gone(s, who)) }
+            }
+            .Say(_) => {
+                if s.says == 0 { return .None }
+                let s = S { says: s.says - 1, begun: true, ..s };
+                .Some(if s.phase is .Idle { S { phase: .Calling, ..s } } else { S { queued: set(s.queued, who, s.queued[who.to_u64()] + 1), ..s } })
+            }
+            .Unsay(_) => if s.queued[who.to_u64()] == 0 { .None } else { .Some(S { queued: set(s.queued, who, 0), ..s }) },
+            .Cancel(_) => if s.phase is .Idle { .None } else { .Some(ended(s)) },
+            .Reply => if !(s.phase is .Calling) { .None } else { .Some(if m.fault is .ForgetsQueued { S { phase: .Idle, ..s } } else { ended(s) }) },
+            .Call => if s.phase is .Calling && s.calls > 0 { .Some(S { phase: .Running, calls: s.calls - 1, ..s }) } else { .None },
+            .Exit => if s.phase is .Running { .Some(S { phase: .Calling, queued: [0, 0], left: 0, ..s }) } else { .None },
+            .Wait => if s.here[0] || s.here[1] || !(s.phase is .Idle) || m.fault is .NeverOver { .None } else { .Some(S { over: true, ..s }) },
+        }
+    }
+    fn check(_m: Self, s: S, mut broken: Vec<verify.FailureId>) {
+        if (s.here[0] || s.here[1] || !(s.phase is .Idle)) && !s.session { broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("stays"))) }
+        if waits(s) && s.phase is .Idle { broken.push(verify.FailureId.invariant("said", verify.FailureKind.Custom("heard"))) }
+        if !s.same || !s.ends { broken.push(verify.FailureId.invariant("shown", verify.FailureKind.Custom("once"))) }
+    }
+}
+
+impl verify.Named<A> for Viewers { fn action_name(_m: Self, a: A) -> str { "$a" } }
+
+@derive(Eq, Hash, Copy)
+priv enum Pred { Busy, Idle, Left, Over }
+@derive(Eq, Hash, Copy)
+priv enum Law { Server, Command, Clock }
+
+impl verify.Temporal<S, A, Pred, Law> for Viewers {
+    fn holds(_m: Self, p: Pred, s: S) -> bool {
+        // (Gone for good: there is nobody left with anything to say.)
+        let left = !s.here[0] && !s.here[1]
+        match p { .Busy => !(s.phase is .Idle), .Idle => s.phase is .Idle, .Left => left, .Over => s.over || !left }
+    }
+    fn law(_m: Self, a: A) -> Option<Law> { match a { .Reply | .Call => .Some(.Server), .Exit => .Some(.Command), .Wait => .Some(.Clock), _ => .None } }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .Server => 0, .Command => 1, .Clock => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.LeadsTo { trigger: .Busy, response: .Idle })
+        props.push(.LeadsTo { trigger: .Left, response: .Over })
+        for law in [Law.Server, Law.Command, Law.Clock] { fair.push(.Weak { law }) }
+    }
+}
+
+// ── the real one ────────────────────────────────────────────────────────────
+
+/// What a front end has seen.
+priv struct Eyes { conn: u64 = 0, viewer: u64 = 0, heard: harness.proto.Reader = harness.proto.Reader.new(), log: harness.log.Log = harness.log.Log.new() }
+
+priv struct Real { hub: Hub, eyes: Vec<Eyes>, now: u64 = SECOND, request: u64 = 0, command: u64 = 0, comes: u8 = 3, says: u8 = 3, calls: u8 = 2 }
+
+priv fn Real.ask(mut r: Real, i: u64, ask: harness.proto.Ask) needs { Disk } {
+    let w = std.bytes.Bytes.new()
+    harness.proto.put_ask(mut w, ask)
+    r.hub.receive(r.eyes[i].conn, w, r.now)
+}
+
+priv fn Real.apply(mut r: Real, a: A) needs { Disk } {
+    match a {
+        .Come(i) => {
+            let i = i.to_u64()
+            r.comes -= 1
+            let there = if r.hub.sessions.is_empty() { 0 } else { r.hub.sessions[0].id }
+            r.eyes[i] = Eyes { conn: r.hub.connect(r.now) }
+            r.ask(i, .Open(harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_COMPACT=0"] }))
+            if there != 0 { r.ask(i, .Attach(.Running(there))) }
+        }
+        .Go(i) => r.leave(i.to_u64()),
+        .Quit(i) => {
+            r.ask(i.to_u64(), .Quit)
+            r.leave(i.to_u64())
+        }
+        .Say(i) => {
+            r.says -= 1
+            r.ask(i.to_u64(), .Say("hi"))
+        }
+        .Unsay(i) => r.ask(i.to_u64(), .Unsay),
+        .Cancel(i) => r.ask(i.to_u64(), .Cancel),
+        .Reply => r.answer("{\"type\":\"text\",\"text\":\"\"}", "{\"type\":\"text_delta\",\"text\":\"yes\"}", "end_turn"),
+        .Call => {
+            r.calls -= 1
+            r.answer("{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"sh\",\"input\":{}}", "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}", "tool_use")
+        }
+        .Exit => r.hub.finished(r.command, 0, r.now),
+        .Wait => {
+            r.now += IDLE
+            if r.now >= r.hub.deadline() { r.hub.tick(r.now) }
+        }
+    }
+    for d in std.mem.take(mut r.hub.io.todo) { match d { .Fetch { id, .. } => r.request = id, .Run { id, .. } => r.command = id, _ => {} } }
+    for i in 0u64..2u64 {
+        for c in mut r.hub.io.conns {
+            if c.id != r.eyes[i].conn { continue }
+            r.eyes[i].heard.push(c.out)
+            c.out.clear()
+        }
+        while r.eyes[i].heard.tell() is .Some(t) {
+            match t {
+                .Opened { viewer, .. } => {
+                    r.eyes[i].viewer = viewer
+                    r.eyes[i].log = harness.log.Log.new()
+                }
+                .Event(e) => r.eyes[i].log.push(e.clone()),
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Real.leave(mut r: Real, i: u64) needs { Disk } {
+    r.hub.gone(r.eyes[i].conn, r.now)
+    r.eyes[i] = Eyes {}
+}
+
+priv fn Real.answer(mut r: Real, block: str, delta: str, stop: str) needs { Disk } {
+    let id = r.request
+    for e in ["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":$delta}", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":2}}", "{\"type\":\"message_stop\"}"] {
+        r.hub.piece(id, "data: $e\n\n", r.now)
+    }
+    r.hub.ended(id, .None, r.now)
+}
+
+priv fn Real.observe(r: Real) -> S {
+    let here = [r.eyes[0].conn != 0, r.eyes[1].conn != 0]
+    let s = S { here, over: r.hub.is_over(r.now), comes: r.comes, says: r.says, calls: r.calls }
+    if r.hub.sessions.is_empty() { return s }
+    let real = r.hub.sessions[0]
+    let queued: [u8; 2] = [0, 0]
+    let left: u8 = 0
+    for (by, _) in real.queue { if here[0] && by == r.eyes[0].viewer { queued[0] += 1 } else if here[1] && by == r.eyes[1].viewer { queued[1] += 1 } else { left += 1 } }
+    // An end follows something, and something is said before the next turn does anything.
+    let ends = true
+    let open = false
+    for e in real.log.events {
+        if e is .Done { .. } | .Cancelled(_) {
+            ends = ends && open
+            open = false
+        } else {
+            ends = ends && (open || e is .Said { .. })
+            open = true
+        }
+    }
+    let same = r.hub.sessions.len() == 1 && r.hub.is_sound()
+    for i in 0u64..2u64 { if here[i] { same = same && r.eyes[i].log.events == real.log.events } }
+    S {
+        session: true, begun: !real.log.events.is_empty(), queued, left, same, ends: ends && open == real.agent.is_busy(),
+        phase: match real.agent.state { .Idle => .Idle, .Running => .Running, _ => .Calling }, ..s
+    }
+}
+
+test "whoever comes, speaks or leaves: every turn ends once, and all see the same" {
+    let sp = verify.spec<Viewers, S, A>(Viewers {})
+    sp.liveness(sp.explore(.{ name: "viewers" }), name: "viewers")
+}
+
+priv fn explored(fault: Fault) -> verify.Proof<A> { verify.spec<Viewers, S, A>(Viewers { fault }).try_explore(.{ name: "viewers" }).verdict }
+
+test "bugs put into that model are found" {
+    let never = verify.spec<Viewers, S, A>(Viewers { fault: .NeverOver })
+    verify.assert_all_break([
+        verify.breaks("ends with viewers", explored(.EndsWithViewers), op: .Some("session")),
+        verify.breaks("forgets what was said", explored(.ForgetsQueued), op: .Some("said")),
+        verify.breaks("never over", never.try_liveness(never.explore(.{ name: "viewers" }), .{ name: "viewers" }), .{}),
+    ])
+}
+
+test "Hub does the same" {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+        let m = Viewers {}
+        let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "", env: [] }
+        // Each state once, with a hub that is in it.
+        let known: std.Set<S> = std.Set.new()
+        let todo: Vec<(S, Real)> = [(S {}, Real { hub: Hub.new(true, move machine, SECOND), eyes: [Eyes {}, Eyes {}] })]
+        let _ = known.insert(S {})
+        let edges: u64 = 0
+        while todo.try_pop() is .Some((s, real)) {
+            let all: Vec<A> = []
+            verify.Model.actions(m, s, mut all)
+            for a in all {
+                let .Some(next) = verify.Model.step(m, s, a) else { continue }
+                let there = real.clone()
+                there.apply(a)
+                assert (s, a, there.observe()) == (s, a, next)
+                edges += 1
+                if known.insert(next) { todo.push((next, move there)) }
+            }
+        }
+        assert edges > 1000
+    }
+}

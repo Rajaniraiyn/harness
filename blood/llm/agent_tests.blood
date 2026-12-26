@@ -24,8 +24,12 @@ priv struct S {
     open: u8 = 0
     /// Said, and not yet part of a request.
     queued: u8 = 0
+    /// How many replies in a row hit their limit.
+    lengths: u8 = 0
     last: Last = Last.Nothing
     sum: Sum = Sum.No
+    /// There is more than one message (but for what asks for a summary).
+    many: bool = false
     /// What `last` was before a summary was asked for.
     under: Last = Last.Nothing
     /// The model reads no more than there is once it has replied;
@@ -50,6 +54,8 @@ priv enum A {
     Chunk,
     /// The connection closes early; the server refuses for good; the reply hits its limit.
     Cut, Fail, Length,
+    /// The server says that the model cannot read that much.
+    Long,
     /// The reply is complete, without calls.
     End,
     /// Complete, with two calls. The bits say which can be run.
@@ -68,21 +74,30 @@ priv struct Turn { fault: Fault = Fault.None }
 /// The next request goes out, with all that waited (but for one that asks for a summary).
 priv fn sent(s: S, retries: u8) -> S {
     if !(s.sum is .No) { return S { phase: .Calling, retries, shown: false, ..s } }
-    S { phase: .Calling, retries, shown: false, open: 0, queued: 0, last: if s.queued > 0 { .User } else { s.last }, ..s }
+    let s = if s.queued > 0 { with(s, .User) } else { s }
+    S { phase: .Calling, retries, shown: false, open: 0, queued: 0, ..s }
 }
+
+/// One message more.
+priv fn with(s: S, last: Last) -> S { S { many: s.many || !(s.last is .Nothing), last, ..s } }
 
 /// It asks to go on, with something said before or not; or for a summary first.
 priv fn go_on(s: S, says: bool) -> S {
     if s.full && s.replied { return sum_up(s, .GoOn(says)) }
-    sent(S { last: if says { .User } else { s.last }, ..s }, 0)
+    sent(if says { with(s, .User) } else { s }, 0)
 }
 priv fn sum_up(s: S, sum: Sum) -> S { sent(S { sum, under: s.last, last: .User, open: 0, ..s }, 0) }
 
 /// The turn is over; what was said of a reply stays, without its calls. `told`: with its usage.
 priv fn kept(s: S, told: bool) -> S {
-    let s = S { phase: .Idle, retries: 0, queued: 0, ..s }
-    if !(s.sum is .No) { return S { sum: .No, shown: false, under: .Nothing, last: if s.sum is .GoOn(true) { .User } else { s.under }, ..s } }
-    S { shown: false, last: if s.shown { .Reply } else { s.last }, replied: s.replied || (s.shown && told), ..s }
+    let s = S { phase: .Idle, retries: 0, queued: 0, lengths: 0, ..s }
+    if !(s.sum is .No) { return unsummed(s) }
+    said(s, told)
+}
+priv fn said(s: S, told: bool) -> S { if s.shown { S { shown: false, replied: s.replied || told, ..with(s, .Reply) } } else { s } }
+priv fn unsummed(s: S) -> S {
+    let s = S { shown: false, last: s.under, under: .Nothing, ..s }
+    S { sum: .No, ..if s.sum is .GoOn(true) { with(s, .User) } else { s } }
 }
 
 impl verify.Model<S, A> for Turn {
@@ -90,7 +105,7 @@ impl verify.Model<S, A> for Turn {
 
     fn actions(_m: Self, _s: S, mut out: Vec<A>) {
         // All of them, always: `step` says which mean something.
-        for a in [A.Say, A.Cancel, A.Compact, A.Fill, A.Chunk, A.Cut, A.Fail, A.Length, A.End, A.Retry] { out.push(a) }
+        for a in [A.Say, A.Cancel, A.Compact, A.Fill, A.Chunk, A.Cut, A.Fail, A.Length, A.Long, A.End, A.Retry] { out.push(a) }
         for bits in 0u8..4u8 { out.push(.Calls(bits)) }
         for n in 0u8..2u8 { out.push(.Answer(n)) }
     }
@@ -109,7 +124,7 @@ impl verify.Model<S, A> for Turn {
                 .Idle => .None,
                 .Running => {
                     let last: Last = if m.fault is .CancelForgetsCalls { .Calls } else { .Tools };
-                    .Some(S { phase: .Idle, open: 0, queued: 0, last, ..s })
+                    .Some(S { phase: .Idle, open: 0, queued: 0, ..with(s, last) })
                 }
                 _ => .Some(kept(s, false)),
             },
@@ -117,19 +132,33 @@ impl verify.Model<S, A> for Turn {
             .Cut => {
                 if !calling { return .None }
                 let silent = !s.shown || !(s.sum is .No)
-                if s.retries < 4 && (silent || m.fault is .RepeatsItself) {
-                    return .Some(S { phase: .Waiting, repeated: !silent, shown: false, ..s })
-                }
-                .Some(kept(s, false))
+                if s.retries == 8 { return .Some(kept(s, false)) }
+                if m.fault is .RepeatsItself { return .Some(S { phase: .Waiting, repeated: !silent, shown: false, ..s }) }
+                // What was said stays, and is not said again.
+                .Some(S { phase: .Waiting, ..if silent { S { shown: false, ..s } } else { said(s, false) } })
             }
             .Fail => if calling { .Some(kept(s, false)) } else { .None },
-            .Length => if calling { .Some(kept(s, true)) } else { .None },
+            .Length => {
+                if !calling { return .None }
+                if !(s.sum is .No) || s.lengths == 3 { return .Some(kept(s, true)) };
+                .Some(go_on(S { lengths: s.lengths + 1, ..said(s, true) }, s.shown))
+            }
+            .Long => {
+                if !calling { return .None }
+                if (s.shown && s.sum is .No) || s.sum is .Stop || (!s.many && s.sum is .No) {
+                    // (It reads less than there was, all the same.)
+                    return .Some(kept(S { full: s.full || (s.replied && !(s.shown && s.sum is .No)), ..s }, false))
+                }
+                // Only the beginning and the end of it are left, as one message.
+                let s = S { full: s.full || s.replied, sum: .No, under: .Nothing, shown: false, last: .User, many: false, replied: false, ..s };
+                .Some(sent(s, s.retries))
+            }
             .End => {
                 if !calling { return .None }
                 if s.sum is .No || !s.shown { return .Some(kept(s, true)) }
                 // All there is now is the summary, and what was to be said.
-                let next = S { phase: .Idle, retries: 0, shown: false, sum: .No, under: .Nothing, last: .User, replied: false, ..s }
-                if s.sum is .Stop { return .Some(S { queued: 0, ..next }) }
+                let next = S { phase: .Idle, retries: 0, shown: false, sum: .No, under: .Nothing, last: .User, many: false, replied: false, ..s }
+                if s.sum is .Stop { return .Some(S { queued: 0, lengths: 0, ..next }) }
                 .Some(sent(if m.fault is .ForgetsWhatWasSaid { S { last: .Nothing, ..next } } else { next }, 0))
             }
             .Calls(bits) => {
@@ -137,18 +166,20 @@ impl verify.Model<S, A> for Turn {
                 let s = S { rounds: s.rounds - 1, ..s }
                 // Nobody asked for calls.
                 if !(s.sum is .No) { return .Some(kept(s, true)) }
-                let s = S { phase: .Running, retries: 0, shown: false, open: bits, last: .Calls, replied: true, ..s };
-                .Some(if bits == 0 { go_on(S { last: .Tools, ..s }, false) } else { s })
+                let s = S { phase: .Running, retries: 0, lengths: 0, shown: false, open: bits, replied: true, ..with(s, .Calls) };
+                .Some(if bits == 0 { go_on(with(s, .Tools), false) } else { s })
             }
             .Retry => {
                 if !(s.phase is .Waiting) { return .None };
+                // (Behind a cut reply it is told so.)
+                let s = if s.last is .Reply { with(s, .User) } else { s };
                 .Some(sent(s, if m.fault is .RetriesForever { s.retries } else { s.retries + 1 }))
             }
             .Answer(n) => {
                 let bit: u8 = 1 << n
                 if !(s.phase is .Running) || s.open & bit == 0 { return .None }
                 let open = s.open & (3 - bit)
-                if open == 0 { return .Some(go_on(S { last: .Tools, ..s }, false)) }
+                if open == 0 { return .Some(go_on(with(s, .Tools), false)) }
                 if m.fault is .SendsEarly { return .Some(sent(s, 0)) };
                 .Some(S { open, ..s })
             }
@@ -166,7 +197,7 @@ impl verify.Model<S, A> for Turn {
         }
         if s.repeated { broken.push(verify.FailureId.invariant("text", verify.FailureKind.Custom("once"))) }
         if !(s.sum is .No) && s.phase is .Idle | .Running { broken.push(verify.FailureId.invariant("summary", verify.FailureKind.Custom("ends"))) }
-        if s.retries > 4 { broken.push(verify.FailureId.invariant("retry", verify.FailureKind.Custom("bounded"))) }
+        if s.retries > 8 { broken.push(verify.FailureId.invariant("retry", verify.FailureKind.Custom("bounded"))) }
     }
 }
 
@@ -183,7 +214,7 @@ impl verify.Temporal<S, A, Pred, Law> for Turn {
     fn holds(_m: Self, p: Pred, s: S) -> bool { match p { .Busy => !(s.phase is .Idle), .Idle => s.phase is .Idle } }
     fn law(_m: Self, a: A) -> Option<Law> {
         match a {
-            .Cut | .Fail | .Length | .End | .Calls(_) => .Some(.Server),
+            .Cut | .Fail | .Length | .Long | .End | .Calls(_) => .Some(.Server),
             .Retry => .Some(.Clock),
             .Answer(_) => .Some(.Command),
             _ => .None,
@@ -201,11 +232,33 @@ impl verify.Temporal<S, A, Pred, Law> for Turn {
 
 priv struct Real { api: harness.llm.Api, agent: Agent, says: u8 = 3, rounds: u8 = 2 }
 
+/// The checker comes to each state from the start, once for each action in it. What was done on the
+/// last way is remembered here, so that only what is new is done.
+priv struct Path { start: Real, steps: Vec<Taken> = [], at: u64 = 0 }
+priv struct Taken { by: A, to: Real, seen: S, refused: bool }
+
+impl verify.Sut<S, A> for Path {
+    fn reset(mut p: Self) { p.at = 0 }
+    fn apply(mut p: Self, a: A) fails { verify.Refused } {
+        if p.at == p.steps.len() || p.steps[p.at].by != a {
+            p.steps.truncate(p.at)
+            let to = if p.at == 0 { p.start.clone() } else { p.steps[p.at - 1].to.clone() }
+            let before = p.observe()
+            let refused = (try to.apply(a)) is .Err(_)
+            let seen = to.observe()
+            // What is not expected must change nothing at all.
+            p.steps.push(Taken { by: a, to: move to, seen, refused: refused || seen == before })
+        }
+        p.at += 1
+        if p.steps[p.at - 1].refused { fail verify.Refused {} }
+    }
+    fn observe(p: Self) -> S { if p.at == 0 { p.start.observe() } else { p.steps[p.at - 1].seen } }
+}
+
 pub fn test_agent(api: harness.llm.Api) -> Agent {
     let tool = harness.llm.Tool { name: "bash", description: "d", schema: r#"{"type":"object"}"# }
-    let base = match api { .Anthropic => harness.llm.ANTHROPIC, .OpenAi => harness.llm.OPENAI }
     let model = match api { .Anthropic => "claude-opus-5-6", .OpenAi => "gpt-6.2-sol" }
-    Agent.new(harness.llm.Provider.new(api, "p", base, "k"), harness.llm.Prompt { model, effort: "", system: "s", tool })
+    Agent.new(harness.llm.Provider { name: "p", key: "k", ..harness.llm.home(api) }, harness.llm.Prompt { model, effort: "", system: "s", tools: [tool] })
 }
 
 /// The events of a response that says `text`.
@@ -256,64 +309,54 @@ priv fn Real.see(mut r: Real, body: str) {
     let _ = r.agent.bytes(body, mut show)
 }
 
-impl verify.Sut<S, A> for Real {
-    fn reset(mut r: Self) {
-        r.agent = test_agent(r.api)
-        r.says = 3
-        r.rounds = 2
+priv fn Real.apply(mut r: Real, a: A) fails { verify.Refused } {
+    match a {
+        .Say => {
+            if r.says == 0 { fail verify.Refused {} }
+            r.says -= 1
+            if r.agent.is_busy() { r.agent.steer("hello") } else { let _ = r.agent.start(["hello"]) }
+        }
+        .Compact => {
+            if r.agent.is_busy() || !r.agent.has_replied() { fail verify.Refused {} }
+            let _ = r.agent.compact("")
+        }
+        .Fill => if !r.agent.is_busy() { r.agent.window = 1 },
+        .Cancel => r.agent.cancel(),
+        .Chunk => if r.agent.draft.reply.blocks.len() == 0 { r.see(test_text(r.api, "hi")) },
+        .Cut => { let _ = r.agent.ended(.None) }
+        .Fail => { let _ = r.agent.ended(.Some(harness.llm.Error { message: "no" })) }
+        .Long => { let _ = r.agent.ended(.Some(harness.llm.Error { message: "no", too_long: true })) }
+        .Length => r.see(test_end(r.api, "max_tokens")),
+        .End => r.see(test_end(r.api, "end_turn")),
+        .Calls(bits) => {
+            if r.rounds == 0 { fail verify.Refused {} }
+            let before = r.agent.state is .Calling(_)
+            for n in 0u64..2u64 {
+                // One of an unknown tool, or one with an input that is no JSON.
+                let good = bits & (1u8 << n.to_u8()) != 0
+                r.see(test_call(r.api, n, if good || n == 1 { "bash" } else { "wish" }, if good { "ls" } else { "a\\\"" }))
+            }
+            r.see(test_end(r.api, "tool_use"))
+            if before { r.rounds -= 1 }
+        }
+        .Retry => { let _ = r.agent.retry() }
+        .Answer(n) => { let _ = r.agent.answer(n.to_u64(), harness.llm.Answer { text: "ok" }) }
     }
+}
 
-    fn apply(mut r: Self, a: A) fails { verify.Refused } {
-        let before = r.observe()
-        match a {
-            .Say => {
-                if r.says == 0 { fail verify.Refused {} }
-                r.says -= 1
-                if r.agent.is_busy() { r.agent.steer("hello") } else { let _ = r.agent.start(["hello"]) }
-            }
-            .Compact => {
-                if r.agent.is_busy() || !r.agent.has_replied() { fail verify.Refused {} }
-                let _ = r.agent.compact("")
-            }
-            .Fill => if !r.agent.is_busy() { r.agent.window = 1 },
-            .Cancel => r.agent.cancel(),
-            .Chunk => if r.agent.draft.reply.blocks.len() == 0 { r.see(test_text(r.api, "hi")) },
-            .Cut => { let _ = r.agent.ended(.None) }
-            .Fail => { let _ = r.agent.ended(.Some(harness.llm.Error { message: "no" })) }
-            .Length => r.see(test_end(r.api, "max_tokens")),
-            .End => r.see(test_end(r.api, "end_turn")),
-            .Calls(bits) => {
-                if r.rounds == 0 { fail verify.Refused {} }
-                let before = r.agent.state is .Calling(_)
-                for n in 0u64..2u64 {
-                    // One of an unknown tool, or one with an input that is no JSON.
-                    let good = bits & (1u8 << n.to_u8()) != 0
-                    r.see(test_call(r.api, n, if good || n == 1 { "bash" } else { "wish" }, if good { "ls" } else { "a\\\"" }))
-                }
-                r.see(test_end(r.api, "tool_use"))
-                if before { r.rounds -= 1 }
-            }
-            .Retry => { let _ = r.agent.retry() }
-            .Answer(n) => { let _ = r.agent.answer(n.to_u64(), harness.llm.Answer { text: "ok" }) }
-        }
-        // What is not expected must change nothing at all.
-        if r.observe() == before { fail verify.Refused {} }
+priv fn Real.observe(r: Real) -> S {
+    let a = r.agent
+    let (phase, retries): (Phase, u64) = match a.state {
+        .Idle => (.Idle, 0), .Calling(n) => (.Calling, n), .Waiting(n) => (.Waiting, n), .Running => (.Running, 0),
     }
-
-    fn observe(r: Self) -> S {
-        let a = r.agent
-        let (phase, retries): (Phase, u64) = match a.state {
-            .Idle => (.Idle, 0), .Calling(n) => (.Calling, n), .Waiting(n) => (.Waiting, n), .Running => (.Running, 0),
-        }
-        let open: u8 = 0
-        for n in 0..a.answers.len() { if a.pending(n) is .Some(_) { open |= 1u8 << n.to_u8() } }
-        let sum: Sum = match a.compacting { .None => .No, .Some(.Stop) => .Stop, .Some(.GoOn(parts)) => .GoOn(parts.len() > 0) }
-        let asks = !(a.state is .Calling(_)) || harness.llm.is_object(body_of(a.request()))
-        S {
-            phase, retries: retries.to_u8(), shown: a.draft.reply.blocks.len() > 0, open, queued: a.said.len().to_u8(),
-            last: last_of(a, 1), sum, under: if sum is .No { .Nothing } else { last_of(a, 2) }, full: a.window > 0, replied: a.has_replied(),
-            sound: a.is_sound() && asks, says: r.says, rounds: r.rounds,
-        }
+    let open: u8 = 0
+    for n in 0..a.answers.len() { if a.pending(n) is .Some(_) { open |= 1u8 << n.to_u8() } }
+    let sum: Sum = match a.compacting { .None => .No, .Some(.Stop) => .Stop, .Some(.GoOn(parts)) => .GoOn(parts.len() > 0) }
+    let asks = !(a.state is .Calling(_)) || harness.json.is_object(body_of(a.request()))
+    S {
+        phase, retries: retries.to_u8(), shown: a.draft.reply.blocks.len() > 0, open, queued: a.said.len().to_u8(),
+        lengths: if phase is .Idle { 0 } else { a.lengths.to_u8() }, many: a.log.len() - (if sum is .No { 0 } else { 1 }) > 1, last: last_of(a, 1), sum, under: if sum is .No { .Nothing } else { last_of(a, 2) }, full: a.window > 0, replied: a.has_replied(),
+        sound: a.is_sound() && asks, says: r.says, rounds: r.rounds,
     }
 }
 
@@ -324,7 +367,7 @@ test "every turn, in every order of events: calls answered, text said once, an e
 
 priv fn conforms(api: harness.llm.Api) needs { std.test.Asserts } {
     let sp = verify.spec<Turn, S, A>(Turn {})
-    let real = Real { api, agent: test_agent(api) }
+    let real = Path { start: Real { api, agent: test_agent(api) } }
     sp.conform(sp.explore(.{ name: "turn" }), mut real, name: "agent")
 }
 
@@ -342,4 +385,71 @@ test "bugs put into the model are found" {
         verify.breaks("forgets what was said", explored(.ForgetsWhatWasSaid), op: .Some("request")),
         verify.breaks("retries forever", forever.try_liveness(forever.explore(.{ name: "turn" }), .{ name: "turn" }), .{}),
     ])
+}
+
+test "the same calls with the same answers: it is told, and then stopped" {
+    let a = test_agent(.OpenAi)
+    let _ = a.start(["go"])
+    let show: Vec<harness.llm.Delta> = []
+    for n in 1..=10 {
+        let _ = a.bytes(test_call(.OpenAi, 0, "bash", "ls"), mut show)
+        let _ = a.bytes(test_end(.OpenAi, "tool_use"), mut show)
+        let step = a.answer(0, harness.llm.Answer { text: "nothing" })
+        assert (step is .Done(.Stopped(_))) == (n == 10)
+        assert (a.log[a.log.len() - 1] is .User(_)) == (n == 5)
+    }
+}
+
+test "what is too long to read is cut, then left out" {
+    let a = test_agent(.Anthropic)
+    a.history = "/s/1.jsonl"
+    let _ = a.start(["go"])
+    let show: Vec<harness.llm.Delta> = []
+    let _ = a.bytes(test_call(.Anthropic, 0, "bash", "ls"), mut show)
+    let _ = a.bytes(test_end(.Anthropic, "tool_use"), mut show)
+    let long = "é".repeat(50_000)
+    let _ = a.answer(0, harness.llm.Answer { text: long })
+    let had: Vec<u64> = []
+    for _ in 0..3 {
+        assert a.ended(.Some(harness.llm.Error { message: "no", too_long: true })) is .Send
+        had.push(body_of(a.request()).len())
+    }
+    assert had[0] < 10_000 && had[1] < 3_000 && a.log.len() == 1
+    let .User(parts) = a.log[0] else { return }
+    assert parts[0].starts_with(KEPT) && parts[0].contains("/s/1.jsonl") && parts[0].contains("bytes left out")
+    // There is no less than that.
+    assert a.ended(.Some(harness.llm.Error { message: "no", too_long: true })) is .Done(.Failed(_))
+}
+
+test "a conversation goes on where another is or was" {
+    let a = test_agent(.OpenAi)
+    let _ = a.start(["go"])
+    let show: Vec<harness.llm.Delta> = []
+    for n in 0u64..2u64 { let _ = a.bytes(test_call(.OpenAi, n, "bash", "ls"), mut show) }
+    let _ = a.bytes(test_end(.OpenAi, "tool_use"), mut show)
+    assert a.fresh() == (0, 2) && a.fresh() == (2, 2)
+    let _ = a.answer(1, harness.llm.Answer { text: "ok" })
+    let b = a.fork("over there")
+    assert b.is_sound() && !b.is_busy() && b.log.len() == 3
+    let .Tools(all) = b.log[2] else { return }
+    assert all[0].text == "over there" && all[1].text == "ok"
+    // The program ended in the middle of it.
+    let c = test_agent(.OpenAi)
+    c.resume([m.clone() for m in a.log])
+    assert c.is_sound() && c.fresh() == (2, 3) && c.start(["on"]) is .Send
+}
+
+test "a response that is over before it says so is cut, wherever that is" {
+    for api in [harness.llm.Api.Anthropic, .OpenAi] {
+        let all: [u8] = "${test_text(api, "hi")}${test_call(api, 1, "bash", "ls")}${test_end(api, "tool_use")}"
+        let whole: u64 = 0
+        for n in 0..=all.len() {
+            let a = test_agent(api)
+            let _ = a.start(["go"])
+            let show: Vec<harness.llm.Delta> = []
+            if a.bytes(all[..n], mut show) is .Go { assert a.ended(.None) is .Pause { .. } } else { whole += 1 }
+        }
+        // Only with the end of its last event it is whole.
+        assert whole > 0 && whole <= 2
+    }
 }
