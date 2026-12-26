@@ -55,8 +55,7 @@ priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.d
     }
     w.own.work(now)
     for c in mut w.own.hub.io.conns {
-        w.tells.push_bytes(c.out)
-        c.out.clear()
+        if w.tells.is_empty() { std.mem.swap(mut w.tells, mut c.out) }
         if c.closing { w.broken = true }
     }
 }
@@ -66,7 +65,7 @@ priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<
     if w.far is .None { return w.own.heard(move event, now) }
     match move event {
         .Said { conn, bytes } => {
-            w.tells.push_bytes(bytes)
+            if w.tells.is_empty() { w.tells = move bytes } else { w.tells.push_bytes(bytes) }
             harness.os.Link.seen(conn)
         }
         .Sent { .. } => w.sending = false,
