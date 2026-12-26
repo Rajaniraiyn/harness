@@ -1,0 +1,115 @@
+/// Our reader and writer against `std.json`'s.
+namespace harness.json
+
+priv fn some_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(6) { out.push(["a", "\"", "\\", "\n", "\u{1}", "é", "\u{1F600}", "/", "u00e9", "type"][t.pick(10)]) }
+    out
+}
+
+/// A value, written with some space and some escapes.
+priv fn some_value(mut t: std.Tape, deep: u64, mut out: str) {
+    let space = [" ", "\n", "", ""][t.pick(4)]
+    out.push(space)
+    match t.pick(if deep == 0 { 5 } else { 7 }) {
+        0 => out.push(["0", "7", "120", "-1", "1.50", "2e9", "3E-2", "18446744073709551615", "18446744073709551616"][t.pick(9)]),
+        1 => out.push(["true", "false", "null"][t.pick(3)]),
+        2 => out.push("\"\\u00e9\\ud83d\\ude00\\n\\/\\b\\f\\r\\t\""),
+        3 | 4 => out.push(std.json.encode<str>(some_text(mut t))),
+        5 => {
+            out.push("[")
+            for i in 0..t.pick(4) {
+                if i > 0 { out.push(",") }
+                some_value(mut t, deep - 1, mut out)
+            }
+            out.push(space)
+            out.push("]")
+        }
+        _ => {
+            out.push("{")
+            for i in 0..t.pick(4) {
+                if i > 0 { out.push(",") }
+                out.push("$space\"${["a", "b", "type", ""][t.pick(4)]}\"$space:")
+                some_value(mut t, deep - 1, mut out)
+            }
+            out.push("$space}")
+        }
+    }
+    out.push(space)
+}
+
+/// Every value in it reads the same, by both.
+priv fn same(ours: Value, theirs: std.json.Cursor) -> bool {
+    let (o, c) = (Option<Value>.Some(ours), theirs)
+    if ours.starts('"') {
+        let s: str = Read.read(o)
+        return s == (c.as_str() ?? "?")
+    }
+    if ours.starts('t') || ours.starts('f') {
+        let is: bool = Read.read(o)
+        return is == (c.as_bool() ?? false)
+    }
+    if ours.starts('[') {
+        let (at, rest) = (0u64, theirs)
+        loop {
+            match (ours.next(mut at), rest.next_elem() ?? Option<std.json.Cursor>.None) {
+                (.Some((_, a)), .Some(b)) => if !same(a, b) { return false },
+                (.None, .None) => return true,
+                _ => return false,
+            }
+        }
+    }
+    if ours.starts('{') {
+        for name in ["a", "b", "type", ""] {
+            match (member(o, name), theirs.opt_field(name) ?? Option<std.json.Cursor>.None) {
+                (.Some(a), .Some(b)) => if !same(a, b) { return false },
+                (.None, .Some(b)) => if !std.bytes.eq(b.raw() ?? [], "null") { return false },
+                (.None, .None) => {}
+                _ => return false,
+            }
+        }
+        return true
+    }
+    if ours.starts('n') { return true }
+    let n: u64 = Read.read(o)
+    n == (c.as_u64() ?? 0)
+}
+
+test "what is JSON, and what is in it, is the same for std.json" {
+    verify.property(trials: 4000, name: "json") { mut t =>
+        let text = ""
+        some_value(mut t, 3, mut text)
+        let b: Vec<u8> = std.bytes.of_str(text)
+        // Damaged, cut or left as it is.
+        match t.pick(4) {
+            0 => if !b.is_empty() { b[t.pick(b.len())] = "\"\\{}[],:0e.-n\n x"[t.pick(16)..].byte(0) },
+            1 => b.truncate(t.pick(b.len() + 1)),
+            _ => {}
+        }
+        let (ours, theirs) = (try Value.of(b), try std.json.decode<std.json.Value>(std.text.from_utf8_lossy(b)))
+        if (ours is .Ok(_)) != (theirs is .Ok(_)) { return false }
+        if ours is .Ok(v) {
+            let docs = std.json.Cursor.new(b)
+            if (try docs.next_doc()) is .Ok(.Some(c)) { return same(v, c) }
+        }
+        true
+    }
+}
+
+test "what we quote is what it was, for them and for us" {
+    verify.property(trials: 2000, name: "quoted") { mut t =>
+        let text = some_text(mut t)
+        let w = std.bytes.Bytes.new()
+        put_text(mut w, text)
+        if (std.json.decode<str>(w.to_str() ?? "") ?? "?") != text { return false }
+        let again: str = read(w)?
+        again == text
+    }
+}
+
+test "values too deep, and half characters" {
+    assert is_object("{\"a\":${"[".repeat(120)}${"]".repeat(120)}}")
+    assert !is_object("{\"a\":${"[".repeat(100_000)}")
+    let half: str = read("\"a\\ud83db\"")?
+    assert half == "a\u{FFFD}b"
+}

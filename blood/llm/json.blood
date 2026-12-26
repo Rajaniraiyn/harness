@@ -1,12 +1,188 @@
 /// Reading JSON into the types that say what we want of it. `@derive(harness.json.Read)` writes
 /// the reader, and is lenient where `std.Json` is strict: what is missing or `null` is empty, and
-/// an event nobody knows is the variant `Other`. (For both APIs this adds 4 KB, `std.Json` 34.)
+/// an event nobody knows is the variant `Other`. (`std.json`'s cursor and writer do the same and
+/// more, in 25 KB.)
 namespace harness.json
+
+/// Not JSON.
+@derive(Copy)
+pub struct Bad {}
+
+/// Values in values, at most.
+const DEEPEST: u64 = 128
+
+// ── one value ───────────────────────────────────────────────────────────────
+
+/// The bytes of one value, without the space around it. What is asked of it and not there, or of
+/// another kind, is `.None`; also where the bytes are damaged, if nobody checked them.
+@derive(Copy)
+pub struct Value { priv src: [u8] }
+
+/// All of `text`, checked. (Then every part of it is, too.)
+pub fn Value.of(text: [u8]) -> Value fails { Bad } {
+    let from = space(text, 0)
+    let to = end(text, from, 0)?
+    if space(text, to) != text.len() { fail Bad {} }
+    Value { src: text[from..to] }
+}
+
+/// What was checked before, or need not be.
+pub fn Value.known(text: [u8]) -> Value { Value { src: text } }
+
+/// What kind it is, by its first byte.
+pub fn Value.starts(v: Value, c: u8) -> bool { !v.src.is_empty() && v.src[0] == c }
+
+/// Without the escapes; one that means no character is U+FFFD.
+@inline(never)
+priv fn Value.text(v: Value) -> Option<str> {
+    if !v.starts('"') || v.src.len() < 2 { return .None }
+    let b = v.src[1..v.src.len() - 1]
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        let from = i
+        while i < b.len() && b[i] != '\\' { i += 1 }
+        out.push_bytes(b[from..i])
+        if i + 1 >= b.len() { break }
+        let c = b[i + 1]
+        i += 2
+        if c != 'u' {
+            out.push_byte(match c { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, _ => c })
+            continue
+        }
+        let u = hex(b, i) ?? return .None
+        i += 4
+        // (Two of them are one character beyond U+FFFF.)
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len() && b[i] == '\\' && b[i + 1] == 'u' && hex(b, i + 2) is .Some(low) && low >= 0xDC00 && low < 0xE000 {
+            u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+            i += 6
+        }
+        let _ = out.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Four digits.
+priv fn hex(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() { return .None }
+    let n = 0u32
+    for c in b[at..at + 4] {
+        let low = c | 0x20
+        let d = if c >= '0' && c <= '9' { c - '0' } else if low >= 'a' && low <= 'f' { low - 'a' + 10 } else { return .None }
+        n = n << 4 | d.to_u32()
+    }
+    .Some(n)
+}
+
+/// Goes through the values in it. `at`: where the last one ended, at first 0; `key`: the bytes
+/// between the quotes, in an object.
+@inline(never)
+pub fn Value.next(v: Value, mut at: u64) -> Option<([u8], Value)> {
+    let b = v.src
+    let is_object = v.starts('{')
+    if !is_object && !v.starts('[') { return .None }
+    let i = space(b, at)
+    if at == 0 { i = space(b, 1) } else if i < b.len() && b[i] == ',' { i = space(b, i + 1) } else { return .None }
+    let key = b[i..i]
+    if is_object {
+        let from = i
+        i = after_key(b, i) ?? return .None
+        key = b[from + 1..text_end(b, from) ?? return .None]
+        key = key[..key.len() - 1]
+    }
+    at = end(b, i, 0) ?? return .None
+    .Some((key, Value { src: b[i..at] }))
+}
+
+// ── what JSON is ────────────────────────────────────────────────────────────
+
+/// Where what is not space begins.
+priv fn space(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') { i += 1 }
+    i
+}
+
+/// Where the value that begins at `at` ends.
+priv fn end(b: [u8], at: u64, depth: u64) -> u64 fails { Bad } {
+    if at >= b.len() || depth > DEEPEST { fail Bad {} }
+    let first = b[at]
+    if first == '"' { return text_end(b, at)? }
+    if first != '{' && first != '[' { return plain_end(b, at)? }
+    // (Behind `[` is `]`, and behind `{` is `}`, two further on.)
+    let close = first + 2
+    let i = space(b, at + 1)
+    if i < b.len() && b[i] == close { return i + 1 }
+    loop {
+        if first == '{' { i = after_key(b, i)? }
+        i = space(b, end(b, i, depth + 1)?)
+        if i >= b.len() { fail Bad {} }
+        if b[i] == close { return i + 1 }
+        if b[i] != ',' { fail Bad {} }
+        i = space(b, i + 1)
+    }
+}
+
+/// Where the value of the key at `at` begins.
+priv fn after_key(b: [u8], at: u64) -> u64 fails { Bad } {
+    let i = space(b, text_end(b, at)?)
+    if i >= b.len() || b[i] != ':' { fail Bad {} }
+    space(b, i + 1)
+}
+
+priv fn text_end(b: [u8], at: u64) -> u64 fails { Bad } {
+    if at >= b.len() || b[at] != '"' { fail Bad {} }
+    let i = at + 1
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '"' { return i }
+        if c < 0x20 { fail Bad {} }
+        if c != '\\' { continue }
+        if i >= b.len() { fail Bad {} }
+        match b[i] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => i += 1,
+            'u' => {
+                if hex(b, i + 1) is .None { fail Bad {} }
+                i += 5
+            }
+            _ => fail Bad {},
+        }
+    }
+    fail Bad {}
+}
+
+/// A number, or one of the three words.
+priv fn plain_end(b: [u8], at: u64) -> u64 fails { Bad } {
+    for word in ["true", "false", "null"] { if std.bytes.starts_with(b[at..], word) { return at + word.len() } }
+    let i = at
+    if b[i] == '-' { i += 1 }
+    let whole = digits(b, i)?
+    if b[i] == '0' && whole > i + 1 { fail Bad {} }
+    i = whole
+    if i < b.len() && b[i] == '.' { i = digits(b, i + 1)? }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+        i = digits(b, i)?
+    }
+    i
+}
+
+/// Where they end; there is at least one.
+priv fn digits(b: [u8], at: u64) -> u64 fails { Bad } {
+    let i = at
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i == at { fail Bad {} }
+    i
+}
+
+// ── into types ──────────────────────────────────────────────────────────────
 
 @deriver(harness.json.derive_read, attrs: harness.json.Attrs, uses: [harness.json.member, harness.json.kind])
 pub trait Read {
     /// `.None`: there is nothing.
-    fn read(at: Option<std.json.Cursor>) -> Self from {}
+    fn read(at: Option<Value>) -> Self from {}
 }
 
 pub struct Attrs {
@@ -21,67 +197,97 @@ pub struct Raw { pub text: str }
 
 impl Read for str {
     @inline(never)
-    fn read(at: Option<std.json.Cursor>) -> str { if at is .Some(c) { c.as_str() ?? "" } else { "" } }
+    fn read(at: Option<Value>) -> str { if at is .Some(v) { v.text() ?? "" } else { "" } }
 }
 impl Read for u64 {
+    /// (0, if it has a fraction, a sign, or is too large.)
     @inline(never)
-    fn read(at: Option<std.json.Cursor>) -> u64 { if at is .Some(c) { c.as_u64() ?? 0 } else { 0 } }
+    fn read(at: Option<Value>) -> u64 {
+        let .Some(v) = at else { return 0 }
+        let n = 0u64
+        for c in v.src {
+            if c < '0' || c > '9' { return 0 }
+            n = n.checked_mul(10) ?? return 0
+            n = n.checked_add((c - '0').to_u64()) ?? return 0
+        }
+        n
+    }
 }
 impl Read for Raw {
     @inline(never)
-    fn read(at: Option<std.json.Cursor>) -> Raw { Raw { text: if at is .Some(c) { std.text.from_utf8_lossy(c.raw() ?? []) } else { "" } } }
+    fn read(at: Option<Value>) -> Raw { Raw { text: if at is .Some(v) { std.text.from_utf8_lossy(v.src) } else { "" } } }
 }
 impl<T: Read> Read for Option<T> {
-    fn read(at: Option<std.json.Cursor>) -> Option<T> { if at is .Some(_) { .Some(Read.read(at)) } else { .None } }
+    fn read(at: Option<Value>) -> Option<T> { if at is .Some(_) { .Some(Read.read(at)) } else { .None } }
 }
-
 impl Read for bool {
-    @inline(never)
-    fn read(at: Option<std.json.Cursor>) -> bool { if at is .Some(c) { c.as_bool() ?? false } else { false } }
+    fn read(at: Option<Value>) -> bool { if at is .Some(v) { v.starts('t') } else { false } }
 }
 impl<T: Read> Read for Vec<T> {
-    fn read(at: Option<std.json.Cursor>) -> Vec<T> {
+    fn read(at: Option<Value>) -> Vec<T> {
         let out: Vec<T> = []
-        if at is .Some(all) {
-            let rest = all
-            while (rest.next_elem() ?? Option<std.json.Cursor>.None) is .Some(one) { out.push(Read.read(.Some(one))) }
+        if at is .Some(all) && all.starts('[') {
+            let i = 0u64
+            while all.next(mut i) is .Some((_, one)) { out.push(Read.read(.Some(one))) }
         }
         out
     }
 }
 
-/// All of `text`, if it is JSON. (Then every part of it is, too: no other check is needed.)
-pub fn read<T: Read>(text: [u8]) -> T fails { std.json.Bad } {
-    let docs = std.json.Cursor.new(text)
-    Read.read(docs.next_doc()?)
-}
+/// All of `text`, if it is JSON.
+pub fn read<T: Read>(text: [u8]) -> T fails { Bad } { Read.read(.Some(Value.of(text)?)) }
 
+/// The first of that name in an object, unless it is `null`. (Nobody writes our names with escapes.)
 @inline(never)
-pub fn member(at: Option<std.json.Cursor>, name: str) -> Option<std.json.Cursor> {
-    if at is .Some(c) { c.opt_field(name) ?? .None } else { .None }
+pub fn member(at: Option<Value>, name: str) -> Option<Value> {
+    let .Some(all) = at else { return .None }
+    if !all.starts('{') { return .None }
+    let i = 0u64
+    while all.next(mut i) is .Some((key, one)) { if std.bytes.eq(key, name) { return if one.starts('n') { .None } else { .Some(one) } } }
+    .None
 }
 
 /// What tells the variants apart.
 @inline(never)
-pub fn kind(at: Option<std.json.Cursor>) -> str { Read.read(member(at, "type")) }
+pub fn kind(at: Option<Value>) -> str { Read.read(member(at, "type")) }
 
 /// Whether `s` is one JSON object.
-pub fn is_object(s: str) -> bool {
-    let b: [u8] = s
-    let at = std.json.skip_ws(b, 0)
-    if at >= b.len() || b[at] != '{' { return false }
-    try {
-        std.json.skip_value(b, mut at)?
-        std.json.skip_ws(b, at) == b.len()
-    } catch { std.json.Bad { .. } => false }
-}
+pub fn is_object(s: str) -> bool { if (try Value.of(s)) is .Ok(v) { v.starts('{') } else { false } }
 
 // ── writing ─────────────────────────────────────────────────────────────────
+
+/// `s` in quotes.
+@inline(never)
+pub fn put_text(mut w: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    w.reserve(b.len() + 2)
+    w.push_byte('"')
+    let from = 0u64
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 0x20 && c != '"' && c != '\\' { continue }
+        w.push_bytes(b[from..i])
+        from = i + 1
+        w.push_byte('\\')
+        match c {
+            '\n' => w.push_byte('n'),
+            '\t' => w.push_byte('t'),
+            '\r' => w.push_byte('r'),
+            '"' | '\\' => w.push_byte(c),
+            _ => {
+                w.push_str("u00")
+                w.push_hex(c.to_u64(), 2, .Lower)
+            }
+        }
+    }
+    w.push_bytes(b[from..])
+    w.push_byte('"')
+}
 
 /// `,"key":"value"`
 pub fn put(mut w: std.bytes.Bytes, key: str, value: str) {
     put_key(mut w, key)
-    std.json.push_str(mut w, value)
+    put_text(mut w, value)
 }
 
 /// `,"key":1`

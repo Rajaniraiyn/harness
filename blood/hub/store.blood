@@ -134,13 +134,13 @@ priv fn Log.begin(mut l: Log, mut w: std.bytes.Bytes) needs { Disk } {
     let id = std.bytes.Bytes.new()
     id.push_hex(wall() & 0xffff_ffff_ffff, 12, .Lower)
     id.push_byte('-')
-    id.push_hex(std.hash.xxh64(l.cwd, now.saturating_add(if l.from is .Some(f) { f.entry } else { 0 })) & 0xffff_ffff, 8, .Lower)
+    id.push_hex(harness.llm.fnv(now.saturating_add(if l.from is .Some(f) { f.entry } else { 0 }), l.cwd) & 0xffff_ffff, 8, .Lower)
     l.name = "${folder(l.cwd)}/${id.to_str() ?? ""}"
     w.push_str("{\"type\":\"session\"")
     harness.json.put(mut w, "cwd", l.cwd)
     if l.from is .Some(f) {
         w.push_str(",\"from\":{\"session\":")
-        std.json.push_str(mut w, f.session)
+        harness.json.put_text(mut w, f.session)
         harness.json.put_u64(mut w, "entry", f.entry)
         w.push_byte('}')
     }
@@ -384,7 +384,7 @@ priv fn walk(dir: str, from: Place, each: |Line, str| -> bool from { each }) nee
     loop {
         let path = file(dir, name)
         let done = back(path, { line =>
-            let c = Option<std.json.Cursor>.Some(std.json.Cursor.new(line))
+            let c = Option<harness.json.Value>.Some(harness.json.Value.known(line))
             let id: u64 = harness.json.Read.read(harness.json.member(c, "id"))
             let is_title = harness.json.kind(c) == "title"
             // (Most of what is not on the way is long: it is not read.)
@@ -581,7 +581,7 @@ pub fn list(state: Option<str>, cwd: str, skip: [str]) -> Vec<Found> needs { Dis
             let title = ""
             let path = file(dir, all[i].1)
             let _ = try back(path, { line =>
-                let c = Option<std.json.Cursor>.Some(std.json.Cursor.new(line))
+                let c = Option<harness.json.Value>.Some(harness.json.Value.known(line))
                 if harness.json.kind(c) != "title" { return false }
                 title = harness.json.Read.read(harness.json.member(c, "title"))
                 true

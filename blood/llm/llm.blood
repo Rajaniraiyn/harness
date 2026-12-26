@@ -402,7 +402,7 @@ pub fn warmed(to: Provider, body: [u8]) -> Usage fails { Error } {
                 d.openai_usage(m.usage)
             }
         }
-    } catch { std.json.Bad { .. } => fail Error { message: UNREADABLE } }
+    } catch { harness.json.Bad { .. } => fail Error { message: UNREADABLE } }
     to.charge(mut d.reply)
     d.reply.usage
 }
@@ -441,7 +441,7 @@ fn input(text: str) -> str {
     if harness.json.is_object(text) { return text.clone() }
     let w = std.bytes.Bytes.new()
     w.push_str("{\"INVALID_JSON\":")
-    std.json.push_str(mut w, text)
+    harness.json.put_text(mut w, text)
     w.push_byte('}')
     w.to_str() ?? "{}"
 }
@@ -483,7 +483,7 @@ pub fn Draft.bytes(mut d: Draft, src: [u8], mut show: Vec<Delta>) fails { Error 
                 .OpenAi => d.openai(data, mut show)?,
             }
         } catch {
-            std.json.Bad { .. } => fail Error { message: UNREADABLE },
+            harness.json.Bad { .. } => fail Error { message: UNREADABLE },
             _ => ?,
         }
         d.sse.data = move data

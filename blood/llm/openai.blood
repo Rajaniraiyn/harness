@@ -3,8 +3,7 @@ namespace harness.llm
 
 /// FNV-1a over what a conversation begins with: its requests should all go to one machine.
 @overflow(wrap)
-pub fn fnv(hash: u64, s: str) -> u64 {
-    let b: [u8] = s
+pub fn fnv(hash: u64, b: [u8]) -> u64 {
     let h = hash
     for c in b { h = (h ^ c.to_u64()) * 0x0100_0000_01b3 }
     h
@@ -117,7 +116,7 @@ priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id
 }
 
 priv fn is_sealed(item: str) -> bool {
-    try { std.json.Cursor.new(item).opt_str_raw("encrypted_content")? is .Some(_) } catch { std.json.Bad { .. } => false }
+    harness.json.member(.Some(harness.json.Value.known(item)), "encrypted_content") is .Some(_)
 }
 
 // ── what comes back ─────────────────────────────────────────────────────────
@@ -160,7 +159,7 @@ struct GptCached { cached_tokens: u64, cache_write_tokens: u64, @harness.json.Re
 struct GptWritten { @harness.json.Read(name: "ttl_30m_tokens") short: u64, @harness.json.Read(name: "ttl_12h_tokens") long: u64 }
 
 @inline(never)
-fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
+fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, harness.json.Bad } {
     let e: Gpt = harness.json.read(data)?
     match move e {
         .Created { response } => d.reply.model = response.model.clone(),
@@ -170,7 +169,7 @@ fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, s
                 .Message => Block { kind: .Text },
                 .Reasoning => Block { kind: .Thinking },
                 .FunctionCall { call_id, name, arguments } => Block { kind: .Call, id: call_id, name, text: arguments },
-                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(std.json.Cursor.new(item.text))), native: item.text.clone() },
+                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(harness.json.Value.known(item.text))), native: item.text.clone() },
             }
             d.begin(output_index, move b, mut show)
         }
@@ -261,7 +260,7 @@ pub fn Request.follows_on(r: Request) -> u64 {
 priv fn Request.hash(r: Request, said: [u8]) -> u64 {
     let h = fnv(0xcbf2_9ce4_8422_2325, r.url)
     for x in r.headers { h = fnv(h, x) }
-    std.hash.xxh64(said, h)
+    fnv(h, said)
 }
 
 /// The message with only what is new, or with all of it.
@@ -272,7 +271,7 @@ pub fn Request.message(r: Request, only_new: bool) -> std.bytes.Bytes {
         w.push_str(MESSAGE)
         if only_new && r.follows is .Some(f) {
             w.push_str("\"previous_response_id\":")
-            std.json.push_str(mut w, f.id)
+            harness.json.put_text(mut w, f.id)
             w.push_byte(',')
             w.push_bytes(b[HTTP.len()..f.input])
             // (Without the comma behind the reply.)
@@ -297,7 +296,7 @@ pub enum Heard {
 }
 
 pub fn heard(message: [u8]) -> Heard {
-    let all = Option<std.json.Cursor>.Some(std.json.Cursor.new(message))
+    let all = Option<harness.json.Value>.Some(harness.json.Value.known(message))
     match harness.json.kind(all) {
         "response.completed" => .Known(harness.json.Read.read(harness.json.member(harness.json.member(all, "response"), "id"))),
         "error" => {

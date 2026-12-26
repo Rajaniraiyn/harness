@@ -22,7 +22,7 @@ fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message
     }
     if p.effort.len() > 0 {
         w.push_str(",\"output_config\":{\"effort\":")
-        std.json.push_str(mut w, p.effort)
+        harness.json.put_text(mut w, p.effort)
         w.push_byte('}')
     }
     if own && !p.warm && falls_back(p.model) { harness.json.put(mut w, "fallbacks", "default") }
@@ -179,7 +179,7 @@ struct ClaudeWritten {
 struct Fault { @harness.json.Read(name: "type") kind: str, code: str, message: str }
 
 @inline(never)
-fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, std.json.Bad } {
+fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, harness.json.Bad } {
     let e: Claude = harness.json.read(data)?
     match move e {
         .MessageStart { message: m } => {
@@ -192,7 +192,7 @@ fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error
                 .Text { text } => Block { kind: .Text, text },
                 .Thinking { thinking, signature } => Block { kind: .Thinking, text: thinking, native: signature },
                 .ToolUse { id, name } => Block { kind: .Call, id, name },
-                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(std.json.Cursor.new(content_block.text))), native: content_block.text.clone() },
+                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(harness.json.Value.known(content_block.text))), native: content_block.text.clone() },
             }
             d.begin(index, move b, mut show)
         }
