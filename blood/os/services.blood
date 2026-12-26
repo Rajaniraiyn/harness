@@ -3,6 +3,13 @@
 /// what comes of it arrives as an `Event`.
 namespace harness.os
 
+/// The only place where the program waits.
+pub service Events {
+    /// The next one, waited for until the clock says `until` (`u64.MAX`: however long it takes; what
+    /// is past: not at all). None: it is that late.
+    fn next(until: u64) -> Option<Event>
+}
+
 pub service Http {
     /// Starts it: `Piece`s, then one `Ended`.
     fn send(id: u64, request: harness.llm.Request)

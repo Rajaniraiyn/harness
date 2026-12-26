@@ -8,7 +8,7 @@ conversations. The logic is pure and is told what happens; the system is behind 
   ├ ui   keys → what is asked; what is told → bytes for a terminal or a pipe      pure
   ├ hub  sessions, tools, commands, the protocol between hub and front ends       pure
   │  └ llm   the conversation, the agent loop, each provider's API                pure
-  └ os   Http · Programs · Link · Console, a layer for each system
+  └ os   Events · Http · Programs · Link · Console, a layer for each system
 ```
 
 ## Layers and effects
@@ -16,13 +16,15 @@ conversations. The logic is pure and is told what happens; the system is behind 
 - **Pure means the compiler says so.** `llm`, `hub` and `ui` get no capabilities in their
   `package.blood`, and their functions say in `needs` what little they use. They take events and
   the time as arguments, and return what is to be done as values (`Do`).
-- **A seam is a service** (`os/services.blood`). The loop `needs { Http, Programs, Link, Console }`
+- **A seam is a service** (`os/services.blood`). The loop `needs { Events, Http, Programs, Link, Console }`
   and never names an implementation. `main` alone picks the layers. Files and the clock are
   Blood's own services, `std.sys.Fs` and `std.sys.Clock`, whose layers in memory are for tests.
 - **A layer can wrap another**: a log, a recording or a limit is `layer Http.Log: Http needs { Http }`,
   and nothing else changes.
-- **One loop, no runtime.** Each source waits on a thread of its own and sends `Event`s; the loop
-  owns all state, so nothing in it is locked. Idle, nothing wakes.
+- **One loop, one place to wait.** `Events.next` is the only call that waits, on the queue the
+  system has for that (Windows: a completion port, to which HTTP, pipes and jobs report by
+  themselves). The loop owns all state: no locks, no channels, no thread per source. Idle, nothing
+  wakes. Blood's own channels, mutexes and flags would bring its task scheduler along: 100 KB.
 
 ## What is open and what is closed
 

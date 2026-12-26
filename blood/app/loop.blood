@@ -8,15 +8,7 @@ const GOODBYE: u64 = 2 * SECOND
 /// Bytes sent at once.
 const PIECE: u64 = 65_536
 
-pub bundle Hands = { harness.os.Http, harness.os.Programs }
-
-/// What came by `until`; none: it is that late.
-priv fn next(events: std.sync.Channel<harness.os.Event>, until: u64) -> Option<harness.os.Event> needs { std.sys.Clock } {
-    if until == harness.hub.NEVER { return try { .Some(events.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
-    match events.recv_timeout(until.saturating_sub(std.sys.Clock.now())) { .Ok(e) => .Some(move e), .Err(_) => .None }
-}
-
-priv fn more(events: std.sync.Channel<harness.os.Event>) -> Option<harness.os.Event> { match events.try_recv() { .Ok(e) => .Some(move e), .Err(_) => .None } }
+pub bundle Hands = { harness.os.Events, harness.os.Http, harness.os.Programs }
 
 // ── the way to a hub ────────────────────────────────────────────────────────
 
@@ -83,7 +75,7 @@ priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.deadline() } els
 priv fn Way.is_said(w: Way) -> bool { w.asks.is_empty() && !w.sending }
 
 /// Ends the session, or leaves it to the hub.
-priv fn Way.leave(mut w: Way, events: std.sync.Channel<harness.os.Event>, stop: bool) needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
+priv fn Way.leave(mut w: Way, stop: bool) needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
     if stop { harness.proto.send([.Quit], mut w.asks) }
     let end = std.sys.Clock.now() + GOODBYE
     loop {
@@ -91,7 +83,7 @@ priv fn Way.leave(mut w: Way, events: std.sync.Channel<harness.os.Event>, stop: 
         w.tells.clear()
         // (The hub closes the connection of a session that quit.)
         if w.broken || w.far is .None || (!stop && w.is_said()) { return }
-        let .Some(e) = next(events, end) else { return }
+        let .Some(e) = harness.os.Events.next(end) else { return }
         let _ = w.heard(move e, std.sys.Clock.now())
     }
 }
@@ -99,7 +91,7 @@ priv fn Way.leave(mut w: Way, events: std.sync.Channel<harness.os.Event>, stop: 
 // ── a terminal ──────────────────────────────────────────────────────────────
 
 /// `keep`: called with what was typed so far, for the next time.
-pub fn talk(events: std.sync.Channel<harness.os.Event>, mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }) -> u8
+pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }) -> u8
     needs { Hands, harness.os.Link, harness.os.Console, harness.disk.Disk, std.sys.Clock } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let started = false
@@ -127,7 +119,7 @@ pub fn talk(events: std.sync.Channel<harness.os.Event>, mut way: Way, mut f: har
             if !show(mut f) { f.closed() }
         }
 
-        let event = next(events, std.num.min(f.deadline(), way.deadline()))
+        let event = harness.os.Events.next(std.num.min(f.deadline(), way.deadline()))
         let now = std.sys.Clock.now()
         way.tick(now)
         if now >= f.deadline() { f.bytes([], now) }
@@ -140,13 +132,13 @@ pub fn talk(events: std.sync.Channel<harness.os.Event>, mut way: Way, mut f: har
                     _ => {}
                 }
             }
-            event = more(events)
+            event = harness.os.Events.next(0)
         }
     }
     let stop = !(f.quit is .Some(.Background))
     f.end()
     let _ = show(mut f)
-    way.leave(events, stop)
+    way.leave(stop)
     if way.broken && !stop { 1 } else { 0 }
 }
 
@@ -159,7 +151,7 @@ priv fn show(mut f: harness.front.Front) -> bool needs { harness.os.Console } {
 
 // ── a pipe ──────────────────────────────────────────────────────────────────
 
-pub fn answer(events: std.sync.Channel<harness.os.Event>, mut way: Way, open: harness.proto.Open, first: str) -> u8
+pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
     needs { Hands, harness.os.Link, harness.os.Console, harness.disk.Disk, std.sys.Clock } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let p = harness.piped.Piped.new()
@@ -180,7 +172,7 @@ pub fn answer(events: std.sync.Channel<harness.os.Event>, mut way: Way, open: ha
             p.out.clear()
         }
         if p.over || way.broken { break }
-        let event = next(events, way.deadline())
+        let event = harness.os.Events.next(way.deadline())
         let now = std.sys.Clock.now()
         way.tick(now)
         while move event is .Some(e) {
@@ -191,11 +183,11 @@ pub fn answer(events: std.sync.Channel<harness.os.Event>, mut way: Way, open: ha
                     _ => {}
                 }
             }
-            event = more(events)
+            event = harness.os.Events.next(0)
         }
     }
     let status: u8 = if p.failed || way.broken { 1 } else { 0 }
-    way.leave(events, true)
+    way.leave(true)
     status
 }
 
@@ -206,7 +198,7 @@ struct Seat { conn: u64, id: u64, sending: bool = false }
 
 /// Until nobody has needed it for a while. `retire`: nobody new gets in from now on; `false` if
 /// somebody just did.
-pub fn serve(events: std.sync.Channel<harness.os.Event>, mut s: harness.server.Server, retire: || -> bool from { retire })
+pub fn serve(mut s: harness.server.Server, retire: || -> bool from { retire })
     needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
     let seats: Vec<Seat> = []
     loop {
@@ -229,7 +221,7 @@ pub fn serve(events: std.sync.Channel<harness.os.Event>, mut s: harness.server.S
         }
         if s.hub.is_over(now) && retire() { return }
 
-        let event = next(events, s.deadline())
+        let event = harness.os.Events.next(s.deadline())
         let later = std.sys.Clock.now()
         s.tick(later)
         while move event is .Some(e) {
@@ -245,7 +237,7 @@ pub fn serve(events: std.sync.Channel<harness.os.Event>, mut s: harness.server.S
                     _ => {}
                 }
             }
-            event = more(events)
+            event = harness.os.Events.next(0)
         }
     }
 }

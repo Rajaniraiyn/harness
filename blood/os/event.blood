@@ -19,7 +19,3 @@ pub enum Event {
     Resized { cols: u64, rows: u64 }
     Closed
 }
-
-/// What of it a source may have sent that the loop has not seen: then the source waits, and with it
-/// whoever feeds it.
-pub const MOST_UNSEEN: u64 = 16
