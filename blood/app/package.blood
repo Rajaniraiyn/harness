@@ -2,12 +2,13 @@
 Package {
     name: "harness.app"
     src: "."
-    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
-    // (It provides what `os` calls, and calls nothing itself.)
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty]
+    // (It provides what a system's package calls, and calls nothing itself.)
     ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "harness.llm" }, Dep { name: "harness.hub" }
         Dep { name: "harness.ui", caps: [.Env] }
-        Dep { name: "harness.os", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "harness.os" }
+        Dep { name: "harness.windows", caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty], allow_ffi: true }
     ]
 }

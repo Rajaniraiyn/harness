@@ -1,0 +1,70 @@
+/// What the program is asked to be, and being it, on any system.
+///
+/// One program, two roles. In a terminal it is a front end of the user's hub, which is this program
+/// once more, in the background: the first terminal starts it, the others find it, and it leaves by
+/// itself. Where that cannot be, and for a single answer on a pipe, the hub is in here.
+namespace harness.run
+
+pub enum Job {
+    /// To say this, or that this is wrong, and end with this status.
+    Print(str)
+    Refuse { why: str, status: u8 }
+    /// To answer what comes on a pipe.
+    Answer { first: str, open: harness.proto.Open }
+    /// To be a terminal's front end.
+    Talk { first: str, open: harness.proto.Open }
+    /// To be the hub.
+    Serve
+}
+
+pub fn job(words: Vec<str>, machine: harness.os.Machine, cwd: str, is_terminal: bool) -> Job {
+    match harness.config.args(words) {
+        .Print(text) => .Print(text.clone()),
+        .Wrong(why) => .Refuse { why: why.clone(), status: 2 },
+        .Hub => .Serve,
+        .Run(first) => {
+            // Whatever is missing is better said before anything starts.
+            let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(machine.env)
+            if config is .Err(e) { return .Refuse { why: e.why.clone(), status: 1 } }
+            let open = harness.proto.Open { cwd: cwd.clone(), env: machine.env.clone() }
+            if is_terminal { .Talk { first: first.clone(), open } } else { .Answer { first: first.clone(), open } }
+        }
+    }
+}
+
+/// The ends of the hub's connection to try for it, one after the other.
+pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side> {
+    let .Some(p) = place else { return [.Alone] }
+    match j {
+        .Talk { .. } => [.Front(p.clone()), .Alone],
+        .Serve => [.Hub(p.clone())],
+        .Print(_) | .Refuse { .. } | .Answer { .. } => [.Alone],
+    }
+}
+
+pub bundle Seams = { harness.loop.Hands, harness.os.Link, harness.os.Console, std.sys.Clock, std.sys.Fs, harness.disk.Disk }
+
+pub fn Job.run(j: Job, side: harness.os.Side, machine: harness.os.Machine) -> u8 needs { Seams } {
+    let far: Option<u64> = if side is .Front(_) { .Some(harness.os.HUB) } else { .None }
+    match j {
+        .Print(_) | .Refuse { .. } => 0,
+        .Answer { first, open } => {
+            let way = harness.loop.Way.new(far, machine.name, std.sys.Clock.now())
+            harness.loop.answer(mut way, open, first)
+        }
+        .Talk { first, open } => {
+            let file = if machine.state is .Some(dir) { "$dir/history" } else { "" }
+            let caps = harness.paint.Caps.of(harness.config.var(open.env, "TERM"), harness.config.var(open.env, "NO_COLOR"))
+            let (cols, rows) = harness.os.Console.size()
+            let front = harness.front.Front.new(caps, harness.paint.Size { cols, rows }, open.cwd, harness.edit.History.read(std.sys.Fs.read(file) ?? []))
+            let way = harness.loop.Way.new(far, machine.name, std.sys.Clock.now())
+            // (Not to have it the next time is no reason to stop.)
+            harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try std.sys.Fs.write_atomic(file, text) } } })
+        }
+        .Serve => {
+            let server = harness.server.Server.new(true, machine.name, std.sys.Clock.now())
+            harness.loop.serve(mut server)
+            0
+        }
+    }
+}

@@ -1,31 +1,3 @@
-/// The system: HTTP, programs, the terminal, and the way to the hub. Each part waits on a thread of
-/// its own and tells the one loop what came, as an `Event`.
-Package {
-    name: "harness.os"
-    src: "."
-    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
-    test_deps: [
-        Dep { name: "verify", source: .Blood }
-        // (For its console in a test.)
-        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
-    ]
-    deps: [Dep { name: "harness.llm" }, Dep { name: "harness.hub" }]
-    ffi: Ffi {
-        symbols: [
-            "harness_*", "WinHttp*"
-            "CancelIoEx", "CancelSynchronousIo", "CloseHandle", "ConnectNamedPipe"
-            "ConvertStringSecurityDescriptorToSecurityDescriptorW", "CreateFileW", "CreateHardLinkW"
-            "CreateIoCompletionPort", "CreateJobObjectW", "CreateNamedPipeW", "CreatePipe", "CreateProcessW"
-            "DeleteFileW", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleScreenBufferInfo"
-            "GetCurrentProcessId", "GetCurrentThreadId", "GetExitCodeProcess", "GetFileInformationByHandleEx"
-            "GetKernelObjectSecurity", "GetLastError", "GetModuleFileNameW", "GetQueuedCompletionStatus"
-            "GetStdHandle", "GetTickCount64", "GetTokenInformation", "InitializeProcThreadAttributeList"
-            "LocalAlloc", "LocalFree", "OpenProcess", "OpenProcessToken", "OpenThread", "PeekNamedPipe"
-            "PostQueuedCompletionStatus", "ReadConsoleInputW", "ReadFile", "RtlMoveMemory", "SearchPathW"
-            "SetConsoleMode", "SetFileCompletionNotificationModes", "SetHandleInformation"
-            "SetInformationJobObject", "SetProcessInformation", "SwitchToThread", "TerminateJobObject"
-            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteConsoleInputW", "WriteFile"
-        ]
-        windows: Link { libs: ["advapi32", "winhttp"] }
-    }
-}
+/// What the loop asks of a system, whichever it is: services and events, nothing that runs. Each
+/// system is a package of its own that implements them.
+Package { name: "harness.os", src: ".", caps: [], deps: [Dep { name: "harness.llm" }], test_deps: [Dep { name: "verify", source: .Blood }] }

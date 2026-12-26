@@ -1,0 +1,54 @@
+/// What a system's package takes and answers besides the services: values, the same for all.
+namespace harness.os
+
+pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What a system says of itself.
+pub struct Machine {
+    /// Its name and the processor's, for the model.
+    pub name: str
+    /// What commands are written for: `bash`, `pwsh`.
+    pub shell: str
+    /// For what is kept (none: there is no home), and for long outputs. They need not be there yet.
+    pub state: Option<str>
+    pub scratch: str
+    /// `NAME=value`.
+    pub env: Vec<str>
+}
+
+/// Where the hub is, and how this program becomes one.
+pub struct Place {
+    /// Of the socket or pipe: another one for each user and version of the protocol.
+    pub name: str
+    pub program: str
+    pub argument: str
+    /// For what the hub needs on disk.
+    pub dir: str
+}
+
+/// Whose end of the way to the hub a process has.
+pub enum Side {
+    /// Nobody's: the hub is inside.
+    Alone
+    /// A front end's: the hub is found, or started.
+    Front(Place)
+    /// The hub's.
+    Hub(Place)
+}
+
+/// The hub's number for a front end, whose only connection that is.
+pub const HUB: u64 = 1
+
+@derive(Copy, Eq, Show)
+pub enum Unreachable {
+    /// Somebody else has the name.
+    Foreign
+    /// The hub says nothing.
+    Silent
+    /// The hubs that were started ended at once.
+    Dead
+    /// This was not started as a hub.
+    NoHub
+    /// The system said no: its number for why.
+    Refused(u32)
+}

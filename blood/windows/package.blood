@@ -1,0 +1,33 @@
+/// Windows behind the services of `harness.os`: WinHTTP, jobs and pipes, the console. The only
+/// package that calls it, and `app/host.blood` the only place that names this package.
+Package {
+    name: "harness.windows"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty]
+    test_caps: [.Net]
+    deps: [Dep { name: "harness.llm" }, Dep { name: "harness.os" }]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        // (For its console in a test.)
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "harness_*", "WinHttp*"
+            "CancelIoEx", "CloseHandle", "ConnectNamedPipe"
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW", "CreateFileW", "CreateHardLinkW"
+            "CreateIoCompletionPort", "CreateJobObjectW", "CreateNamedPipeW", "CreatePipe", "CreateProcessW"
+            "DeleteFileW", "FlushConsoleInputBuffer", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP"
+            "GetConsoleScreenBufferInfo", "GetCurrentProcessId", "GetExitCodeProcess"
+            "GetFileInformationByHandleEx", "GetKernelObjectSecurity", "GetLastError", "GetModuleFileNameW"
+            "GetOverlappedResult", "GetQueuedCompletionStatus", "GetStdHandle", "GetTokenInformation"
+            "InitializeProcThreadAttributeList", "LocalAlloc", "LocalFree", "OpenProcess", "OpenProcessToken"
+            "PeekNamedPipe", "PostQueuedCompletionStatus", "QueueUserWorkItem", "ReadConsoleInputW"
+            "ReadConsoleW", "ReadFile", "RegisterWaitForSingleObject", "RtlMoveMemory", "SearchPathW"
+            "SetConsoleMode", "SetConsoleOutputCP", "SetFileCompletionNotificationModes", "SetHandleInformation"
+            "SetInformationJobObject", "SetProcessInformation", "TerminateJobObject", "UnregisterWaitEx"
+            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteFile"
+        ]
+        windows: Link { libs: ["advapi32", "winhttp"] }
+    }
+}

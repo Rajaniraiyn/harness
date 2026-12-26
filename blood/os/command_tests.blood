@@ -1,0 +1,192 @@
+/// Every life a command can have, through the real `Life`: a shell that prints, starts something that
+/// stays, ends or is killed; a system that tells of it in any order it may; a loop that looks late.
+namespace harness.command
+
+/// What a system sees to, but as a value.
+@derive(Copy, Eq, Hash, Show)
+priv struct World {
+    life: Life
+    /// Of the shell, and of something it started that has its output too.
+    shell: Proc
+    other: Proc
+    /// Pieces in the pipe.
+    inside: u64
+    /// Pieces the loop has and has not dealt with.
+    unseen: u64
+    /// Said before the shell ended, and not with the loop yet.
+    owed: u64
+    /// We wait for output: the system will tell once.
+    waiting: bool
+    grace: Grace
+    told: u64
+    /// A piece came after the end; output was lost; a wait was begun twice.
+    flaw: Option<Flaw>
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Proc { None, Runs, Ended }
+@derive(Copy, Eq, Hash, Show)
+priv enum Grace { Unset, Runs, Over }
+@derive(Copy, Eq, Hash, Show)
+priv enum Flaw { AfterEnd, Lost, Twice, Flooded }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    ShellPrints, OtherPrints, ShellStarts, ShellEnds, OtherEnds, Kill
+    /// We hear of: the pipe, the shell's end, the grace, a piece the loop dealt with.
+    Pipe, Exit, Late, Seen
+    Idle
+}
+
+/// `is_hasty`: a mutant that ends without the rest.
+@derive(Copy)
+priv struct Lives { is_hasty: bool = false }
+
+/// Pieces in the pipe at most; the writer then waits.
+const ROOM: u64 = 2
+
+/// As a system's `Programs`, on a `World`.
+priv fn World.hears(mut w: World, heard: Heard) {
+    match w.life.hears(heard) {
+        .Nothing => {}
+        .Wait => w.wait()
+        .Pass => w.pass()
+        .PassAndTell => {
+            w.pass()
+            w.tell()
+            w.wait()
+        }
+        .Drop => {
+            w.inside = 0
+            w.wait()
+        }
+        .Tell | .Finish => w.tell()
+        .Close => {}
+    }
+}
+
+priv fn World.wait(mut w: World) {
+    if w.waiting { w.flaw = .Some(.Twice) }
+    if w.inside > 0 { return w.hears(.Output) }
+    if !w.is_held() { return w.hears(.End) }
+    w.waiting = true
+    w.hears(.Empty)
+}
+
+priv fn World.tell(mut w: World) {
+    w.told += 1
+    if w.owed > 0 { w.flaw = .Some(.Lost) }
+}
+
+priv fn World.pass(mut w: World) {
+    // All that is there goes as one piece.
+    w.owed = 0
+    w.inside = 0
+    w.unseen += 1
+    if w.told > 0 { w.flaw = .Some(.AfterEnd) }
+    if w.unseen > 1 { w.flaw = .Some(.Flooded) }
+}
+
+/// Whether anybody can write to the pipe.
+priv fn World.is_held(w: World) -> bool { w.shell is .Runs || w.other is .Runs }
+
+priv fn World.prints(mut w: World) {
+    w.inside += 1
+    if w.shell is .Runs { w.owed += 1 }
+}
+
+impl verify.Model<World, Act> for Lives {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            life: Life.new(), shell: .Runs, other: .None, inside: 0, unseen: 0, owed: 0, waiting: true, grace: .Unset, told: 0, flaw: .None,
+        })
+    }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for a in [Act.ShellPrints, .OtherPrints, .ShellStarts, .ShellEnds, .OtherEnds, .Kill, .Pipe, .Exit, .Late, .Seen, .Idle] {
+            if m.step(s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let w = s
+        let can = match a {
+            .ShellPrints => s.shell is .Runs && s.inside < ROOM
+            .OtherPrints => s.other is .Runs && s.inside < ROOM
+            .ShellStarts => s.shell is .Runs && s.other is .None
+            .ShellEnds => s.shell is .Runs
+            .OtherEnds => s.other is .Runs
+            .Kill => s.is_held() && s.told == 0
+            // Once for each wait: something is there, or never will be.
+            .Pipe => s.waiting && (s.inside > 0 || !s.is_held())
+            .Exit => s.shell is .Ended && s.grace is .Unset
+            // Only if nothing else is to be heard.
+            .Late => s.grace is .Runs && !(s.waiting && (s.inside > 0 || !s.is_held())) || m.is_hasty && s.grace is .Runs
+            .Seen => s.unseen > 0
+            .Idle => s.life is .Over && s.unseen == 0
+        }
+        if !can { return .None }
+        match a {
+            .ShellPrints | .OtherPrints => w.prints()
+            .ShellStarts => { w.other = .Runs }
+            .ShellEnds => { w.shell = .Ended }
+            .OtherEnds => { w.other = .Ended }
+            .Kill => {
+                w.shell = .Ended
+                if w.other is .Runs { w.other = .Ended }
+            }
+            .Pipe => {
+                w.waiting = false
+                w.hears(if w.inside > 0 { .Output } else { .End })
+            }
+            .Exit => {
+                w.grace = .Runs
+                w.hears(.Exit)
+            }
+            .Late => {
+                w.grace = .Over
+                w.hears(.Late)
+            }
+            .Seen => {
+                w.unseen -= 1
+                w.hears(.Seen)
+            }
+            .Idle => {}
+        }
+        .Some(w)
+    }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.flaw is .Some(f) { broken.push(verify.FailureId.invariant("output", verify.FailureKind.Custom("$f"))) }
+        if s.told > 1 { broken.push(verify.FailureId.invariant("end", verify.FailureKind.Custom("twice"))) }
+        if s.life is .Over && (s.told != 1 || s.waiting) { broken.push(verify.FailureId.invariant("end", verify.FailureKind.Custom("untold"))) }
+    }
+}
+
+@derive(Copy, Eq, Hash, Ord)
+priv enum Must { Told }
+/// We, and the loop, get on; what runs need not end.
+@derive(Copy, Eq, Hash, Ord)
+priv enum Fair { Pipe, Exit, Late, Seen }
+
+impl verify.Temporal<World, Act, Must, Fair> for Lives {
+    /// Once the shell has ended, the loop hears of it, whatever is left running.
+    fn holds(_m: Self, _p: Must, s: World) -> bool { !(s.shell is .Ended) || s.told == 1 }
+    fn law(_m: Self, a: Act) -> Option<Fair> {
+        match a { .Pipe => .Some(.Pipe), .Exit => .Some(.Exit), .Late => .Some(.Late), .Seen => .Some(.Seen), _ => .None }
+    }
+    fn law_bit(_m: Self, law: Fair) -> u8 { match law { .Pipe => 0, .Exit => 1, .Late => 2, .Seen => 3 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Must>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.AlwaysEventually { pred: .Told })
+        for law in [Fair.Pipe, .Exit, .Late, .Seen] { fair.push(.Strong { law }) }
+    }
+}
+
+test "the end is told once, after all the shell said, whatever happens" {
+    let spec = verify.spec<Lives, World, Act>(Lives {})
+    let found = spec.try_explore(.{ name: "command", deadlock: true, max_states: .Some(200_000) })
+    found.verdict.assert_proved()
+    spec.try_liveness(found.space, .{ name: "command" }).assert_proved()
+}
+
+test "the model sees what is lost if the grace ends too soon" {
+    let hasty = verify.spec<Lives, World, Act>(Lives { is_hasty: true }).try_explore(.{ name: "hasty", max_states: .Some(200_000) }).verdict
+    verify.assert_all_break([verify.breaks("hasty", hasty, op: .Some("output"))])
+}

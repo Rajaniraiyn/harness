@@ -1,0 +1,47 @@
+/// Finding or starting the hub, whatever the system. `finding_tests` takes it through everything
+/// that can happen.
+namespace harness.finding
+
+/// How a front end comes to its hub.
+///
+/// A hub is whoever holds the name, and only one can be the first to take it: so
+/// there is one hub, and no lock. A front end that finds none takes it and hands it to a hub
+/// it starts. It is in once the hub says so. Who connects to a hub that is about to go is not told,
+/// loses it, and looks again: nobody is forgotten.
+///
+/// `starts`: how many hubs it may still start, so that it does not go on when they all die.
+@derive(Copy, Eq, Hash, Show)
+pub enum Step {
+    /// Connect.
+    Look { starts: u64 }
+    /// It cannot take another just now: until it can, or is gone.
+    Wait { starts: u64 }
+    /// Nobody is there: take the name, and start a hub with it.
+    Make { starts: u64 }
+    /// Connected: until the hub's loop says that it knows.
+    Greet { starts: u64 }
+    In
+    Lost
+}
+
+const STARTS: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Met { Yes, Busy, Nobody }
+
+pub fn Step.new() -> Step { .Look { starts: STARTS } }
+
+pub fn Step.meets(s: Step, met: Met) -> Step {
+    match (s, met) {
+        (.Look { starts }, .Yes) => .Greet { starts },
+        (.Look { starts }, .Busy) => .Wait { starts },
+        (.Look { starts }, .Nobody) => if starts == 0 { .Lost } else { .Make { starts } },
+        (.Make { starts }, .Yes) => .Look { starts: starts - 1 },
+        // Somebody was faster.
+        (.Make { starts }, _) => .Look { starts },
+        (.Wait { starts }, _) => .Look { starts },
+        (.Greet { .. }, .Yes) => .In,
+        (.Greet { starts }, _) => .Look { starts },
+        (.In | .Lost, _) => s,
+    }
+}

@@ -1,0 +1,88 @@
+/// The life of a command, whatever the system: what is heard of it, and what is then to be done.
+/// `command_tests` takes it through everything that can happen.
+namespace harness.command
+
+/// Its output.
+@derive(Copy, Eq, Hash, Show)
+pub enum Output {
+    /// The system will tell of more.
+    Waits
+    /// The loop has yet to deal with the last piece, and nobody asks for more.
+    Held
+    /// Nobody can say anything any more.
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Life {
+    Runs(Output)
+    /// The shell ended. What it left running may add something for a moment;
+    Ends(Output)
+    /// that is over, but the loop has yet to deal with a piece: what is there then is the rest.
+    Late
+    /// The loop knows of the end. What is left running goes on, and what it says is dropped.
+    Left
+    Over
+}
+
+@derive(Copy, Eq, Show)
+pub enum Heard {
+    /// Something was said; there is nothing for now; nobody can say anything any more.
+    Output
+    Empty
+    End
+    /// The shell ended; and its grace.
+    Exit
+    Late
+    /// The loop dealt with a piece.
+    Seen
+}
+
+@derive(Copy, Eq, Show)
+pub enum Do {
+    Nothing
+    /// Wait for output: one of the first three comes of it, and only `Empty` at once and again.
+    Wait
+    /// Give the loop what was said.
+    Pass
+    /// This is the rest: then tell the loop how it ended, and `Wait`.
+    PassAndTell
+    /// Forget what was said, and `Wait`.
+    Drop
+    /// Tell the loop how it ended, and let what is left go on;
+    Tell
+    /// or be done with it.
+    Finish
+    /// The same, but the loop knows.
+    Close
+}
+
+pub fn Life.new() -> Life { .Runs(.Waits) }
+
+pub fn Life.hears(mut l: Life, heard: Heard) -> Do {
+    let (next, todo) = match (l, heard) {
+        (.Runs(.Waits), .Output) => (Life.Runs(.Held), Do.Pass),
+        (.Runs(.Waits), .End) => (Life.Runs(.Closed), Do.Nothing),
+        (.Runs(.Held), .Seen) => (Life.Runs(.Waits), Do.Wait),
+        (.Runs(.Closed), .Exit) => (Life.Over, Do.Finish),
+        (.Runs(o), .Exit) => (Life.Ends(o), Do.Nothing),
+
+        (.Ends(.Waits), .Output) => (Life.Ends(.Held), Do.Pass),
+        (.Ends(.Waits), .End) => (Life.Over, Do.Finish),
+        (.Ends(.Held), .Seen) => (Life.Ends(.Waits), Do.Wait),
+        (.Ends(.Waits), .Late) => (Life.Left, Do.Tell),
+        (.Ends(.Held), .Late) => (Life.Late, Do.Nothing),
+
+        (.Late, .Seen) => (Life.Late, Do.Wait),
+        // (One read takes all that the pipe can hold, and who is left may never stop.)
+        (.Late, .Output) => (Life.Left, Do.PassAndTell),
+        (.Late, .Empty) => (Life.Left, Do.Tell),
+        (.Late, .End) => (Life.Over, Do.Finish),
+
+        (.Left, .Output) => (Life.Left, Do.Drop),
+        (.Left, .End) => (Life.Over, Do.Close),
+        _ => (l, Do.Nothing),
+    }
+    l = next
+    todo
+}

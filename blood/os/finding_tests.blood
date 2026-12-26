@@ -1,0 +1,244 @@
+/// Every way front ends and hubs can meet, through the real `Step`.
+namespace harness.finding
+
+const FRONTS: u64 = 3
+/// Hubs that exist at once, were that possible.
+const HUBS: u64 = 3
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Front {
+    /// Connected to hub `at` if it is at `Greet` or `In`.
+    Goes { step: Step, at: u64 }
+    /// It ended, or its window was closed.
+    Gone
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Stage {
+    /// Not there, or ended: all it had is closed.
+    None
+    /// Its first pipe is there; it has yet to begin.
+    Starts
+    Up
+    /// The loop is over; its pipe is yet to be closed.
+    Closes
+}
+
+/// The pipe that listens.
+@derive(Copy, Eq, Hash, Show)
+priv enum Mouth { Closed, Free, Taken(u64) }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Hub {
+    stage: Stage = .None
+    door: Mouth = .Closed
+    /// Front ends that it greeted, a bit each.
+    known: u64 = 0
+    /// There was one. (Without any it stays for a while: longer than a front end looks.)
+    served: bool = false
+}
+
+/// Whether the pipe's name is its.
+priv fn Hub.has_name(h: Hub) -> bool { !(h.door is .Closed) || h.known != 0 }
+priv fn Hub.has(h: Hub, front: u64) -> bool { h.door == .Taken(front) || h.known & (1 << front) != 0 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct World { fronts: [Front; 3], hubs: [Hub; 3], crashes: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    /// A front end's next step; its end.
+    Goes(u64)
+    Ends(u64)
+    Begins(u64)
+    /// The hub hears of who came, and of who went.
+    Hears(u64)
+    Misses { hub: u64, front: u64 }
+    /// Nobody is there: it goes, and then its pipe.
+    Leaves(u64)
+    Closes(u64)
+    Crashes(u64)
+    Idle
+}
+
+@derive(Copy, Eq)
+priv enum Bug {
+    None
+    /// A pipe whose front end is gone is closed before there is another.
+    ClosesFirst
+    /// A front end takes being connected for being in.
+    NoGreeting
+    /// The first pipe of a name is made whether or not there is one.
+    NotFirst
+}
+
+@derive(Copy)
+priv struct Meeting { bug: Bug = .None, crashes: u64 = 0 }
+
+impl verify.Model<World, Act> for Meeting {
+    fn init(m: Self, mut out: Vec<World>) {
+        let front = Front.Goes { step: Step.new(), at: 0 }
+        out.push(World { fronts: [front, front, front], hubs: [Hub {}, Hub {}, Hub {}], crashes: m.crashes })
+    }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let maybe: Vec<Act> = [.Idle]
+        for i in 0..FRONTS {
+            maybe.push(.Goes(i))
+            maybe.push(.Ends(i))
+        }
+        for hub in 0..HUBS {
+            if s.hubs[hub].stage is .None { continue }
+            for a in [Act.Begins(hub), .Hears(hub), .Leaves(hub), .Crashes(hub), .Closes(hub)] { maybe.push(a) }
+            for front in 0..FRONTS {
+                maybe.push(.Misses { hub, front })
+            }
+        }
+        for a in maybe { if m.step(s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let w = s
+        match a {
+            .Goes(i) => {
+                let .Goes { step, at } = s.fronts[i] else { return .None }
+                let named = s.hubs[0].has_name() || s.hubs[1].has_name() || s.hubs[2].has_name()
+                let free = for h in 0..HUBS { if s.hubs[h].door is .Free { break Option.Some(h) } } else { .None }
+                match step {
+                    .Look { .. } => {
+                        if free is .Some(h) {
+                            w.hubs[h].door = .Taken(i)
+                            let next = step.meets(.Yes)
+                            w.fronts[i] = .Goes { step: if m.bug is .NoGreeting { .In } else { next }, at: h }
+                        } else { w.fronts[i] = .Goes { step: step.meets(if named { .Busy } else { .Nobody }), at } }
+                    }
+                    .Wait { .. } => {
+                        if free is .None && named { return .None }
+                        w.fronts[i] = .Goes { step: step.meets(.Yes), at }
+                    }
+                    .Make { .. } => {
+                        if named && !(m.bug is .NotFirst) { w.fronts[i] = .Goes { step: step.meets(.Busy), at } } else {
+                            let h = for h in 0..HUBS { if s.hubs[h].stage is .None { break h } } else { return .None }
+                            w.hubs[h] = Hub { stage: .Starts, door: .Free }
+                            w.fronts[i] = .Goes { step: step.meets(.Yes), at }
+                        }
+                    }
+                    .Greet { .. } => {
+                        if s.hubs[at].known & (1 << i) != 0 { w.fronts[i] = .Goes { step: step.meets(.Yes), at } } else {
+                            if s.hubs[at].has(i) { return .None }
+                            w.fronts[i] = .Goes { step: step.meets(.Nobody), at }
+                        }
+                    }
+                    .In | .Lost => return .None
+                }
+            }
+            .Ends(i) => {
+                if s.fronts[i] is .Gone { return .None }
+                w.fronts[i] = .Gone
+            }
+            .Begins(h) => {
+                if !(s.hubs[h].stage is .Starts) { return .None }
+                w.hubs[h].stage = .Up
+                // It holds a pipe that has the name, or none.
+            }
+            .Hears(h) => {
+                let .Taken(i) = s.hubs[h].door else { return .None }
+                if !(s.hubs[h].stage is .Up) { return .None }
+                if s.fronts[i] is .Gone {
+                    w.hubs[h].door = if m.bug is .ClosesFirst { .Closed } else { .Free }
+                } else {
+                    w.hubs[h].known |= 1 << i
+                    w.hubs[h].served = true
+                    w.hubs[h].door = .Free
+                }
+            }
+            .Misses { hub, front } => {
+                if !(s.hubs[hub].stage is .Up) || s.hubs[hub].known & (1 << front) == 0 || !(s.fronts[front] is .Gone) { return .None }
+                w.hubs[hub].known ^= 1 << front
+            }
+            .Leaves(h) => {
+                if !(s.hubs[h].stage is .Up) || s.hubs[h].known != 0 || !s.hubs[h].served { return .None }
+                w.hubs[h].stage = .Closes
+            }
+            .Closes(h) => {
+                if !(s.hubs[h].stage is .Closes) { return .None }
+                w.hubs[h] = Hub {}
+            }
+            .Crashes(h) => {
+                if s.crashes == 0 || s.hubs[h].stage is .None { return .None }
+                w.crashes -= 1
+                w.hubs[h] = Hub {}
+            }
+            .Idle => {
+                let over = for f in s.fronts { if !(f is .Gone | .Goes { step: .In | .Lost, .. }) { break false } } else { true }
+                if !over { return .None }
+            }
+        }
+        // (The mutant's: without a pipe it makes one, whoever has the name by now.)
+        if m.bug is .ClosesFirst && a is .Begins(_) | .Goes(_) {
+            for h in 0..HUBS { if w.hubs[h].stage is .Up && w.hubs[h].door is .Closed && a is .Goes(_) { w.hubs[h].door = .Free } }
+        }
+        .Some(w)
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let hubs: u64 = 0
+        for h in s.hubs { if !(h.stage is .None) { hubs += 1 } }
+        if hubs > 1 { broken.push(verify.FailureId.invariant("hub", verify.FailureKind.Custom("two"))) }
+        for i in 0..FRONTS {
+            match s.fronts[i] {
+                .Goes { step: .In, at } => if m.crashes == s.crashes && !s.hubs[at].has(i) { broken.push(verify.FailureId.invariant("front", verify.FailureKind.Custom("forgotten"))) }
+                .Goes { step: .Lost, .. } => if m.crashes == s.crashes { broken.push(verify.FailureId.invariant("front", verify.FailureKind.Custom("gave up"))) }
+                _ => {}
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Ord)
+priv enum Must { Settled }
+@derive(Copy, Eq, Hash, Ord)
+priv enum Fair { Front(u64), Hub(u64) }
+
+impl verify.Temporal<World, Act, Must, Fair> for Meeting {
+    fn holds(_m: Self, _p: Must, s: World) -> bool {
+        for f in s.fronts { if !(f is .Gone | .Goes { step: .In | .Lost, .. }) { return false } }
+        true
+    }
+    /// Nobody has to come or go; but who is on the way gets on, and so does a hub.
+    fn law(_m: Self, a: Act) -> Option<Fair> {
+        match a {
+            .Goes(i) => .Some(.Front(i))
+            .Begins(h) | .Hears(h) | .Closes(h) => .Some(.Hub(h))
+            .Misses { hub, .. } => .Some(.Hub(hub))
+            .Ends(_) | .Leaves(_) | .Crashes(_) | .Idle => .None
+        }
+    }
+    fn law_bit(_m: Self, law: Fair) -> u8 { match law { .Front(i) => i.to_u8(), .Hub(h) => 3 + h.to_u8() } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Must>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.AlwaysEventually { pred: .Settled })
+        for i in 0..FRONTS { fair.push(.Strong { law: .Front(i) }) }
+        for h in 0..HUBS { fair.push(.Strong { law: .Hub(h) }) }
+    }
+}
+
+priv fn meeting(bug: Bug, crashes: u64) -> verify.Proof<Act> {
+    verify.spec<Meeting, World, Act>(Meeting { bug, crashes }).try_explore(.{ name: "meeting", deadlock: true, max_states: .Some(3_000_000) }).verdict
+}
+
+test "three front ends and their hubs: never two hubs, and nobody is left waiting" {
+    let spec = verify.spec<Meeting, World, Act>(Meeting {})
+    let found = spec.try_explore(.{ name: "meeting", deadlock: true, max_states: .Some(3_000_000) })
+    found.verdict.assert_proved()
+    spec.try_liveness(found.space, .{ name: "meeting" }).assert_proved()
+}
+
+test "a hub that dies: there is never a second one, and nobody waits for it" { meeting(.None, 1).assert_proved() }
+
+test "the model sees a name that is let go, no greeting, and a second first pipe" {
+    verify.assert_all_break([
+        verify.breaks("closes first", meeting(.ClosesFirst, 0), op: .Some("hub")),
+        verify.breaks("no greeting", meeting(.NoGreeting, 0), op: .Some("front")),
+        verify.breaks("not first", meeting(.NotFirst, 0), op: .Some("hub")),
+    ])
+}

@@ -4,12 +4,28 @@ One program: a front end for each terminal, and a hub in the background that own
 conversations. The logic is pure and is told what happens; the system is behind services.
 
 ```
- app    main, and the one loop: Event → hub or front end → Do → services
-  ├ ui   keys → what is asked; what is told → bytes for a terminal or a pipe      pure
-  ├ hub  sessions, tools, commands, the protocol between hub and front ends       pure
-  │  └ llm   the conversation, the agent loop, each provider's API                pure
-  └ os   Events · Http · Programs · Link · Console, a layer for each system
+ app      what is asked of the program, the one loop: Event → hub or front end → Do → services
+  ├ ui       keys → what is asked; what is told → bytes for a terminal or a pipe      pure
+  ├ hub      sessions, tools, commands, the protocol between hub and front ends       pure
+  │  └ llm   the conversation, the agent loop, each provider's API                    pure
+  ├ os       the contract: Events · Http · Programs · Link · Console, `Machine`       pure
+  └ windows  its layers for Windows. Another system: another package beside it
 ```
+
+## Systems
+
+- **`app/main.blood` alone knows that there are systems.** Blood lets only `main` provide layers; it
+  picks them with one `if std.os.target() is .Windows`, which the compiler settles. Everything
+  else is the same text everywhere.
+- **`os` is what they have in common**: services, events, `Machine` (what a system says of itself:
+  its name, shell, folders, environment, as values), and the state machines every implementation
+  has to follow, with their models. It has no capabilities and no FFI, so no call can slip in.
+- **A system's package has all of it and nothing else**: FFI is allowed there only, by name;
+  `@target` marks its foreign calls. Neither `llm`, `hub` nor `ui` may name a system, assume `/` or
+  a drive letter, or look for a shell or a home: they are told.
+- **A part is written per system only if Blood's `std` has none that is as good.** Files, the clock,
+  arguments and the environment are `std`'s on every system.
+
 
 ## Layers and effects
 
@@ -34,7 +50,8 @@ conversations. The logic is pure and is told what happens; the system is behind 
 | an API | a variant of `Api`: the compiler then names every place that has to know it |
 | a tool | its input as a struct (schema and reader are derived), and its row and arm in `hub` |
 | a `/` command | a row in the table of commands, and its arm |
-| another system or HTTP stack | a layer of the service |
+| a system | a package with its layers and its `Machine`, and its branch in `main` |
+| another HTTP stack | a layer of `Http` |
 | another front end | a program that speaks `harness.proto`, or one that has the hub inside |
 
 Sets we own are enums, so that a missing case does not compile. Only what others may
