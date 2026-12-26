@@ -1,0 +1,41 @@
+/// `harness`: a small coding agent for the terminal. Here it is put together: which system, which
+/// layers. No other file knows.
+namespace harness
+
+/// How this program is told to be the hub.
+const HUB: str = "--hub"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let words: Vec<str> = []
+        while std.sys.Env.arg(words.len()) is .Some(word) { words.push(word) }
+        let cwd = std.sys.cwd() ?? "."
+        let is_terminal = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        if std.os.target() is .Windows {
+            provide { harness.winhttp.WinHttp, harness.windows.Kernel, std.os.Libc } {
+                let machine = harness.windows.machine()
+                let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.ipc.place(harness.proto.VERSION, HUB, dir)) } else { .None }
+                let job = harness.run.job(words, machine, cwd, is_terminal)
+                if job is .Print(text) { return if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 } }
+                if job is .Refuse { why, status } {
+                    std.sys.Stdio.eprintln("harness: $why")
+                    return status
+                }
+                if job is .Serve {
+                    let .Some(p) = place else { return 1 }
+                    return try {
+                        provide { harness.os.System.Windows(.Hub(p)), harness.os.Windows } { harness.run.serve(move machine) }
+                    } catch { _ => 1 }
+                }
+                for side in job.sides(place) {
+                    let ran: Result<u8, harness.os.Unreachable> = try {
+                        provide { harness.os.System.Windows(side), harness.os.Windows, harness.os.Console.Windows } { job.run(side, machine.clone()) }
+                    }
+                    if ran is .Ok(status) { return status }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("harness: this system does not let it run")
+        1
+    }
+}
