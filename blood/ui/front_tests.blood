@@ -15,28 +15,28 @@ priv fn desk(cols: u64, rows: u64) -> Desk needs { harness.disk.Disk } {
     d
 }
 
-priv fn Desk.look(mut d: Desk) needs { harness.disk.Disk } {
+fn Desk.look(mut d: Desk) needs { harness.disk.Disk } {
     d.f.paint()
     d.term.feed_str(std.mem.take(mut d.f.out))
 }
-priv fn Desk.keys(mut d: Desk, bytes: str) needs { harness.disk.Disk } {
+fn Desk.keys(mut d: Desk, bytes: str) needs { harness.disk.Disk } {
     d.f.bytes(bytes, d.now)
     // (So long nothing comes that Esc is Esc.)
     d.now += 10_000_000_000
     d.f.bytes("", d.now)
     d.look()
 }
-priv fn Desk.tell(mut d: Desk, move tells: Vec<harness.proto.Tell>) needs { harness.disk.Disk } {
+fn Desk.tell(mut d: Desk, move tells: Vec<harness.proto.Tell>) needs { harness.disk.Disk } {
     for t in move tells { d.f.told(move t) }
     d.look()
 }
-priv fn Desk.event(mut d: Desk, move e: harness.proto.Event) needs { harness.disk.Disk } { d.tell([.Event(move e)]) }
+fn Desk.event(mut d: Desk, move e: harness.proto.Event) needs { harness.disk.Disk } { d.tell([.Event(move e)]) }
 
 /// All there is, scrolled away or not.
-priv fn Desk.all(d: Desk) -> str { d.term.format_plain(1000) }
-priv fn Desk.asked(mut d: Desk) -> Vec<harness.proto.Ask> { std.mem.take(mut d.f.core.asks) }
+fn Desk.all(d: Desk) -> str { d.term.format_plain(1000) }
+fn Desk.asked(mut d: Desk) -> Vec<harness.proto.Ask> { std.mem.take(mut d.f.core.asks) }
 /// The last rows that have something on them.
-priv fn Desk.last(d: Desk, n: u64) -> str {
+fn Desk.last(d: Desk, n: u64) -> str {
     let rows: Vec<str> = []
     for r in 0..d.term.rows() { rows.push(d.term.row_text(r).trim_end().clone()) }
     while !rows.is_empty() && rows[rows.len() - 1].is_empty() { let _ = rows.try_pop() }

@@ -11,6 +11,8 @@ pub enum Event {
     /// Of the other side of the hub's connection. `Joined`: a new one, for the hub only.
     Joined { conn: u64 }
     Said { conn: u64, bytes: std.bytes.Bytes }
+    /// What it was sent is on its way: it can take more.
+    Sent { conn: u64 }
     Gone { conn: u64 }
     /// Of the terminal, or of a pipe in its place.
     Typed { bytes: std.bytes.Bytes }

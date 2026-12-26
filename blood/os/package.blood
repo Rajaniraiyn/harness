@@ -3,10 +3,14 @@
 Package {
     name: "harness.os"
     src: "."
-    caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [Dep { name: "harness.llm" }, Dep { name: "harness.hub" }]
     ffi: Ffi {
-        symbols: ["WinHttp*"]
+        symbols: [
+            "harness_*", "WinHttp*"
+            "CreateIoCompletionPort", "PostQueuedCompletionStatus", "GetQueuedCompletionStatus", "CloseHandle", "GetLastError"
+        ]
         windows: Link { libs: ["winhttp"] }
     }
 }

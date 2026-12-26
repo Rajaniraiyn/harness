@@ -1,0 +1,11 @@
+/// The program: which layers there are, and the one loop.
+Package {
+    name: "harness.app"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "harness.llm" }, Dep { name: "harness.hub" }
+        Dep { name: "harness.ui", caps: [.Env] }
+        Dep { name: "harness.os", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+    ]
+}

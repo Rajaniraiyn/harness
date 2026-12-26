@@ -1,0 +1,61 @@
+/// The loops with layers that answer from a script: no system, no network.
+namespace harness.app
+
+priv fn let_go(move s: std.sync.Sink<harness.os.Event>) { s.release() }
+
+/// A provider that says one thing, at once; or does not know the model.
+layer harness.os.Http.Script(move sink: std.sync.Sink<harness.os.Event>, move reply: str): harness.os.Http {
+    defer let_go(move sink)
+    fn send(id: u64, _request: harness.llm.Request) {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(reply)
+        let _ = sink.send(.Piece { id, bytes })
+        let _ = sink.send(.Ended { id, error: .None })
+    }
+    fn drop(_id: u64) {}
+    fn seen(_id: u64) {}
+}
+
+layer harness.os.Programs.None: harness.os.Programs {
+    fn start(_id: u64, _command: str, _cwd: str, _env: Vec<str>) {}
+    fn kill(_id: u64) {}
+    fn seen(_id: u64) {}
+}
+
+layer harness.os.Link.None: harness.os.Link {
+    fn send(_conn: u64, move _bytes: std.bytes.Bytes) {}
+    fn close(_conn: u64) {}
+    fn seen(_conn: u64) {}
+}
+
+/// What was written goes back as an event, for the test to read.
+layer harness.os.Console.Told(move sink: std.sync.Sink<harness.os.Event>): harness.os.Console {
+    defer let_go(move sink)
+    fn size() -> (u64, u64) { (80, 24) }
+    fn write(bytes: [u8]) -> bool {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(bytes)
+        sink.send(.Typed { bytes: move b }) is .Ok(_)
+    }
+}
+
+const REPLY: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"four\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+test "a question on a pipe gets its answer, and the program ends" {
+    let events = std.sync.Channel.unbounded<harness.os.Event>()
+    let shown = std.sync.Channel.unbounded<harness.os.Event>()
+    let status: u8 = provide {
+        harness.os.Http.Script(events.sink(), REPLY.clone()), harness.os.Programs.None, harness.os.Link.None
+        harness.os.Console.Told(shown.sink()), harness.disk.Disk.Empty, std.sys.Clock.Live
+    } {
+        let open = harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }
+        let way = harness.loop.Way.new(.None, "test", std.sys.Clock.now())
+        harness.loop.answer(events, mut way, open, "2+2?")
+    }
+    let text = ""
+    while shown.try_recv() is .Ok(e) { if e is .Typed { bytes } { text.push(std.text.from_utf8_lossy(bytes)) } }
+    events.release()
+    shown.release()
+    assert text == "four\n"
+    assert status == 0
+}

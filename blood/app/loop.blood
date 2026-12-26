@@ -1,0 +1,268 @@
+/// The one loop, for a terminal, for a pipe, and for a hub: wait for an event, hand it to whom it
+/// is for, do what they ask, show what came of it. It names services only; `main` picks the layers.
+namespace harness.loop
+
+const SECOND: u64 = 1_000_000_000
+/// How long the hub may take to stop what a session runs.
+const GOODBYE: u64 = 2 * SECOND
+/// Bytes sent at once.
+const PIECE: u64 = 65_536
+
+pub bundle Hands = { harness.os.Http, harness.os.Programs }
+
+/// What came by `until`; none: it is that late.
+priv fn next(events: std.sync.Channel<harness.os.Event>, until: u64) -> Option<harness.os.Event> needs { std.sys.Clock } {
+    if until == harness.hub.NEVER { return try { .Some(events.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } }
+    match events.recv_timeout(until.saturating_sub(std.sys.Clock.now())) { .Ok(e) => .Some(move e), .Err(_) => .None }
+}
+
+priv fn more(events: std.sync.Channel<harness.os.Event>) -> Option<harness.os.Event> { match events.try_recv() { .Ok(e) => .Some(move e), .Err(_) => .None } }
+
+// ── the way to a hub ────────────────────────────────────────────────────────
+
+pub struct Way {
+    /// To the user's hub; none: `own` is the hub, and ends with us.
+    far: Option<u64> = .None
+    own: harness.server.Server
+    /// In `own`.
+    conn: u64 = 0
+    /// The connection has yet to take what it was given.
+    sending: bool = false
+    /// For the hub, and from it.
+    asks: std.bytes.Bytes = std.bytes.Bytes.new()
+    tells: std.bytes.Bytes = std.bytes.Bytes.new()
+    broken: bool = false
+}
+
+pub fn Way.new(far: Option<u64>, system: str, now: u64) -> Way {
+    let own = harness.server.Server.new(false, system, now)
+    let conn = if far is .None { own.hub.connect(now) } else { 0 }
+    Way { far, own: move own, conn }
+}
+
+/// Moves what there is.
+priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.disk.Disk } {
+    if w.far is .Some(conn) {
+        if !w.sending && !w.asks.is_empty() {
+            w.sending = true
+            harness.os.Link.send(conn, std.mem.take(mut w.asks))
+        }
+        return
+    }
+    if !w.asks.is_empty() {
+        w.own.hub.receive(w.conn, w.asks, now)
+        w.asks.clear()
+    }
+    w.own.work(now)
+    for c in mut w.own.hub.io.conns {
+        w.tells.push_bytes(c.out)
+        c.out.clear()
+        if c.closing { w.broken = true }
+    }
+}
+
+/// An event, if it is of the hub; else it is given back.
+priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> needs { harness.os.Link } {
+    if w.far is .None { return w.own.heard(move event, now) }
+    match move event {
+        .Said { conn, bytes } => {
+            w.tells.push_bytes(bytes)
+            harness.os.Link.seen(conn)
+        }
+        .Sent { .. } => w.sending = false,
+        .Gone { .. } => w.broken = true,
+        other => return .Some(move other),
+    }
+    .None
+}
+
+priv fn Way.tick(mut w: Way, now: u64) needs { harness.os.Programs } { if w.far is .None { w.own.tick(now) } }
+
+priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.deadline() } else { harness.hub.NEVER } }
+
+/// Everything asked for is on its way.
+priv fn Way.is_said(w: Way) -> bool { w.asks.is_empty() && !w.sending }
+
+/// Ends the session, or leaves it to the hub.
+priv fn Way.leave(mut w: Way, events: std.sync.Channel<harness.os.Event>, stop: bool) needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
+    if stop { harness.proto.send([.Quit], mut w.asks) }
+    let end = std.sys.Clock.now() + GOODBYE
+    loop {
+        w.work(std.sys.Clock.now())
+        w.tells.clear()
+        // (The hub closes the connection of a session that quit.)
+        if w.broken || w.far is .None || (!stop && w.is_said()) { return }
+        let .Some(e) = next(events, end) else { return }
+        let _ = w.heard(move e, std.sys.Clock.now())
+    }
+}
+
+// ── a terminal ──────────────────────────────────────────────────────────────
+
+/// `keep`: called with what was typed so far, for the next time.
+pub fn talk(events: std.sync.Channel<harness.os.Event>, mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }) -> u8
+    needs { Hands, harness.os.Link, harness.os.Console, harness.disk.Disk, std.sys.Clock } {
+    harness.proto.send([.Open(open.clone())], mut way.asks)
+    let started = false
+    loop {
+        // Whatever is there already is one picture.
+        loop {
+            f.send(mut way.asks)
+            way.work(std.sys.Clock.now())
+            if way.tells.is_empty() { break }
+            if !f.receive(way.tells) { way.broken = true }
+            way.tells.clear()
+        }
+        if !started && f.core.me != 0 {
+            started = true
+            f.start(first)
+            continue
+        }
+        if f.save {
+            f.save = false
+            keep(f.editor.history.write())
+        }
+        if way.broken || f.quit is .Some(_) { break }
+        if started {
+            f.paint()
+            if !show(mut f) { f.closed() }
+        }
+
+        let event = next(events, std.num.min(f.deadline(), way.deadline()))
+        let now = std.sys.Clock.now()
+        way.tick(now)
+        if now >= f.deadline() { f.bytes([], now) }
+        while move event is .Some(e) {
+            if way.heard(move e, now) is .Some(mine) {
+                match mine {
+                    .Typed { bytes } => f.bytes(bytes, now),
+                    .Resized { cols, rows } => f.resize(harness.paint.Size { cols, rows }),
+                    .Closed => f.closed(),
+                    _ => {}
+                }
+            }
+            event = more(events)
+        }
+    }
+    let stop = !(f.quit is .Some(.Background))
+    f.end()
+    let _ = show(mut f)
+    way.leave(events, stop)
+    if way.broken && !stop { 1 } else { 0 }
+}
+
+priv fn show(mut f: harness.front.Front) -> bool needs { harness.os.Console } {
+    if f.out.is_empty() { return true }
+    let there = harness.os.Console.write(f.out)
+    f.out.clear()
+    there
+}
+
+// ── a pipe ──────────────────────────────────────────────────────────────────
+
+pub fn answer(events: std.sync.Channel<harness.os.Event>, mut way: Way, open: harness.proto.Open, first: str) -> u8
+    needs { Hands, harness.os.Link, harness.os.Console, harness.disk.Disk, std.sys.Clock } {
+    harness.proto.send([.Open(open.clone())], mut way.asks)
+    let p = harness.piped.Piped.new()
+    p.start(first)
+    loop {
+        loop {
+            harness.proto.send(std.mem.take(mut p.core.asks), mut way.asks)
+            way.work(std.sys.Clock.now())
+            if way.tells.is_empty() { break }
+            if !p.receive(way.tells) { way.broken = true }
+            way.tells.clear()
+        }
+        if !p.out.is_empty() {
+            if !harness.os.Console.write(p.out) {
+                p.failed = true
+                p.over = true
+            }
+            p.out.clear()
+        }
+        if p.over || way.broken { break }
+        let event = next(events, way.deadline())
+        let now = std.sys.Clock.now()
+        way.tick(now)
+        while move event is .Some(e) {
+            if way.heard(move e, now) is .Some(mine) {
+                match mine {
+                    .Typed { bytes } => p.bytes(bytes),
+                    .Closed => p.bytes([]),
+                    _ => {}
+                }
+            }
+            event = more(events)
+        }
+    }
+    let status: u8 = if p.failed || way.broken { 1 } else { 0 }
+    way.leave(events, true)
+    status
+}
+
+// ── the hub ─────────────────────────────────────────────────────────────────
+
+/// The connections by the number they have here and in the hub, and whether one is being sent to.
+struct Seat { conn: u64, id: u64, sending: bool = false }
+
+/// Until nobody has needed it for a while. `retire`: nobody new gets in from now on; `false` if
+/// somebody just did.
+pub fn serve(events: std.sync.Channel<harness.os.Event>, mut s: harness.server.Server, retire: || -> bool from { retire })
+    needs { Hands, harness.os.Link, harness.disk.Disk, std.sys.Clock } {
+    let seats: Vec<Seat> = []
+    loop {
+        let now = std.sys.Clock.now()
+        s.work(now)
+        let over: Vec<u64> = []
+        for c in mut s.hub.io.conns {
+            let .Some(i) = seats.find_index { x => x.id == c.id } else { continue }
+            if seats[i].sending { continue }
+            if !c.out.is_empty() {
+                seats[i].sending = true
+                harness.os.Link.send(seats[i].conn, cut(mut c.out))
+            } else if c.closing {
+                over.push(seats[i].conn)
+            }
+        }
+        for conn in over {
+            harness.os.Link.close(conn)
+            gone(mut s, mut seats, conn, now)
+        }
+        if s.hub.is_over(now) && retire() { return }
+
+        let event = next(events, s.deadline())
+        let later = std.sys.Clock.now()
+        s.tick(later)
+        while move event is .Some(e) {
+            if s.heard(move e, later) is .Some(mine) {
+                match mine {
+                    .Joined { conn } => seats.push(Seat { conn, id: s.hub.connect(later) }),
+                    .Said { conn, bytes } => {
+                        if seats.find_index({ x => x.conn == conn }) is .Some(i) { s.hub.receive(seats[i].id, bytes, later) }
+                        harness.os.Link.seen(conn)
+                    }
+                    .Sent { conn } => for x in mut seats { if x.conn == conn { x.sending = false } },
+                    .Gone { conn } => gone(mut s, mut seats, conn, later),
+                    _ => {}
+                }
+            }
+            event = more(events)
+        }
+    }
+}
+
+priv fn gone(mut s: harness.server.Server, mut seats: Vec<Seat>, conn: u64, now: u64) {
+    let .Some(i) = seats.find_index { x => x.conn == conn } else { return }
+    s.hub.gone(seats[i].id, now)
+    let _ = seats.try_remove(i)
+}
+
+/// What to send next of it: all, unless that is a lot.
+priv fn cut(mut out: std.bytes.Bytes) -> std.bytes.Bytes {
+    if out.len() <= PIECE { return std.mem.take(mut out) }
+    let all: [u8] = out
+    let some = std.bytes.Bytes.with_capacity(PIECE)
+    some.push_bytes(all[..PIECE])
+    out.consume(PIECE)
+    some
+}

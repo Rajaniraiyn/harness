@@ -12,6 +12,13 @@ pub service Http {
     fn seen(id: u64)
 }
 
+/// A connection that stays, for whoever says only what is new. What comes is `Piece`s, a message
+/// each, and `Http.drop` ends it.
+pub service Socket {
+    fn open(id: u64, request: harness.llm.Request)
+    fn say(id: u64, text: [u8])
+}
+
 pub service Programs {
     /// Starts it: `Printed`s, then one `Exited`.
     fn start(id: u64, command: str, cwd: str, env: Vec<str>)
@@ -22,7 +29,9 @@ pub service Programs {
 
 /// The other side: the hub for a front end, the front ends for a hub.
 pub service Link {
-    fn send(conn: u64, bytes: [u8])
+    /// One at a time: the next after `Sent`. So a side that does not read is seen to be behind,
+    /// and what it has yet to get is held once, by the hub.
+    fn send(conn: u64, move bytes: std.bytes.Bytes)
     fn close(conn: u64)
     fn seen(conn: u64)
 }

@@ -201,7 +201,12 @@ pub struct Request {
     pub headers: Vec<str>
     /// None: a `GET`.
     pub body: Option<std.bytes.Bytes>
+    pub packs: Packs = .Plain
 }
+
+/// How the server also takes a long body: a `Content-Encoding`.
+@derive(Copy, Eq, Show)
+pub enum Packs { Plain, Gzip, Zstd }
 
 /// A model on offer; 0: nobody said.
 @derive(Eq)
@@ -272,7 +277,8 @@ pub fn request(to: Provider, p: Prompt, log: [Message]) -> Request {
             "/responses"
         }
     }
-    Request { url: "${to.base}$path", headers: to.headers(), body: .Some(move w) }
+    let packs: Packs = if !to.is_first_party() { .Plain } else { match to.api { .Anthropic => .Gzip, .OpenAi => .Zstd } }
+    Request { url: "${to.base}$path", headers: to.headers(), body: .Some(move w), packs }
 }
 
 priv fn Provider.headers(to: Provider) -> Vec<str> {

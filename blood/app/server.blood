@@ -1,0 +1,101 @@
+/// The hub's hands: it does what the hub wants done and tells it what comes of that. The same for a
+/// hub of its own process and for one inside a front end.
+namespace harness.server
+
+const SECOND: u64 = 1_000_000_000
+
+struct Command { id: u64, output: harness.tool.Output, seconds: u64, until: u64, is_late: bool = false }
+
+/// Whom to tell that its piece was dealt with.
+@derive(Copy)
+enum Source { Request(u64), Command(u64) }
+
+pub struct Server {
+    pub hub: harness.hub.Hub
+    priv commands: Vec<Command> = []
+    /// They have more than a front end can take, and wait.
+    priv held: Vec<Source> = []
+}
+
+pub fn Server.new(background: bool, system: str, now: u64) -> Server { Server { hub: harness.hub.Hub.new(background, system, now) } }
+
+/// Does what is to be done.
+pub fn Server.work(mut s: Server, now: u64) needs { harness.os.Http, harness.os.Programs } {
+    std.mem.take(mut s.hub.io.todo).drain_with { move d => s.start(move d, now) }
+    s.held.retain { h =>
+        let wait = s.hub.is_behind(match h { .Request(id) => id, .Command(id) => id })
+        if !wait { h.seen() }
+        wait
+    }
+}
+
+priv fn Server.start(mut s: Server, move d: harness.hub.Do, now: u64) needs { harness.os.Http, harness.os.Programs } {
+    match move d {
+        .Fetch { id, request } => harness.os.Http.send(id, request),
+        .Drop(id) => harness.os.Http.drop(id),
+        .Run { id, command, seconds, cwd, env } => {
+            s.commands.push(Command { id, output: harness.tool.Output.new(), seconds, until: now.saturating_add(seconds.saturating_mul(SECOND)) })
+            harness.os.Programs.start(id, command, cwd, env)
+        }
+        .Kill(id) => {
+            s.commands.retain { c => c.id != id }
+            harness.os.Programs.kill(id)
+        }
+        .Prepare => {}
+    }
+}
+
+priv fn Source.seen(s: Source) needs { harness.os.Http, harness.os.Programs } {
+    match s {
+        .Request(id) => harness.os.Http.seen(id),
+        .Command(id) => harness.os.Programs.seen(id),
+    }
+}
+
+/// Something came of it. What is not the hub's is given back.
+pub fn Server.heard(mut s: Server, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> {
+    match move event {
+        .Piece { id, bytes } => {
+            s.hub.piece(id, bytes, now)
+            s.held.push(.Request(id))
+        }
+        .Ended { id, error } => s.hub.ended(id, move error, now),
+        .Printed { id, bytes } => {
+            for c in mut s.commands {
+                if c.id != id { continue }
+                let text = c.output.push(bytes)
+                if !text.is_empty() { s.hub.output(id, text, now) }
+            }
+            s.held.push(.Command(id))
+        }
+        .Exited { id, code } => s.exited(id, code, now),
+        other => return .Some(move other),
+    }
+    .None
+}
+
+/// (One that was killed is not in the list any more: nobody waits for its answer.)
+priv fn Server.exited(mut s: Server, id: u64, code: i64, now: u64) {
+    let .Some(at) = s.commands.find_index { c => c.id == id } else { return }
+    let .Some(c) = s.commands.try_remove(at) else { return }
+    let note = if c.is_late { "stopped after ${c.seconds} s" } else if code != 0 { "exit code: $code" } else { "" }
+    if !note.is_empty() { s.hub.output(id, "\n[$note]\n", now) }
+    s.hub.finished(id, c.output.answer(note), now)
+}
+
+/// Time has passed.
+pub fn Server.tick(mut s: Server, now: u64) needs { harness.os.Programs } {
+    for c in mut s.commands {
+        if c.is_late || now < c.until { continue }
+        c.is_late = true
+        harness.os.Programs.kill(c.id)
+    }
+    if now >= s.hub.deadline() { s.hub.tick(now) }
+}
+
+/// When to call that.
+pub fn Server.deadline(s: Server) -> u64 {
+    let at = s.hub.deadline()
+    for c in s.commands { if !c.is_late { at = std.num.min(at, c.until) } }
+    at
+}
