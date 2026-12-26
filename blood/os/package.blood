@@ -13,17 +13,19 @@ Package {
     ffi: Ffi {
         symbols: [
             "harness_*", "WinHttp*"
-            "CancelIoEx", "CancelSynchronousIo", "CloseHandle", "ConnectNamedPipe", "CreateFileW"
+            "CancelIoEx", "CancelSynchronousIo", "CloseHandle", "ConnectNamedPipe"
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW", "CreateFileW", "CreateHardLinkW"
             "CreateIoCompletionPort", "CreateJobObjectW", "CreateNamedPipeW", "CreatePipe", "CreateProcessW"
-            "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleScreenBufferInfo"
-            "GetCurrentProcessId", "GetCurrentThreadId", "GetExitCodeProcess", "GetLastError"
-            "GetModuleFileNameW", "GetQueuedCompletionStatus", "GetStdHandle"
-            "InitializeProcThreadAttributeList", "LocalAlloc", "LocalFree", "OpenProcess", "OpenThread"
-            "PeekNamedPipe", "PostQueuedCompletionStatus", "ReadConsoleInputW", "ReadFile", "RtlMoveMemory"
-            "SearchPathW", "SetConsoleMode", "SetFileCompletionNotificationModes", "SetHandleInformation"
+            "DeleteFileW", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleScreenBufferInfo"
+            "GetCurrentProcessId", "GetCurrentThreadId", "GetExitCodeProcess", "GetFileInformationByHandleEx"
+            "GetKernelObjectSecurity", "GetLastError", "GetModuleFileNameW", "GetQueuedCompletionStatus"
+            "GetStdHandle", "GetTickCount64", "GetTokenInformation", "InitializeProcThreadAttributeList"
+            "LocalAlloc", "LocalFree", "OpenProcess", "OpenProcessToken", "OpenThread", "PeekNamedPipe"
+            "PostQueuedCompletionStatus", "ReadConsoleInputW", "ReadFile", "RtlMoveMemory", "SearchPathW"
+            "SetConsoleMode", "SetFileCompletionNotificationModes", "SetHandleInformation"
             "SetInformationJobObject", "SetProcessInformation", "SwitchToThread", "TerminateJobObject"
             "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteFile"
         ]
-        windows: Link { libs: ["winhttp"] }
+        windows: Link { libs: ["advapi32", "winhttp"] }
     }
 }
