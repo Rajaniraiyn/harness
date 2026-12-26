@@ -1,0 +1,273 @@
+/// The commands, and the questions some of them ask: a list to pick from, in the input's place.
+namespace harness.command
+
+pub const PROMPT: str = "> "
+
+@derive(Copy, Eq)
+pub enum Id { Help, Clear, Compact, Model, Effort, Resume, Usage, Exit }
+
+struct Spec { id: Id, name: str, args: str, help: str }
+
+priv fn specs() -> Vec<Spec> {
+    [
+        Spec { id: .Help, name: "help", args: "", help: "show commands and keys" },
+        Spec { id: .Clear, name: "clear", args: "", help: "clear the screen and the conversation" },
+        Spec { id: .Compact, name: "compact", args: "[focus]", help: "sum the conversation up, to go on with less" },
+        Spec { id: .Model, name: "model", args: "[id]", help: "choose the model" },
+        Spec { id: .Effort, name: "effort", args: "[level]", help: "how hard the model thinks" },
+        Spec { id: .Resume, name: "resume", args: "[number]", help: "go on with another session" },
+        Spec { id: .Usage, name: "usage", args: "", help: "tokens used by this conversation" },
+        Spec { id: .Exit, name: "exit", args: "", help: "leave (also /quit, Ctrl+D)" },
+    ]
+}
+
+/// What a line that is a command asks for.
+@derive(Eq)
+pub enum Command { Known(Id, str), Unknown(str) }
+
+/// `.None`: it is a message. Paths are: only letters make a command.
+pub fn parse(line: str) -> Option<Command> {
+    if line == "exit" || line == "quit" || line == ":q" || line == "/quit" { return .Some(.Known(.Exit, "")) }
+    if !line.starts_with("/") { return .None }
+    let end: u64 = 1
+    while end < line.len() && std.text.is_ascii_alpha(line.byte(end)) { end += 1 }
+    if end == 1 || (end < line.len() && !std.text.is_ascii_space(line.byte(end))) { return .None }
+    let word = line[1..end]
+    for s in specs() { if s.name == word { return .Some(.Known(s.id, line[end..].trim().clone())) } }
+    .Some(.Unknown(word.clone()))
+}
+
+/// For `/help`: what to type, and what it does.
+pub fn help() -> Vec<(str, str)> {
+    [("  ${harness.text.padded("/${s.name} ${s.args}", 18)}", s.help.clone()) for s in specs()]
+}
+
+/// The command that `/id argument` is.
+pub fn line(id: Id, argument: str) -> str {
+    for s in specs() { if s.id == id { return "/${s.name} $argument" } }
+    ""
+}
+
+// ── what can be chosen ──────────────────────────────────────────────────────
+
+const DEFAULT: str = "default"
+priv fn level(effort: str) -> str { if effort.is_empty() { DEFAULT } else { effort.clone() } }
+
+/// What the model and effort commands take: a value, and something about it.
+priv fn values(id: Id, m: harness.proto.Model, offers: Vec<harness.proto.Offer>) -> Vec<(str, str)> {
+    match id {
+        .Model => [(o.id.clone(), o.name.clone()) for o in offers],
+        .Effort => {
+            let all: Vec<str> = if m.efforts.is_empty() { [] } else { [DEFAULT] }
+            for e in m.efforts { all.push(e.clone()) }
+            [(e.clone(), if e == level(m.effort) { "now" } else { "" }) for e in all]
+        },
+        _ => [],
+    }
+}
+
+/// The model and the effort, for people.
+pub fn title(m: harness.proto.Model) -> str {
+    if m.name.is_empty() { "no model (choose one with /model)" } else if m.effort.is_empty() { m.name.clone() } else { "${m.name} · ${m.effort} effort" }
+}
+
+/// What there is to choose from, where nobody can: one line each.
+pub fn state(id: Id, m: harness.proto.Model, offers: Vec<harness.proto.Offer>) -> Vec<str> {
+    match id {
+        .Model => {
+            let out = ["model: ${title(m)}"]
+            for o in offers { out.push(if o.name.is_empty() { "  ${o.id}" } else { "  ${o.id}  ${o.name}" }) }
+            out
+        },
+        .Effort => ["effort: ${level(m.effort)}${if m.efforts.is_empty() { "" } else { " (of default, ${harness.text.join(m.efforts, ", ")})" }}"],
+        _ => [],
+    }
+}
+
+const MAX_VALUES: u64 = 50
+
+/// For the command that is being typed: its name, or what it takes. Where that starts, too.
+pub fn suggest(text: str, at: u64, m: harness.proto.Model, offers: Vec<harness.proto.Offer>) -> Option<(u64, Vec<harness.edit.Suggestion>)> {
+    if !text.starts_with("/") || at == 0 { return .None }
+    let end: u64 = 1
+    while end < text.len() && !std.text.is_ascii_space(text.byte(end)) { end += 1 }
+    if at <= end {
+        let typed = text[1..at].clone()
+        let items: Vec<harness.edit.Suggestion> = []
+        let all = specs()
+        for s in all {
+            if !s.name.starts_with(typed) { continue }
+            // Typed in full: Enter submits it.
+            if s.name == typed { return .None }
+            let more = !s.args.is_empty()
+            items.push(harness.edit.Suggestion {
+                insert: "/${s.name}${if more { " " } else { "" }}", label: "/${s.name}", detail: "${s.args}${if more { "  " } else { "" }}${s.help}",
+                label_marks: [i for i in 1..typed.len() + 1],
+            })
+        }
+        return .Some((0, move items))
+    }
+    let word = text[..end].clone()
+    let .Some(.Known(id, _)) = parse(word) else { return .None }
+    let typed = text[end + 1..at].clone()
+    let items: Vec<harness.edit.Suggestion> = []
+    for (value, about) in values(id, m, offers) {
+        if value == typed || value.ends_with("/$typed") { return .None }
+        let .Some(k) = place(value, typed) else { continue }
+        if items.len() < MAX_VALUES { items.push(choice(value, value, about, k, typed.len())) }
+    }
+    if items.is_empty() { .None } else { .Some((end + 1, move items)) }
+}
+
+/// Where `typed` is in `text`, capitals or not.
+priv fn place(text: str, typed: str) -> Option<u64> {
+    if typed.len() > text.len() { return .None }
+    for at in 0..text.len() - typed.len() + 1 {
+        let k: u64 = 0
+        while k < typed.len() && std.text.ascii_lower(text.byte(at + k)) == std.text.ascii_lower(typed.byte(k)) { k += 1 }
+        if k == typed.len() { return .Some(at) }
+    }
+    .None
+}
+
+priv fn choice(insert: str, label: str, detail: str, mark: u64, marks: u64) -> harness.edit.Suggestion {
+    harness.edit.Suggestion { insert: insert.clone(), label: label.clone(), detail: detail.clone(), label_marks: [i for i in mark..mark + marks] }
+}
+
+// ── questions ───────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub enum About {
+    Command(Id),
+    /// It makes the provider's cache useless.
+    Sure(harness.proto.Change),
+}
+
+pub struct Question {
+    pub about: About
+    pub prompt: str
+    pub hint: str = ""
+    /// What it answers, what is shown, and something about it.
+    pub choices: Vec<(str, str, str)> = []
+    /// The one to start on.
+    pub now: u64 = 0
+    /// Something else than the choices will do too.
+    pub free: bool = false
+}
+
+/// `sessions`: `.None` as long as nobody said which there are.
+pub fn question(id: Id, m: harness.proto.Model, offers: Vec<harness.proto.Offer>, sessions: Option<Vec<harness.proto.Info>>) -> Question {
+    match id {
+        .Model | .Effort => {
+            let all = values(id, m, offers)
+            let is_now = if id is .Model { m.name.clone() } else { level(m.effort) }
+            Question {
+                about: .Command(id), prompt: if id is .Model { "model: " } else { "effort: " },
+                hint: if id is .Effort { "how hard the model thinks" } else if offers.is_empty() { "asking which there are… (or type one)" } else { "type to search" },
+                now: all.find_index({ v => v.0 == is_now }) ?? 0, free: true,
+                choices: [(v.0.clone(), v.0.clone(), v.1.clone()) for v in all],
+            }
+        },
+        .Resume => {
+            let q = Question { about: .Command(id), prompt: "session: ", hint: "looking…" }
+            if sessions is .Some(all) {
+                q.hint = if all.is_empty() { "there is no other" } else { "type to search" }
+                for s in all {
+                    let state = if s.busy && s.viewers == 0 { "running in the background" } else if s.busy { "running" } else if s.viewers == 0 { "done" } else { "open elsewhere" }
+                    q.choices.push(("${s.session}", if s.title.is_empty() { "(nothing said yet)" } else { s.title.clone() }, "${s.cwd} · $state"))
+                }
+            }
+            q
+        },
+        _ => Question {
+            about: .Command(id), prompt: "a reply is under way: ",
+            choices: [("background", "keep it running in the background", "/resume gets back to it"), ("stop", "stop it and quit", "")],
+        },
+    }
+}
+
+pub const YES: str = "yes"
+pub const COMPACT: str = "compact"
+
+/// Whether to do it all the same.
+pub fn sure(to: harness.proto.Change, cached: u64, cost: u64, m: harness.proto.Model) -> Question {
+    let (prompt, yes, no): (str, str, str) = match to {
+        .Effort(l) => ("this may break the prompt cache: ", "set effort to ${level(l)}", level(m.effort)),
+        .Model(name) => ("this breaks the prompt cache: ", "switch to $name", m.name.clone()),
+    }
+    Question {
+        about: .Sure(to.clone()), prompt,
+        choices: [(YES, yes, harness.transcript.again(cached, cost)), (COMPACT, "compact first", "then it reads only a summary"), ("", "keep $no", "")],
+    }
+}
+
+/// The command that asks for `to`.
+pub fn change_line(to: harness.proto.Change) -> str {
+    match to { .Model(name) => line(.Model, name), .Effort(l) => line(.Effort, level(l)) }
+}
+pub fn change_of(id: Id, argument: str) -> harness.proto.Change {
+    if id is .Model { .Model(argument.clone()) } else { .Effort(if argument == DEFAULT { "" } else { argument.clone() }) }
+}
+
+@derive(Eq)
+pub enum Picked { No, Bell, Changed, Closed, Chosen(str) }
+
+pub struct Picker {
+    pub question: Question
+    pub editor: harness.edit.Editor
+}
+
+pub fn Picker.new(move question: Question) -> Picker {
+    let p = Picker { question: move question, editor: harness.edit.Editor.new(harness.edit.History.new()) }
+    p.narrow()
+    p.start()
+    p
+}
+
+priv fn Picker.start(mut p: Picker) {
+    let none = NoRows {}
+    if p.editor.menu.is_open() { for _ in 0..p.question.now { let _ = p.editor.apply(.Down, mut none, 1) } }
+}
+
+struct NoRows {}
+impl harness.edit.Layout for NoRows { fn vertical(mut l: NoRows, b: harness.edit.Buf, n: u64, up: bool) -> Option<u64> { .None } }
+
+/// The same question with other choices; what was typed stays.
+pub fn Picker.ask(mut p: Picker, move question: Question) {
+    p.question = move question
+    p.editor.ask_again()
+    p.narrow()
+    if p.editor.buf.text.is_empty() { p.start() }
+}
+
+/// Offers the choices that have what is typed.
+priv fn Picker.narrow(mut p: Picker) {
+    if !p.editor.wants() { return }
+    let typed = p.editor.buf.text.trim()
+    let hits: Vec<harness.edit.Suggestion> = []
+    for (value, label, detail) in p.question.choices {
+        let at = place(label, typed)
+        if at is .None && place(detail, typed) is .None { continue }
+        hits.push(choice(value, label, detail, at ?? 0, if at is .None { 0 } else { typed.len() }))
+    }
+    p.editor.suggest(0, move hits)
+}
+
+pub fn Picker.apply<L: harness.edit.Layout>(mut p: Picker, a: harness.edit.Action, mut rows: L) -> Picked {
+    if a is .Dismiss | .Interrupt | .Eof { return .Closed }
+    // One line, and no past.
+    if a is .Newline | .HistorySearch { return .No }
+    let todo: harness.edit.Action = if a is .Paste(t) { .Paste(harness.text.swap(t, '\n', " ")) } else { a.clone() }
+    let sel = p.editor.menu.sel
+    let pick = if todo is .Accept | .Complete && p.editor.menu.is_open() { p.editor.menu.items[sel].insert.clone() } else { "" }
+    match p.editor.apply(todo, mut rows, 1) {
+        .Nothing => .No,
+        .Completed => .Chosen(move pick),
+        .Submit(text) => if p.question.free && !text.trim().is_empty() { .Chosen(text.trim().clone()) } else { .Bell },
+        .Bell => .Bell,
+        _ => {
+            p.narrow();
+            .Changed
+        },
+    }
+}

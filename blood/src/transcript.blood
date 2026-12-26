@@ -1,0 +1,233 @@
+/// What a session's events look like: prose as it comes, tool calls one below the other however
+/// their output comes in, and what it all took.
+namespace harness.transcript
+
+pub const DIM: str = harness.paint.DIM
+pub const ERROR: str = "31"
+const TOOL: str = "36"
+
+/// Longer lines are printed in pieces.
+const MAX_LINE: u64 = 16_384
+const MAX_OUTPUT_LINE: u64 = 2_048
+/// Lines shown of a call's output: its first, and its last.
+const HEAD: u64 = 3
+const TAIL: u64 = 3
+
+/// A call. Its lines wait here while one before it still runs.
+struct Call {
+    nth: u64
+    title: str
+    begun: bool = false
+    /// To be printed.
+    lines: Vec<str> = []
+    seen: u64 = 0
+    /// The last ones, of which nobody knows yet that they are.
+    last: Vec<str> = []
+    tail: str = ""
+    done: bool = false
+}
+
+priv fn Call.output(mut c: Call, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), '\n')
+        let line = if end > at && text.byte(end - 1) == '\r' { text[at..end - 1] } else { text[at..end] }
+        if c.tail.is_empty() && !line.is_empty() { c.tail.push("  ") }
+        c.tail.push(line[..line.floor_char_boundary(std.num.min(line.len(), MAX_OUTPUT_LINE.saturating_sub(c.tail.len())))])
+        if end < text.len() { c.end_line() }
+        at = end + 1
+    }
+}
+
+priv fn Call.end_line(mut c: Call) {
+    let line = std.mem.take(mut c.tail)
+    c.seen += 1
+    if c.seen <= HEAD { c.lines.push(move line) } else {
+        if c.last.len() > TAIL { let _ = c.last.try_remove(0) }
+        c.last.push(move line)
+    }
+}
+
+priv fn Call.end(mut c: Call, error: str) {
+    if !c.tail.is_empty() { c.end_line() }
+    if c.seen == 0 && !error.is_empty() { c.lines.push("  $error") }
+    if c.seen > HEAD + TAIL + 1 {
+        let _ = c.last.try_remove(0)
+        c.lines.push("  … ${c.seen - HEAD - TAIL} more lines")
+    }
+    for line in std.mem.take(mut c.last) { c.lines.push(line.clone()) }
+    c.done = true
+}
+
+@derive(Copy, Eq)
+enum Kind { None, Text, Thinking }
+
+/// What is under way. It prints what is finished, and keeps the rest.
+pub struct Transcript {
+    priv kind: Kind = .None
+    priv tail: str = ""
+    priv calls: Vec<Call> = []
+    priv status: str = ""
+    /// Something was printed: the next thing is set apart from it.
+    priv begun: bool = false
+}
+
+pub fn Transcript.new() -> Transcript { Transcript {} }
+
+priv fn Transcript.style(t: Transcript) -> str { if t.kind is .Thinking { DIM } else { "" } }
+
+/// The line that is still being written.
+pub fn Transcript.live(t: Transcript) -> harness.paint.Span {
+    if t.calls.is_empty() { return harness.paint.Span { text: t.tail.clone(), style: t.style() } }
+    let c = t.calls[0]
+    harness.paint.Span { text: if !c.tail.is_empty() { c.tail.clone() } else if c.last.is_empty() { "" } else { c.last[c.last.len() - 1].clone() }, style: DIM }
+}
+
+/// What the turn is doing.
+pub fn Transcript.doing(t: Transcript) -> str {
+    match t.calls.len() {
+        0 => if t.status.is_empty() { "waiting" } else { t.status.clone() },
+        1 => "running",
+        n => "running $n commands",
+    }
+}
+
+/// An empty line, but for the first time.
+pub fn Transcript.part(mut t: Transcript, mut p: harness.paint.Painter) {
+    if t.begun { p.end_line() }
+    t.begun = true
+}
+
+pub fn Transcript.event(mut t: Transcript, e: harness.proto.Event, mut p: harness.paint.Painter) {
+    match e {
+        .Text(text) => t.prose(.Text, text, mut p),
+        .Thinking(text) => t.prose(.Thinking, text, mut p),
+        .Calling(name) => {
+            t.end_prose(mut p)
+            t.status = "writing a $name call"
+        },
+        .Started { nth, title } => {
+            t.end_prose(mut p)
+            t.calls.push(Call { nth, title: title.clone() })
+            t.show_calls(mut p)
+        },
+        .Output { nth, text } => {
+            for i in 0..t.calls.len() { if t.calls[i].nth == nth { t.calls[i].output(text) } }
+            t.show_calls(mut p)
+        },
+        .Finished { nth, error } => {
+            for i in 0..t.calls.len() { if t.calls[i].nth == nth { t.calls[i].end(error) } }
+            t.show_calls(mut p)
+        },
+        .Retrying { wait, error } => {
+            p.say("$error; trying again in ${wait / 1000}${if wait % 1000 == 0 { "" } else { ".${wait % 1000 / 100}" }} s", DIM)
+            t.status = ""
+        },
+        .Compacting { idle } => {
+            t.status = "compacting"
+            if idle { p.say("idle, and the prompt cache is about to expire: compacting", DIM) }
+        },
+        .Shortening => {
+            t.end_prose(mut p)
+            t.part(mut p)
+            t.status = "compacting"
+            p.say("the conversation is about as long as the model can read: compacting", DIM)
+        },
+        .Shortened { from, to } => {
+            t.status = ""
+            p.say(compacted(from, to), DIM)
+        },
+        .Compacted { from, to, .. } => p.say(compacted(from, to), DIM),
+        .Done { error, .. } => {
+            t.end_prose(mut p)
+            if !error.is_empty() { p.say(error, ERROR) }
+        },
+        .Said { .. } | .Cancelled(_) | .Cleared => {},
+    }
+}
+
+/// Nothing more comes: what there is gets printed.
+pub fn Transcript.stop(mut t: Transcript, mut p: harness.paint.Painter) {
+    t.end_prose(mut p)
+    for i in 0..t.calls.len() { if !t.calls[i].done { t.calls[i].end("") } }
+    t.show_calls(mut p)
+}
+
+priv fn Transcript.prose(mut t: Transcript, kind: Kind, all: str, mut p: harness.paint.Painter) {
+    let from: u64 = 0
+    if t.kind != kind {
+        t.end_prose(mut p)
+        // Reasoning may have no text to show, or only at its end.
+        if kind is .Thinking { t.status = "thinking" }
+        // Models like to start with empty lines.
+        while from < all.len() && (all.byte(from) == '\n' || all.byte(from) == '\r') { from += 1 }
+        if from == all.len() { return }
+        t.part(mut p)
+        t.kind = kind
+        if kind is .Text { t.status = "answering" }
+    }
+    while from < all.len() {
+        let end = std.text.find_byte_in(all, from, all.len(), '\n')
+        t.tail.push(all[from..end])
+        while t.tail.len() > MAX_LINE {
+            let cut = t.tail.floor_char_boundary(MAX_LINE)
+            let room = cut
+            while cut > 0 && t.tail.byte(cut - 1) != ' ' { cut -= 1 }
+            if cut == 0 { cut = room }
+            p.say(t.tail[..cut], t.style())
+            t.tail = t.tail[cut..].clone()
+        }
+        if end < all.len() {
+            p.say(t.tail.strip_suffix("\r") ?? t.tail, t.style())
+            t.tail = ""
+        }
+        from = end + 1
+    }
+}
+
+priv fn Transcript.end_prose(mut t: Transcript, mut p: harness.paint.Painter) {
+    if !t.tail.is_empty() { p.say(t.tail, t.style()) }
+    t.tail = ""
+    t.kind = .None
+}
+
+/// The first call as far as it is, and those behind it once it is done.
+priv fn Transcript.show_calls(mut t: Transcript, mut p: harness.paint.Painter) {
+    while !t.calls.is_empty() {
+        if !t.calls[0].begun {
+            t.calls[0].begun = true
+            t.part(mut p)
+            p.say(t.calls[0].title, TOOL)
+        }
+        for line in std.mem.take(mut t.calls[0].lines) { p.say(line, DIM) }
+        if !t.calls[0].done { return }
+        let _ = t.calls.try_remove(0)
+        t.status = ""
+    }
+}
+
+// ── numbers ─────────────────────────────────────────────────────────────────
+
+/// `1.5k in (1.2k cached) · 300 out · $0.012`; a `+` if it cost more than is known.
+pub fn tokens(u: harness.llm.Usage) -> str {
+    let cached = if u.cached == 0 { "" } else { " (${harness.text.count(u.cached)} cached)" }
+    "${harness.text.count(u.input)} in$cached · ${harness.text.count(u.output)} out${dollars(u.cost, !u.priced)}"
+}
+
+pub fn usage(context: u64, all: harness.llm.Usage) -> str { "${tokens(all)} · context ${harness.text.count(context)}" }
+
+pub fn compacted(from: u64, to: u64) -> str { "compacted: ${harness.text.count(from)} tokens → about ${harness.text.count(to)}" }
+
+/// What a change that breaks the cache comes to.
+pub fn again(cached: u64, cost: u64) -> str { "reads ${harness.text.count(cached)} tokens again${dollars(cost, false)}" }
+
+/// Two digits that count, and at least cents.
+priv fn dollars(cost: u64, more: bool) -> str {
+    if cost == 0 { return "" }
+    if cost < 50_000 { return " · <$$0.0001" }
+    let (digits, one): (u64, u64) = if cost >= 1_000_000_000 { (2, 100) } else if cost >= 10_000_000 { (3, 1_000) } else { (4, 10_000) }
+    let unit = 1_000_000_000 / one
+    let n = cost.saturating_add(unit / 2) / unit
+    let cents = "${n % one + one}"
+    " · $$${n / one}.${cents[1..digits + 1]}${if more { "+" } else { "" }}"
+}

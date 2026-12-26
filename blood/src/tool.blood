@@ -1,0 +1,123 @@
+/// The one tool there is, as the model and the user see it: the system's shell. `harness.shell`
+/// runs it.
+namespace harness.tool
+
+/// Seconds a command may take unless it says otherwise.
+const TIMEOUT: u64 = 120
+
+pub fn spec(program: str) -> harness.llm.Tool {
+    harness.llm.Tool {
+        name: program.clone(),
+        description: "Run a $program command and get its output (stdout and stderr) and exit status. Each call is a new shell in the working directory: `cd` and variables do not carry over. There is no terminal and no input. Long output is cut in the middle.",
+        schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout":{"type":"integer","minimum":0,"description":"Seconds before it is stopped (120 if left out)."}},"required":["command"]}"#,
+    }
+}
+
+/// A command and the seconds it may take.
+pub fn read(input: str) -> (str, u64) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(input);
+    (c.field("command")?.as_str()?, std.num.max(c.u64_or("timeout", TIMEOUT)?, 1))
+}
+
+/// What a call is about, for the user.
+pub fn title(input: str) -> str {
+    let command = try { read(input)?.0 } catch { std.json.Bad { .. } => input.clone() }
+    "$$ ${harness.text.swap(command.trim(), '\n', " ⏎ ")}"
+}
+
+/// What the model is told ahead of every conversation, whichever it is: where it is, what is true
+/// of this program, and when to stop. `system`: the OS and the machine; `guide`: the project's
+/// instructions for agents, if any.
+pub fn system(system: str, cwd: str, guide: str) -> str {
+    let more = if guide.is_empty() { "" } else { " Instructions for working here are in $guide: read them first." }
+    "You are a coding agent in the user's terminal, on $system. The working directory is $cwd.\n\nYou act through your tools: read, search, edit, build and test with them; calls made together run side by side. `@path` in a message names a file there; look at it when it matters.$more\n\nCarry on until what was asked is done and checked. Ask first only where a step is hard to undo or the choice is the user's. Leave changes that are not yours as they are. Then say plainly what you did and what did not work.\n\nReplies are shown as plain text: do without Markdown tables and headings."
+}
+
+/// The nearest instructions there are, up to the top of the repository; "": none. (The model reads
+/// them itself, if it comes to work.)
+pub fn guide(cwd: str) -> str needs { harness.disk.Disk } {
+    let dir = cwd.clone()
+    let found = ""
+    while dir.starts_with("/") {
+        let base = if dir == "/" { "" } else { dir.clone() }
+        if found.is_empty() {
+            for name in ["AGENTS.md", "CLAUDE.md"] { if found.is_empty() && is_file("$base/$name") { found = "$base/$name" } }
+        }
+        if is_there("$base/.git") { return found }
+        if base.is_empty() { break }
+        dir = base[..std.num.max(base.rfind("/") ?? 0, 1)].clone()
+    }
+    // In no repository, only here.
+    if found == "$cwd/AGENTS.md" || found == "$cwd/CLAUDE.md" { found } else { "" }
+}
+
+priv fn is_there(path: str) -> bool needs { harness.disk.Disk } { harness.disk.Disk.stat(path) is .Some(_) }
+priv fn is_file(path: str) -> bool needs { harness.disk.Disk } { harness.disk.Disk.stat(path) is .Some(s) && s.kind is .File }
+
+// ── what a command says ─────────────────────────────────────────────────────
+
+/// Bytes of the start and of the end that the model gets.
+const KEEP: u64 = 16_384
+
+pub struct Output {
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cut: u64 = 0
+    /// The start of a character.
+    priv rest: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Output.new() -> Output { Output {} }
+
+/// It wrote this. What of it can be shown now: whole characters.
+pub fn Output.push(mut o: Output, bytes: [u8]) -> str {
+    let first = std.num.min(KEEP.saturating_sub(o.head.len()), bytes.len())
+    o.head.push_bytes(bytes[..first])
+    o.tail.push_bytes(bytes[first..])
+    // (Not with every piece: that would move the same bytes again and again.)
+    if o.tail.len() > 4 * KEEP {
+        let lost = o.tail.len() - KEEP
+        o.tail.consume(lost)
+        o.cut += lost
+    }
+    o.rest.push_bytes(bytes)
+    let whole = o.rest.len() - unfinished(o.rest)
+    let all: [u8] = o.rest
+    let shown = std.text.from_utf8_lossy(all[..whole])
+    o.rest.consume(whole)
+    shown
+}
+
+/// How many bytes at the end begin a character and do not end it.
+priv fn unfinished(b: [u8]) -> u64 ensures { r => r <= 3 && r <= b.len() } {
+    for n in 1..=std.num.min(b.len(), 3) {
+        let c = b[b.len() - n]
+        if c < 0x80 { return 0 }
+        if c < 0xc0 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+        return if size > n { n } else { 0 }
+    }
+    0
+}
+
+/// It is over; `note`: how, unless it went well.
+pub fn Output.answer(mut o: Output, note: str) -> harness.llm.Answer {
+    if o.tail.len() > KEEP {
+        let lost = o.tail.len() - KEEP
+        o.tail.consume(lost)
+        o.cut += lost
+    }
+    let text = if o.cut == 0 {
+        o.head.push_bytes(o.tail)
+        std.text.from_utf8_lossy(o.head)
+    } else {
+        "${std.text.from_utf8_lossy(o.head)}\n[… ${o.cut} bytes left out …]\n${std.text.from_utf8_lossy(o.tail)}"
+    }
+    if !note.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        text.push("[$note]")
+    } else if text.trim().is_empty() {
+        text = "(no output)"
+    }
+    harness.llm.Answer { text, is_error: !note.is_empty() }
+}

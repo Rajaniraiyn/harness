@@ -1,0 +1,30 @@
+[settings]
+lockfile = true
+
+[tools]
+"github:anomalyco/blood" = "0.0.24"
+# Blood hands LLVM IR to Clang and links with lld.
+"conda:clang" = "22.1.8"
+"conda:lld" = "22.1.8"
+
+[env]
+# What Blood fetches and keeps. It refuses a cache inside the checkout.
+BLOOD_CACHE_DIR = "{{ xdg_cache_home }}/harness-blood/cache"
+BLOOD_PKG_CACHE = "{{ xdg_cache_home }}/harness-blood/pkgs"
+
+[tasks.dev]
+description = "Build and run it"
+raw = true
+run = "blood run harness.main --"
+
+[tasks.build]
+description = "The release binary: build/harness"
+run = "blood build harness.main --opt z --lto full --strip-blame -o build/harness{% if os() == 'windows' %}.exe{% endif %}"
+
+[tasks.test]
+description = "Tests, models and simulations: mise run test [-- -k NAME]"
+run = "blood test"
+
+[tasks.check]
+description = "Types, effects, ownership, lints"
+run = ["blood check", "blood lint"]

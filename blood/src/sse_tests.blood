@@ -1,0 +1,22 @@
+namespace harness.sse
+
+/// All events of `src`, fed in pieces of `cut` bytes.
+priv fn events(src: [u8], cut: u64) -> Vec<str> {
+    let p = Sse {}
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < src.len() {
+        let to = std.num.min(from + cut, src.len())
+        let at: u64 = 0
+        while p.step(src[from..to], mut at) { out.push(std.text.from_utf8_lossy(p.data)) }
+        from = to
+    }
+    out
+}
+
+test "events, however lines end and wherever the bytes are cut" {
+    let src = b"\xEF\xBB\xBFevent: a\r\ndata: one\r\ndata: two\r\n\r\n: comment\ndata:three\n\nid: 1\n\ndata\r\rdata: cut"
+    for cut in 1..=src.len() {
+        assert events(src, cut) == ["one\ntwo", "three", ""]
+    }
+}

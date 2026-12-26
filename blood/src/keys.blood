@@ -1,0 +1,86 @@
+/// What each key does. The keys come from `terminal`.
+namespace harness.keys
+
+const CTRL: u8 = terminal.MOD_CTRL
+const ALT: u8 = terminal.MOD_ALT
+const SHIFT: u8 = terminal.MOD_SHIFT
+const SUPER: u8 = terminal.MOD_SUPER
+
+/// Enter and all that is not a character, for whatever is held with it.
+priv fn named(code: u32, mods: u8) -> harness.edit.Action {
+    let (ctrl, alt, shift, sup) = (mods & CTRL != 0, mods & ALT != 0, mods & SHIFT != 0, mods & SUPER != 0)
+    if code == terminal.KEY_ENTER { return if ctrl || alt || shift || sup { .Newline } else { .Accept } }
+    if code == terminal.KEY_TAB { return if ctrl || alt || sup { .Ignore } else if shift { .CompletePrev } else { .Complete } }
+    if code == terminal.KEY_ESCAPE { return if ctrl || alt || sup { .Ignore } else { .Dismiss } }
+    if code == terminal.KEY_BACKSPACE { return if sup { .KillLineStart } else if ctrl || alt { .KillWordLeft } else { .DeleteLeft } }
+    if code == terminal.KEY_DELETE { return if sup { .KillLineEnd } else if ctrl || alt { .KillWordRight } else { .DeleteRight } }
+    if code == terminal.KEY_LEFT { return if sup { .LineStart } else if ctrl || alt { .WordLeft } else { .MoveLeft } }
+    if code == terminal.KEY_RIGHT { return if sup { .LineEnd } else if ctrl || alt { .WordRight } else { .MoveRight } }
+    if code == terminal.KEY_UP { return if sup { .BufStart } else if ctrl { .HistoryPrev } else { .Up } }
+    if code == terminal.KEY_DOWN { return if sup { .BufEnd } else if ctrl { .HistoryNext } else { .Down } }
+    if code == terminal.KEY_HOME { return if ctrl { .BufStart } else { .LineStart } }
+    if code == terminal.KEY_END { return if ctrl { .BufEnd } else { .LineEnd } }
+    if code == terminal.KEY_PAGE_UP { return .PageUp }
+    if code == terminal.KEY_PAGE_DOWN { return .PageDown }
+    .Ignore
+}
+
+priv fn emacs(c: u32, shift: bool) -> harness.edit.Action {
+    match c {
+        'a' => .LineStart, 'e' => .LineEnd, 'b' => .MoveLeft, 'f' => .MoveRight, 'p' => .Up, 'n' => .Down,
+        'd' => .Eof, 'h' => .DeleteLeft, 'j' => .Newline, 'm' => .Accept, 'w' => .KillWordLeft,
+        'u' => .KillLineStart, 'k' => .KillLineEnd, 'y' => .Yank, 't' => .Transpose, 'r' => .HistorySearch,
+        'g' => .Dismiss, 'l' => .ClearScreen, 'c' => .Interrupt, 'z' => if shift { .Redo } else { .Suspend },
+        'Z' => .Redo, 'i' => .Complete, '_' | '/' | '7' => .Undo, '-' => if shift { .Undo } else { .Ignore },
+        _ => .Ignore,
+    }
+}
+
+pub fn action(code: u32, mods: u8) -> harness.edit.Action {
+    // (Those that are no character are in the private use area.)
+    if code < 0x20 || code == 0x7f || (code >= 0xe000 && code < 0xe100) { return named(code, mods) }
+    let shift = mods & SHIFT != 0
+    if mods & CTRL != 0 && mods & ALT == 0 {
+        let a = emacs(code, shift)
+        if !(a is .Ignore) { return a }
+    }
+    if mods & SUPER != 0 {
+        return if code == 'Z' || (code == 'z' && shift) { .Redo } else if code == 'z' { .Undo } else { .Ignore }
+    }
+    if mods & CTRL != 0 {
+        return if mods & ALT != 0 && (code == '_' || code == '/' || code == '7') { .Redo } else { .Ignore }
+    }
+    if mods & ALT != 0 {
+        return match code {
+            'b' => .WordLeft, 'f' => .WordRight, 'd' => .KillWordRight, 'y' => .YankPop, '<' => .BufStart, '>' => .BufEnd,
+            _ => .Ignore,
+        }
+    }
+    if code >= 0x80 && code < 0xa0 { return .Ignore }
+    .Insert(std.text.from_scalar(if shift && code >= 'a' && code <= 'z' { code - 32 } else { code }))
+}
+
+pub enum Input { Do(harness.edit.Action), More }
+
+/// The next key or paste in what has come; `More` when it is not all there. `bytes` keeps what is
+/// still to be looked at.
+pub fn next(mut d: terminal.InputStream, mut bytes: std.bytes.Bytes, now: u64) -> Input {
+    loop {
+        let at = d.cursor.at
+        match terminal.decode(mut d, bytes.view_of(), now) {
+            .Key { code, mods, kind, .. } => {
+                if kind == terminal.KEY_RELEASE { continue }
+                // Ctrl+J, which the decoder takes for Enter.
+                let to = d.cursor.at
+                if to > at && bytes.byte(to - 1) == 0x0a { return .Do(.Newline) }
+                return .Do(action(code, mods))
+            },
+            .Paste { span } => return .Do(.Paste(harness.text.one_break(std.text.from_utf8_lossy(bytes.view_span(span))))),
+            .None => {
+                terminal.compact_input(mut d, mut bytes)
+                return .More
+            },
+            _ => {},
+        }
+    }
+}

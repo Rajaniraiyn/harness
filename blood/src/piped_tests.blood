@@ -1,0 +1,36 @@
+namespace harness.piped
+
+/// A line for the hub said, and what it says back.
+fn hears(mut p: Piped, tells: [harness.proto.Tell]) needs { std.test.Asserts } {
+    for t in tells {
+        let b = std.bytes.Bytes.new()
+        harness.proto.put_tell(mut b, t)
+        assert p.receive(b)
+    }
+}
+
+test "a line in, its answer out" {
+    let p = Piped.new()
+    p.bytes("  \nhi the")
+    assert p.is_hungry() && p.core.asks.is_empty()
+    p.bytes("re\n/usage\nlast")
+    assert p.core.asks == [.Say("hi there")] && !p.is_hungry()
+    let u = harness.llm.Usage {}
+    // (An idle conversation was summed up before.)
+    hears(mut p, [.Event(.Done { error: "no", usage: u }), .Event(.Said { by: 1, text: "hi there" }), .Event(.Thinking("hm")), .Event(.Text("a\u{1b}\u{9b}\tb"))])
+    assert p.out == "a\tb"
+    hears(mut p, [.Event(.Started { nth: 1, title: "x" }), .Event(.Text("c\n")), .Event(.Done { error: "", usage: u })])
+    assert p.out == "a\tb\nc\n" && p.core.asks == [.Say("hi there"), .Usage] && !p.failed
+    p.bytes("")
+    hears(mut p, [.Usage { context: 5, usage: u }, .Event(.Said { by: 1, text: "last" }), .Event(.Done { error: "broke", usage: u })])
+    assert p.out == "a\tb\nc\n0 in · 0 out · context 5\nbroke\n" && p.failed && p.over
+}
+
+test "commands answer in text" {
+    let p = Piped.new()
+    p.start("/model x")
+    hears(mut p, [.Sure { to: .Model("x"), cached: 5, cost: 0 }])
+    assert p.core.asks == [.Change { to: .Model("x"), sure: false }, .Change { to: .Model("x"), sure: true }]
+    hears(mut p, [.Model(harness.proto.Model { name: "a/x" }), .Answer("")])
+    assert p.out == "model: a/x\n" && p.over && !p.failed
+}
