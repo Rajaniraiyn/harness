@@ -24,7 +24,7 @@ Package {
             "PostQueuedCompletionStatus", "ReadConsoleInputW", "ReadFile", "RtlMoveMemory", "SearchPathW"
             "SetConsoleMode", "SetFileCompletionNotificationModes", "SetHandleInformation"
             "SetInformationJobObject", "SetProcessInformation", "SwitchToThread", "TerminateJobObject"
-            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteFile"
+            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteConsoleInputW", "WriteFile"
         ]
         windows: Link { libs: ["advapi32", "winhttp"] }
     }
