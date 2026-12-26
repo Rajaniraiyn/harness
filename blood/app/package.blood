@@ -3,6 +3,8 @@ Package {
     name: "harness.app"
     src: "."
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    // (It provides what `os` calls, and calls nothing itself.)
+    ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "harness.llm" }, Dep { name: "harness.hub" }
         Dep { name: "harness.ui", caps: [.Env] }

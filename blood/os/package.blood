@@ -4,12 +4,25 @@ Package {
     name: "harness.os"
     src: "."
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        // (For its console in a test.)
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
     deps: [Dep { name: "harness.llm" }, Dep { name: "harness.hub" }]
     ffi: Ffi {
         symbols: [
             "harness_*", "WinHttp*"
-            "CreateIoCompletionPort", "PostQueuedCompletionStatus", "GetQueuedCompletionStatus", "CloseHandle", "GetLastError"
+            "CancelIoEx", "CancelSynchronousIo", "CloseHandle", "ConnectNamedPipe", "CreateFileW"
+            "CreateIoCompletionPort", "CreateJobObjectW", "CreateNamedPipeW", "CreatePipe", "CreateProcessW"
+            "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP", "GetConsoleScreenBufferInfo"
+            "GetCurrentProcessId", "GetCurrentThreadId", "GetExitCodeProcess", "GetLastError"
+            "GetModuleFileNameW", "GetQueuedCompletionStatus", "GetStdHandle"
+            "InitializeProcThreadAttributeList", "LocalAlloc", "LocalFree", "OpenProcess", "OpenThread"
+            "PeekNamedPipe", "PostQueuedCompletionStatus", "ReadConsoleInputW", "ReadFile", "RtlMoveMemory"
+            "SearchPathW", "SetConsoleMode", "SetFileCompletionNotificationModes", "SetHandleInformation"
+            "SetInformationJobObject", "SetProcessInformation", "SwitchToThread", "TerminateJobObject"
+            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteFile"
         ]
         windows: Link { libs: ["winhttp"] }
     }
