@@ -1,0 +1,17 @@
+/// What only shows with real handles.
+namespace harness.windows
+
+test "a command gets no handle but its own" {
+    provide { std.sys.Host, Kernel, harness.winhttp.WinHttp } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            let (pipe, end) = output(1_000_000)?
+            let _ = Kernel.inheritable(end.raw, 1, 1)
+            harness.os.Programs.start(1, "'on'; Start-Sleep 60", "C:\\", ["PATH=${std.sys.Env.var("PATH") ?? ""}", "SystemRoot=C:\\Windows"])
+            assert harness.os.Events.next(std.sys.Clock.now() + 30_000_000_000) is .Some(.Printed { .. })
+            end.close()
+            // Nobody else can write to it.
+            assert pipe.wait() is .Broken
+            pipe.close()
+        }
+    }
+}

@@ -1,0 +1,208 @@
+/// The terminal on Windows, or a pipe in its place. No thread of ours waits for it: the system tells
+/// the port when there is input. A crash, a control event and the closing of the window give the
+/// terminal back too.
+namespace harness.console
+
+const IN: u32 = 0xffff_fff6
+const OUT: u32 = 0xffff_fff5
+const UTF8: u32 = 65001
+/// Of the input: echo, lines, and Ctrl+C as a signal; new sizes, and what a terminal would send.
+const COOKED: u32 = 0x7
+const RAW: u32 = 0x208
+/// Of the output: escape sequences.
+const VT: u32 = 0x5
+/// Keys as they were pressed, where the console knows how (see `Keys`), and marks around a paste.
+const ENTER: str = "\u{1b}[?9001h\u{1b}[?2004h"
+/// And back, with what a frame may have left behind.
+const LEAVE: str = "\u{1b}[?9001l\u{1b}[?2004l\u{1b}[?2026l\u{1b}[m\u{1b}[?25h"
+
+/// The upper byte of its key at the port.
+pub const PART: u64 = 4
+const KEY: u64 = PART << 56
+
+pub struct Console {
+    /// The one the loop waits on.
+    priv port: u64
+    priv input: u64
+    priv output: u64
+    priv place: Place
+    /// The terminal's: the wait for input, what is half read, and what was last told.
+    priv wait: u64 = 0
+    priv keys: Keys = Keys {}
+    priv size: (u64, u64)
+}
+
+@derive(Copy)
+enum Place {
+    /// As it was: the modes of input and output, and the output's code page.
+    Terminal { modes: (u32, u32), page: u32 }
+    /// Where the system puts what it reads. `text`: a console that says lines, in UTF-16.
+    Pipe { at: u64, text: bool }
+}
+
+priv fn mode(h: u64) -> Option<u32> needs { harness.windows.Kernel } {
+    let m: [u32; 1] = [0]
+    if harness.windows.Kernel.console_mode(h, mut m) == 0 { .None } else { .Some(m[0]) }
+}
+
+/// Somebody is there: input and output are both a terminal.
+pub fn is_terminal() -> bool needs { harness.windows.Kernel } { mode(harness.windows.Kernel.standard(IN)) is .Some(_) && mode(harness.windows.Kernel.standard(OUT)) is .Some(_) }
+
+/// Takes the terminal, if there is one.
+pub fn Console.new(port: u64) -> Console needs { harness.windows.Kernel, std.os.Libc } {
+    let (input, output) = (harness.windows.Kernel.standard(IN), harness.windows.Kernel.standard(OUT))
+    let place: Place = match (mode(input), mode(output)) {
+        (.Some(i), .Some(o)) => {
+            let page = harness.windows.Kernel.console_page()
+            let _ = std.os.term_win_exit_arm(input, output, i, o, harness.windows.Kernel.console_page_in(), page)
+            let _ = harness.windows.Kernel.set_console_mode(output, o | VT)
+            let _ = harness.windows.Kernel.set_console_mode(input, i & ~COOKED | RAW)
+            let _ = harness.windows.Kernel.set_console_page(UTF8)
+            let _ = std.os.term_win_exit_end_op()
+            let _ = std.os.term_win_exit_set_undo(LEAVE)
+            let _ = put(output, ENTER)
+            let _ = std.os.term_win_exit_end_op()
+            .Terminal { modes: (i, o), page }
+        }
+        (i, _) => .Pipe { at: harness.windows.Kernel.alloc(0, HEAD + PIECE), text: i is .Some(_) }
+    }
+    let c = Console { port, input, output, place, size: if place is .Terminal { .. } { size_of(output) } else { (0, 0) } }
+    c.listen()
+    c
+}
+
+pub fn Console.close(c: Console) needs { harness.windows.Kernel, std.os.Libc } {
+    let Console { input, output, place, wait, .. } = c
+    // (A read of a pipe ends with the program.)
+    let .Terminal { modes, page } = place else { return }
+    let _ = harness.windows.Kernel.untell(wait, NONE)
+    // (Unless something else ends the program just now, and did it.)
+    if std.os.term_win_exit_disarm() != 1 { return }
+    let _ = std.os.term_win_exit_write_bounded(output, LEAVE, 1000)
+    let _ = harness.windows.Kernel.set_console_page(page)
+    let _ = harness.windows.Kernel.set_console_mode(output, modes.1)
+    let _ = harness.windows.Kernel.set_console_mode(input, modes.0)
+    // A key that goes up now is nobody's.
+    let _ = harness.windows.Kernel.console_flush(input)
+}
+
+/// Columns and rows; of a pipe, none.
+pub fn Console.size(c: Console) -> (u64, u64) { c.size }
+
+/// `false`: nobody is there to see it.
+pub fn Console.write(c: Console, bytes: [u8]) -> bool needs { harness.windows.Kernel, std.os.Libc } {
+    if c.place is .Pipe { .. } { return put(c.output, bytes) }
+    // (So that nothing follows what an exit writes.)
+    if std.os.term_win_exit_begin_op() != 0 { return false }
+    let done = put(c.output, bytes)
+    std.os.term_win_exit_end_op() == 0 && done
+}
+
+priv fn put(h: u64, bytes: [u8]) -> bool needs { harness.windows.Kernel } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: [u32; 1] = [0]
+        let piece = std.num.min(bytes.len() - at, 1 << 30).to_u32()
+        if harness.windows.Kernel.write_now(h, bytes[at..], piece, mut n, 0) == 0 { return false }
+        at += n[0].to_u64()
+    }
+    true
+}
+
+/// (As wide as its lines, as high as its window.)
+priv fn size_of(output: u64) -> (u64, u64) needs { harness.windows.Kernel } {
+    let i = std.sys.WinConsoleScreenBufferInfo { size_x: 80, size_y: 0, cur_x: 0, cur_y: 0, attrs: 0, win_left: 0, win_top: 0, win_right: 0, win_bottom: 23, max_x: 0, max_y: 0 }
+    let _ = harness.windows.Kernel.console_info(output, mut i)
+    (i.size_x.to_u64(), (i.win_bottom - i.win_top).to_u64() + 1)
+}
+
+// ── input ───────────────────────────────────────────────────────────────────
+
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+const FOREVER: u32 = 0xffff_ffff
+/// `WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD`, and `WT_EXECUTELONGFUNCTION`.
+const ONCE: u32 = 0xc
+const LONG: u32 = 0x10
+/// In front of what a pipe's read puts down: port, handle, whether it is `text`, and where.
+const HEAD: u64 = 32
+const PIECE: u64 = 65_536
+
+/// Has the port told of the next input, once.
+///
+/// (Never a read that waits, of a console: one that ends with the program keeps the next keys from
+/// whoever reads after it.)
+priv fn Console.listen(mut c: Console) needs { harness.windows.Kernel } {
+    match c.place {
+        .Terminal { .. } => {
+            let made: [u64; 1] = [0]
+            let _ = harness.windows.Kernel.tell_once(mut made, c.input, harness.windows.Kernel.on_input(), c.port, FOREVER, ONCE)
+            c.wait = made[0]
+        }
+        .Pipe { at, text } => {
+            let head: [u64; 4] = [c.port, c.input, if text { 1 } else { 0 }, at + HEAD]
+            harness.windows.Kernel.copy(at, head, HEAD)
+            let _ = harness.windows.Kernel.run_elsewhere(harness.windows.Kernel.read_pipe(), at, LONG)
+        }
+    }
+}
+
+/// There is input.
+@c_fn("harness_on_input")
+pub fn on_input(port: u64, _late: u8) { provide { harness.windows.Kernel } { let _ = harness.windows.Kernel.post(port, 0, KEY, 0) } }
+
+/// Waits on a thread of the system's: a pipe we were given cannot be waited for in any other way.
+@c_fn("harness_read_pipe")
+pub fn read_pipe(place: Option<std.ffi.Ptr<u64>>) -> u32 {
+    let .Some(head) = place else { return 0 }
+    provide { std.Unsafe, harness.windows.Kernel } {
+        let n: [u32; 1] = [0]
+        let (h, to) = (head.read_at(1), head.read_at(3))
+        if head.read_at(2) == 1 {
+            let _ = harness.windows.Kernel.console_text(h, to, (PIECE / 2).to_u32(), mut n, 0)
+            n[0] *= 2
+        } else { let _ = harness.windows.Kernel.read_to(h, to, PIECE.to_u32(), mut n, 0) }
+        let _ = harness.windows.Kernel.post(head.read_at(0), n[0], KEY, 0)
+    }
+    0
+}
+
+const KEY_EVENT: u16 = 1
+
+/// There is input.
+pub fn Console.took(mut c: Console, packet: harness.windows.Packet, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    match c.place {
+        .Terminal { .. } => {
+            let _ = harness.windows.Kernel.untell(c.wait, 0)
+            let records = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 128]
+            let n: [u32; 1] = [0]
+            if harness.windows.Kernel.console_records(c.input, mut records, 128, mut n) == 0 {
+                out.push(.Closed)
+                return
+            }
+            let bytes = std.bytes.Bytes.new()
+            for r in records[..n[0].to_u64()] { if r.event_type == KEY_EVENT { c.keys.record(r, mut bytes) } }
+            c.keys.pause(mut bytes)
+            if !bytes.is_empty() { out.push(.Typed { bytes: move bytes }) }
+            let is = size_of(c.output)
+            if is != c.size {
+                c.size = is
+                out.push(.Resized { cols: is.0, rows: is.1 })
+            }
+        }
+        .Pipe { at, text } => {
+            if packet.value == 0 {
+                out.push(.Closed)
+                return
+            }
+            let v = Vec.filled<u8>(packet.value.to_u64(), 0)
+            let n = v.len()
+            harness.windows.Kernel.copy_from(mut v, at + HEAD, n)
+            let bytes = std.bytes.Bytes.new()
+            if text {
+                for i in 0..v.len() / 2 { c.keys.text(v[2 * i].to_u32() | v[2 * i + 1].to_u32() << 8, mut bytes) }
+            } else { bytes = std.bytes.Bytes.from_vec(move v) }
+            out.push(.Typed { bytes: move bytes })
+        }
+    }
+    c.listen()
+}

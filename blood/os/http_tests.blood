@@ -1,0 +1,220 @@
+/// Every way a transfer can go: the real `Life`, with a model of the system on one side and of the
+/// loop on the other.
+namespace harness.http
+
+/// The handle a transfer has. `busy`: the system was asked for something and has yet to answer; of a
+/// closed one, the answer may still be on its way.
+@derive(Copy, Eq, Hash)
+priv enum Has { None, Open { busy: bool }, Closing { busy: bool } }
+
+/// What must never be.
+@derive(Copy, Eq, Hash)
+priv enum Wrong { Nothing, TwoAtOnce, NotOpen, ToldAfterEnd, ToldAfterDrop, ClosedTwice }
+
+@derive(Copy, Eq, Hash)
+priv struct World {
+    life: Life = Life.Asking
+    has: Has = Has.Open { busy: true }
+    is_freed: bool = false
+    is_packed: bool
+    /// The loop has a piece it has not dealt with; it dropped the transfer; it was told the end.
+    has_piece: bool = false
+    has_dropped: bool = false
+    has_ended: bool = false
+    wrong: Wrong = Wrong.Nothing
+}
+
+/// (A call that fails says so like any other answer.)
+@derive(Copy, Eq, Hash)
+priv enum Act { Says(Heard), Gone, Sees, Drops, Rests }
+
+@derive(Copy, Eq)
+priv enum Bug { None, FreesAtOnce, ForgetsToClose }
+
+@derive(Copy)
+priv struct Transfers { bug: Bug }
+
+priv fn World.err(mut w: World, wrong: Wrong) { if w.wrong is .Nothing { w.wrong = wrong } }
+
+priv fn World.asks(mut w: World) {
+    match w.has {
+        .Open { busy } => {
+            if busy { w.err(.TwoAtOnce) }
+            w.has = .Open { busy: true }
+        },
+        _ => w.err(.NotOpen),
+    }
+}
+
+priv fn World.tells(mut w: World) {
+    if w.has_ended { w.err(.ToldAfterEnd) }
+    if w.has_dropped { w.err(.ToldAfterDrop) }
+}
+
+priv fn World.closes(mut w: World, bug: Bug) {
+    match w.has {
+        .Open { busy } => if !(bug is .ForgetsToClose) { w.has = .Closing { busy } },
+        .Closing { .. } => w.err(.ClosedTwice),
+        // It never had one: nothing more will come.
+        .None => w.is_freed = true,
+    }
+    if bug is .FreesAtOnce { w.is_freed = true }
+}
+
+/// As a client does it.
+priv fn World.hears(mut w: World, heard: Heard, bug: Bug) {
+    match w.life.hears(heard) {
+        .Nothing => {},
+        .Receive | .Read => w.asks(),
+        .Pass => {
+            w.tells()
+            if w.has_piece { w.err(.TwoAtOnce) }
+            w.has_piece = true
+        },
+        // On a handle of its own; the old one is silenced.
+        .Repeat => {
+            w.is_packed = false
+            w.has = .Open { busy: true }
+        },
+        .Close => w.closes(bug),
+        .Finish | .Refuse | .Fail => {
+            w.tells()
+            w.has_ended = true
+            w.closes(bug)
+        },
+    }
+}
+
+impl verify.Model<World, Act> for Transfers {
+    fn init(_m: Self, mut out: Vec<World>) {
+        for is_packed in [false, true] {
+            out.push(World { is_packed })
+            // It could not even be opened: only the failure is on its way.
+            out.push(World { is_packed, has: .None })
+        }
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        let says: Vec<Heard> = match w.has {
+            .Open { busy: true } => match w.life {
+                .Asking => [.Sent, .Broken],
+                .Waiting => if w.is_packed { [.Good, .Bad, .Unreadable, .Broken] } else { [.Good, .Bad, .Broken] },
+                _ => [.Piece, .Part, .End, .Broken],
+            },
+            .Closing { busy: true } => [.Sent, .Good, .Unreadable, .Piece, .End, .Broken],
+            .None => if w.is_freed { [] } else { [.Broken] },
+            _ => [],
+        }
+        for s in says { out.push(.Says(s)) }
+        if w.has is .Closing { .. } { out.push(.Gone) }
+        if w.has_piece { out.push(.Sees) }
+        if !w.has_dropped { out.push(.Drops) }
+        if w.is_freed { out.push(.Rests) }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let n = w
+        match a {
+            .Says(heard) => {
+                n.has = match w.has {
+                    .Open { .. } => .Open { busy: false },
+                    .Closing { .. } => .Closing { busy: false },
+                    .None => .None,
+                }
+                n.hears(heard, m.bug)
+            },
+            .Gone => {
+                n.has = .None
+                n.is_freed = true
+            },
+            // (What is forgotten is not found.)
+            .Sees => {
+                n.has_piece = false
+                if !w.is_freed { n.hears(.Seen, m.bug) }
+            },
+            .Drops => {
+                n.has_dropped = true
+                if !w.is_freed { n.hears(.Dropped, m.bug) }
+            },
+            .Rests => {},
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let wrong = match w.wrong {
+            .Nothing => "",
+            .TwoAtOnce => "does two things at once",
+            .NotOpen => "uses a handle that is closed",
+            .ToldAfterEnd => "goes on after its end",
+            .ToldAfterDrop => "goes on after it was dropped",
+            .ClosedTwice => "closes a handle twice",
+        }
+        if !wrong.is_empty() { broken.push(rule(wrong)) }
+        if w.is_freed && w.has is .Open { .. } | .Closing { .. } { broken.push(rule("frees what the system uses")) }
+        if w.is_freed && !w.has_ended && !w.has_dropped { broken.push(rule("ends without a word")) }
+    }
+}
+
+priv fn rule(what: str) -> verify.FailureId { verify.FailureId.invariant("transfer", .Custom(what.clone())) }
+
+@derive(Copy, Eq, Hash)
+priv enum Is { Over, Freed, Resting, Moving }
+
+/// Neither the system nor the loop dawdles for ever.
+@derive(Copy, Eq, Hash)
+priv enum Law { System, Loop }
+
+impl verify.Temporal<World, Act, Is, Law> for Transfers {
+    fn holds(_m: Self, p: Is, w: World) -> bool {
+        match p {
+            .Over => w.has_dropped || w.has_ended,
+            .Freed => w.is_freed,
+            .Resting => w.life is .Resting,
+            .Moving => !(w.life is .Resting),
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Says(_) | .Gone => .Some(.System),
+            .Sees => .Some(.Loop),
+            .Drops | .Rests => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 { match law { .System => 0, .Loop => 1 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Is>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.LeadsTo { trigger: .Over, response: .Freed })
+        props.push(.LeadsTo { trigger: .Resting, response: .Moving })
+        for law in [Law.System, .Loop] { fair.push(.Strong { law }) }
+    }
+}
+
+test "a transfer ends once, or without a word if dropped, and is freed when the system let go of it" {
+    let spec = verify.spec<Transfers, World, Act>(Transfers { bug: .None })
+    let found = spec.try_explore(.{ name: "transfer", deadlock: true })
+    found.verdict.assert_proved()
+    // Counted by hand too, 15 for each kind of request: a model that goes nowhere proves nothing.
+    assert found.space.states_len() == 30
+    spec.liveness(found.space.clone(), .{ name: "transfer" })
+}
+
+test "the model sees memory freed too early, and a handle left open" {
+    let early = verify.spec<Transfers, World, Act>(Transfers { bug: .FreesAtOnce }).try_explore(.{ name: "transfer", deadlock: true })
+    verify.breaks("frees at once", early.verdict, op: .Some("transfer"), kind: .Some(.Custom("frees what the system uses"))).assert_caught()
+    let open = verify.spec<Transfers, World, Act>(Transfers { bug: .ForgetsToClose }).try_explore(.{ name: "transfer", deadlock: true })
+    open.verdict.assert_violated()
+}
+
+test "errors say what is worth another try" {
+    for f in [Failure.NoName, .NoConnection, .NoSecurity, .Silent, .Broken, .Unreadable, .Other(7)] { assert f.error().transient }
+    for f in [Failure.BadUrl, .Expired, .OtherName, .Distrusted, .Revoked, .Invalid] { assert !f.error().transient }
+    assert Heard.head(200, true) is .Good && Heard.head(415, true) is .Unreadable && Heard.head(415, false) is .Bad && Heard.head(307, false) is .Bad
+}
+
+test "a URL is a server and what to ask it for" {
+    let u = Url.read("https://api.anthropic.com/v1/messages?a=b")
+    assert u is .Some(x) && x.secure && x.host == "api.anthropic.com" && x.port == 443 && x.path == "/v1/messages?a=b"
+    assert Url.read("http://localhost:8080") is .Some(x) && !x.secure && x.host == "localhost" && x.port == 8080 && x.path == "/"
+    assert Url.read("ws://[::1]:9/x") is .Some(x) && x.host == "[::1]" && x.port == 9
+    assert Url.read("ftp://x/") is .None && Url.read("nonsense") is .None && Url.read("http:///x") is .None && Url.read("http://x:99999/") is .None
+}

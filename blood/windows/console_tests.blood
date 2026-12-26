@@ -1,0 +1,89 @@
+namespace harness.console
+
+/// What comes of what a console says, in pieces of `most` characters.
+fn read(said: str, most: u64) -> str {
+    let keys = Keys {}
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for unit in std.utf16.utf8_to_utf16(said) {
+        keys.record(std.sys.WinInputRecord { event_type: KEY_EVENT, pad: 0, d0: 1, d1: 1, d2: unit.to_u32() << 16, d3: 0 }, mut out)
+        n += 1
+        if n % most == 0 { keys.pause(mut out) }
+    }
+    keys.pause(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A key goes down, and up again.
+fn key(vk: u64, unit: u64, state: u64) -> str { "\u{1b}[$vk;1;$unit;1;$state;1_\u{1b}[$vk;1;$unit;0;$state;1_" }
+
+test "keys, as a terminal would say them" {
+    // The first says that keys are said at all.
+    let first = key(65, 97, 0)
+    for (said, want) in [
+        (key(65, 65, 0x10), "A"), (key(0xba, 0xe9, 0), "\u{e9}"),
+        (key(13, 13, 0), "\u{1b}[13;1u"), (key(13, 13, 0x10), "\u{1b}[13;2u"), (key(27, 27, 0), "\u{1b}[27;1u"),
+        (key(8, 127, 8), "\u{1b}[127;5u"), (key(9, 9, 0x10), "\u{1b}[9;2u"), (key(0x26, 0, 0x100), "\u{1b}[1;1A"), (key(0x2e, 0, 8), "\u{1b}[3;5~"),
+        (key(67, 3, 8), "\u{1b}[99;5u"), (key(66, 98, 2), "\u{1b}[98;3u"), (key(0xdc, 0x1c, 4), "\u{1b}[92;5u"),
+        // AltGr+Q, a dead key, a lock, F1, and Ctrl by itself.
+        (key(81, 64, 9), "@"), (key(0xdd, 0, 0), ""), (key(0x14, 0, 0), ""), (key(0x70, 0, 0), ""), (key(0x11, 0, 8), ""),
+        // Held, and composed with Alt and digits, in two halves.
+        ("\u{1b}[65;1;97;1;0;3_", "aaa"),
+        ("\u{1b}[18;0;0;1;2;1_\u{1b}[18;0;55357;0;0;1_\u{1b}[18;0;0;1;2;1_\u{1b}[18;0;56832;0;0;1_", "\u{1f600}"),
+    ] {
+        for most in 17..60 { assert read("$first$said", most) == "a$want" }
+    }
+}
+
+/// Text the console is sent, a record a character.
+fn sent(text: str) -> str {
+    let out = ""
+    for unit in std.utf16.utf8_to_utf16(text) { out.push("\u{1b}[0;0;$unit;1;0;1_") }
+    out
+}
+
+test "in a paste, all is text" {
+    let said = "${sent("\u{1b}[200~")}${key(72, 104, 0)}${key(13, 13, 0)}${key(13, 10, 8)}${key(84, 84, 0x10)}${sent("\u{1b}[201~")}${key(13, 13, 0)}"
+    assert read(said, 1000) == "\u{1b}[200~h\r\nT\u{1b}[201~\u{1b}[13;1u"
+}
+
+test "a console that says no keys is read as it is" {
+    let said = "a\u{1f600}\u{1b}[A\u{1b}[1;5C\u{1b}[200~x\r\u{1b}[201~\u{1b}[1;2;3;4;5;6;7_\u{1b}[?1;2c\u{1b}\r"
+    for most in 1..40 { assert read(said, most) == said }
+    assert read("\u{1b}", 1) == "\u{1b}"
+}
+
+/// The keys that were told of within 5 s, up to so many bytes.
+fn heard(mut c: Console, port: harness.windows.Port, most: u64) -> str needs { harness.windows.Kernel } {
+    let said = ""
+    let events: Vec<harness.os.Event> = []
+    while said.len() < most {
+        let .Some(packet) = port.take(.Some(5000)) else { break }
+        c.took(packet, mut events)
+        for e in events { if e is .Typed { bytes } { said.push(std.text.from_utf8_lossy(bytes)) } }
+        events.clear()
+    }
+    said
+}
+
+test "a real console: taken, read, and given back" {
+    provide { terminal.HostSys, terminal.WinTestConsoleSys, std.os.Libc, harness.windows.Kernel } {
+        let real = terminal.WinTestConsole.open()
+        if real.is_open() {
+            let is = (mode(harness.windows.Kernel.standard(IN)), mode(harness.windows.Kernel.standard(OUT)), harness.windows.Kernel.console_page())
+            let port = harness.windows.Port.new()
+            for _ in 0..3 {
+                let c = Console.new(port.raw())
+                assert (mode(harness.windows.Kernel.standard(IN)) ?? 0) & 0x20f == RAW
+                assert c.size().0 > 0 && c.write("hi")
+                // (In the console's own time, the first may come alone.)
+                assert real.input().write_ascii(std.bytes.of_str("ab\r"))
+                assert heard(mut c, port, 3) == "ab\r"
+                c.close()
+                assert (mode(harness.windows.Kernel.standard(IN)), mode(harness.windows.Kernel.standard(OUT)), harness.windows.Kernel.console_page()) == is
+            }
+            port.close()
+        }
+        real.close()
+    }
+}

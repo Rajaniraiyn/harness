@@ -1,0 +1,83 @@
+/// WinHTTP. Its callbacks speak to a completion port.
+namespace harness.winhttp
+
+/// Closed exactly once: by whoever `move`s it into `close`.
+@repr(transparent)
+pub linear struct Handle { priv raw: u64 }
+
+pub fn Handle.close(move h: Handle) needs { WinHttp } {
+    let Handle { raw } = move h
+    let _ = WinHttp.close(raw)
+}
+
+pub shareable extern service WinHttp {
+    fn open(@ptr agent: Option<[u16]>, access: u32, @ptr proxy: Option<[u16]>, @ptr bypass: Option<[u16]>, flags: u32) -> Option<Handle> = "WinHttpOpen";
+    fn connect(session: Handle, @ptr host: [u16], port: u16, reserved: u32) -> Option<Handle> = "WinHttpConnect";
+    fn request(host: Handle, @ptr verb: [u16], @ptr path: [u16], @ptr version: Option<[u16]>, @ptr referrer: Option<[u16]>, @ptr accept: Option<[u64]>, flags: u32) -> Option<Handle> = "WinHttpOpenRequest";
+    fn set(h: Handle, option: u32, @ptr value: Option<[u32]>, len: u32) -> i32 = "WinHttpSetOption";
+    fn timeouts(h: Handle, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts";
+    fn listen(h: Handle, callback: std.ffi.CFn<fn(u64, u64, u32, Option<std.ffi.Ptr<u32>>, u32) -> ()>, flags: u32, reserved: u64) -> u64 = "WinHttpSetStatusCallback";
+    fn send(h: Handle, @ptr headers: [u16], headers_len: u32, @ptr body: Option<[u8]>, body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn receive(h: Handle, reserved: u64) -> i32 = "WinHttpReceiveResponse";
+    fn header(h: Handle, which: u32, @ptr name: Option<[u16]>, @ptr mut value: [u32], @ptr mut len: [u32], index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn ask(h: Handle, count: u64) -> i32 = "WinHttpQueryDataAvailable";
+    fn read(h: Handle, @ptr mut into: [u8], len: u32, count: u64) -> i32 = "WinHttpReadData";
+    fn close(raw: u64) -> i32 = "WinHttpCloseHandle";
+    fn upgrade(h: Handle, context: u64) -> Option<Handle> = "WinHttpWebSocketCompleteUpgrade";
+    fn say(h: Handle, kind: u32, @ptr text: [u8], len: u32) -> u32 = "WinHttpWebSocketSend";
+    fn hear(h: Handle, @ptr mut into: [u8], len: u32, count: u64, kind: u64) -> u32 = "WinHttpWebSocketReceive";
+    @c_symbol("harness_on_http") fn on_http() -> std.ffi.CFn<fn(u64, u64, u32, Option<std.ffi.Ptr<u32>>, u32) -> ()>;
+    @c_symbol("harness_on_socket") fn on_socket() -> std.ffi.CFn<fn(u64, u64, u32, Option<std.ffi.Ptr<u32>>, u32) -> ()>;
+}
+
+/// What a callback is about.
+pub const CLOSING: u32 = 0x800
+pub const INSECURE: u32 = 0x1_0000
+pub const HEAD: u32 = 0x2_0000
+pub const AVAILABLE: u32 = 0x4_0000
+pub const READ: u32 = 0x8_0000
+pub const WRITTEN: u32 = 0x10_0000
+pub const BROKEN: u32 = 0x20_0000
+pub const SENT: u32 = 0x40_0000
+pub const ALL: u32 = 0x7F_0800
+
+/// The callbacks run on threads of WinHTTP's, so they do nothing but pass on to the port what they
+/// are told: `value`, the transfer's key, and in one word what it is about and a detail.
+@c_fn("harness_on_http")
+pub fn on_http(_h: u64, context: u64, what: u32, info: Option<std.ffi.Ptr<u32>>, len: u32) {
+    provide { std.Unsafe, harness.windows.Kernel } { if what == READ { tell(context, what, len, 0) } else { tell_of(context, what, info) } }
+}
+
+@c_fn("harness_on_socket")
+pub fn on_socket(_h: u64, context: u64, what: u32, info: Option<std.ffi.Ptr<u32>>, _len: u32) {
+    provide { std.Unsafe, harness.windows.Kernel } { tell_of(context, what, info) }
+}
+
+priv fn tell_of(context: u64, what: u32, info: Option<std.ffi.Ptr<u32>>) needs { std.Unsafe, harness.windows.Kernel } {
+    let .Some(at) = info else { return tell(context, what, 0, 0) }
+    match what {
+        INSECURE | AVAILABLE => tell(context, what, at.read(), 0),
+        // `WINHTTP_WEB_SOCKET_STATUS`: how much, and what kind.
+        READ => tell(context, what, at.read(), at.read_at(1)),
+        // `WINHTTP_ASYNC_RESULT`: the function (a word of 64 bits), and the error.
+        BROKEN => tell(context, what, at.read_at(2), 0),
+        _ => tell(context, what, 0, 0),
+    }
+}
+
+/// `context` is that port and the transfer's key, half a word each. (Handles fit in that.)
+pub fn tell(context: u64, what: u32, value: u32, detail: u32) needs { harness.windows.Kernel } {
+    if context != 0 { let _ = harness.windows.Kernel.post(context >> 32, value, harness.windows.key(harness.net.PART, context & 0xFFFF_FFFF), what.to_u64() | detail.to_u64() << 32) }
+}
+
+pub const GET: [u16; 16] = units(b"GET")
+pub const POST: [u16; 16] = units(b"POST")
+pub const AGENT: [u16; 16] = units(b"harness/0.1.0")
+pub const RETRY_AFTER: [u16; 16] = units(b"Retry-After")
+
+/// UTF-16 with zeros at its end, made by the compiler.
+priv fn units(s: [u8]) -> [u16; 16] {
+    let out: [u16; 16] = [0; 16]
+    for i in 0..s.len() { out[i] = s[i].to_u16() }
+    out
+}

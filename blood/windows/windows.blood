@@ -1,0 +1,463 @@
+/// Windows, as far as programs and the way to the hub need it: a completion port to wait on, jobs,
+/// processes and pipes. What the system may still write to is memory of its own, never Blood's.
+namespace harness.windows
+
+pub shareable extern service Kernel {
+    fn last_error() -> u32 = "GetLastError";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc";
+    fn free(at: u64) -> u64 = "LocalFree";
+    fn copy(to: u64, @ptr from: [u64], size: u64) = "RtlMoveMemory";
+
+    fn port(file: u64, existing: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort";
+    fn post(port: u64, value: u32, key: u64, what: u64) -> i32 = "PostQueuedCompletionStatus";
+    fn take(port: u64, @ptr mut value: [u32], @ptr mut key: [u64], @ptr mut what: [u64], ms: u32) -> i32 = "GetQueuedCompletionStatus";
+    fn skip(h: u64, modes: u8) -> i32 = "SetFileCompletionNotificationModes";
+
+    fn job(attributes: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn set_job(job: u64, class: u32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject";
+    fn end_job(job: u64, code: u32) -> i32 = "TerminateJobObject";
+    fn list(list: u64, count: u32, flags: u32, @ptr mut size: [u64]) -> i32 = "InitializeProcThreadAttributeList";
+    fn attribute(list: u64, flags: u32, which: u64, value: u64, size: u64, before: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn create(@ptr program: [u16], @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, @ptr env: Option<[u16]>, @ptr cwd: Option<[u16]>, startup: u64, @ptr mut made: [u64]) -> i32 = "CreateProcessW";
+    fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn set_process(process: u64, class: u32, @ptr info: [u32], size: u32) -> i32 = "SetProcessInformation";
+    fn exit_code(process: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn this_id() -> u32 = "GetCurrentProcessId";
+    fn this_file(module: u64, @ptr mut to: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn search(@ptr path: [u16], @ptr name: [u16], extension: u64, size: u32, @ptr mut to: [u16], part: u64) -> u32 = "SearchPathW";
+    fn standard(which: u32) -> u64 = "GetStdHandle";
+
+    fn inheritable(h: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn pipe(@ptr mut read: [u64], @ptr mut write: [u64], attributes: u64, size: u32) -> i32 = "CreatePipe";
+    fn named_pipe(@ptr name: [u16], access: u32, mode: u32, most: u32, out_size: u32, in_size: u32, ms: u32, attributes: u64) -> u64 = "CreateNamedPipeW";
+    fn connect(pipe: u64, at: u64) -> i32 = "ConnectNamedPipe";
+    fn wait_pipe(@ptr name: [u16], ms: u32) -> i32 = "WaitNamedPipeW";
+    fn open(@ptr name: [u16], access: u32, share: u32, attributes: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn peek(pipe: u64, to: u64, size: u32, read: u64, @ptr mut there: [u32], left: u64) -> i32 = "PeekNamedPipe";
+    fn read(h: u64, @ptr mut to: [u8], size: u32, count: u64, at: u64) -> i32 = "ReadFile";
+    fn write(h: u64, @ptr from: [u8], size: u32, count: u64, at: u64) -> i32 = "WriteFile";
+    fn write_now(h: u64, @ptr from: [u8], size: u32, @ptr mut count: [u32], at: u64) -> i32 = "WriteFile";
+    fn cancel(h: u64, at: u64) -> i32 = "CancelIoEx";
+    fn file_info(h: u64, class: u32, @ptr mut to: [u16], size: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn link(@ptr name: [u16], @ptr file: [u16], attributes: u64) -> i32 = "CreateHardLinkW";
+    fn delete(@ptr name: [u16]) -> i32 = "DeleteFileW";
+
+    fn token(process: i64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn token_info(token: u64, class: u32, @ptr mut to: [u8], size: u32, @ptr mut used: [u32]) -> i32 = "GetTokenInformation";
+    fn security(h: u64, what: u32, @ptr mut to: [u8], size: u32, @ptr mut used: [u32]) -> i32 = "GetKernelObjectSecurity";
+    fn descriptor(@ptr text: [u16], revision: u32, @ptr mut to: [u64], size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+
+    fn console_mode(h: u64, @ptr mut mode: [u32]) -> i32 = "GetConsoleMode";
+    fn set_console_mode(h: u64, mode: u32) -> i32 = "SetConsoleMode";
+    fn console_page_in() -> u32 = "GetConsoleCP";
+    fn console_page() -> u32 = "GetConsoleOutputCP";
+    fn set_console_page(page: u32) -> i32 = "SetConsoleOutputCP";
+    fn console_info(h: u64, mut info: std.sys.WinConsoleScreenBufferInfo) -> i32 = "GetConsoleScreenBufferInfo";
+    fn console_records(h: u64, @ptr mut to: [std.sys.WinInputRecord], most: u32, @ptr mut count: [u32]) -> i32 = "ReadConsoleInputW";
+    fn console_text(h: u64, to: u64, most: u32, @ptr mut count: [u32], control: u64) -> i32 = "ReadConsoleW";
+    fn console_flush(h: u64) -> i32 = "FlushConsoleInputBuffer";
+    fn read_to(h: u64, to: u64, size: u32, @ptr mut count: [u32], at: u64) -> i32 = "ReadFile";
+    fn copy_from(@ptr mut to: [u8], from: u64, size: u64) = "RtlMoveMemory";
+    fn tell_once(@ptr mut wait: [u64], h: u64, call: std.ffi.CFn<fn(u64, u8) -> ()>, context: u64, ms: u32, flags: u32) -> i32 = "RegisterWaitForSingleObject";
+    fn untell(wait: u64, event: u64) -> i32 = "UnregisterWaitEx";
+    fn run_elsewhere(call: std.ffi.CFn<fn(Option<std.ffi.Ptr<u64>>) -> u32>, context: u64, flags: u32) -> i32 = "QueueUserWorkItem";
+    @c_symbol("harness_on_input") fn on_input() -> std.ffi.CFn<fn(u64, u8) -> ()>;
+    @c_symbol("harness_read_pipe") fn read_pipe() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u64>>) -> u32>;
+}
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const FOREVER: u32 = 0xFFFF_FFFF
+
+/// With the zero that ends it.
+pub fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+pub struct Refused { pub code: u32 }
+
+priv fn refuse() needs { Kernel } fails { Refused } { fail Refused { code: Kernel.last_error() } }
+
+/// An open handle, closed exactly once. `K`: of what.
+pub linear struct Handle<K> { priv raw: u64 }
+
+pub struct Process {}
+pub struct Job {}
+/// The one end of a pipe that another process gets.
+pub struct End {}
+
+pub fn Handle.close<K>(move h: Handle<K>) needs { Kernel } {
+    let Handle { raw } = move h
+    let _ = Kernel.close(raw)
+}
+
+// The port
+
+/// Where the program waits for all it has going on.
+/// For who posts to it from a callback.
+pub fn Port.raw(p: Port) -> u64 { p.raw }
+
+pub linear struct Port { priv raw: u64 }
+
+/// What came. `key` says from whom: the part of the program in its upper byte, and there the how
+/// manieth.
+@derive(Copy)
+pub struct Packet { pub key: u64, pub value: u32, pub what: u64, pub ok: bool }
+
+pub fn key(part: u64, nth: u64) -> u64 { part << 56 | nth }
+pub fn part(key: u64) -> u64 { key >> 56 }
+pub fn nth(key: u64) -> u64 { key & 0xFF_FFFF_FFFF_FFFF }
+
+pub fn Port.new() -> Port needs { Kernel } { Port { raw: Kernel.port(NONE, 0, 0, 1) } }
+
+pub fn Port.close(move p: Port) needs { Kernel } {
+    let Port { raw } = move p
+    let _ = Kernel.close(raw)
+}
+
+/// `.None`: nothing came in time.
+pub fn Port.take(p: Port, ms: Option<u32>) -> Option<Packet> needs { Kernel } {
+    let value: [u32; 1] = [0]
+    let key: [u64; 1] = [0]
+    let what: [u64; 1] = [0]
+    let ok = Kernel.take(p.raw, mut value, mut key, mut what, ms ?? FOREVER) != 0
+    if !ok && what[0] == 0 { return .None }
+    .Some(Packet { key: key[0], value: value[0], what: what[0], ok })
+}
+
+// Pipes
+
+/// The end of a pipe that is ours. At most one read and one write of it go on at a time.
+pub linear struct Pipe {
+    priv raw: u64
+    /// An `OVERLAPPED` each, and whether it goes on: then the system writes to that until the port
+    /// has told of it, even if the pipe is closed.
+    priv read: u64
+    priv write: u64
+    priv reads: bool = false
+    priv writes: bool = false
+}
+
+/// How something that need not wait went. `Pending`: a `Packet` will tell.
+@derive(Copy, Eq)
+pub enum Io { Done, Pending, Broken }
+
+/// Bytes taken at once, and what the system keeps of what was not read yet.
+const PIECE: u32 = 65_536
+
+fn Pipe.of(raw: u64) -> Pipe needs { Kernel } { Pipe { raw, read: Kernel.alloc(0x40, 32), write: Kernel.alloc(0x40, 32) } }
+
+/// A new one of that `name`. `first`: refused if there is one already.
+pub fn Pipe.make(name: [u16], first: bool, rights: Rights) -> Pipe needs { Kernel } fails { Refused } {
+    // Both ways, overlapped; bytes, and nobody from another machine.
+    let raw = Kernel.named_pipe(name, 0x4000_0003 | (if first { 0x8_0000 } else { 0 }), 8, 255, PIECE, PIECE, 0, rights.at)
+    if raw == NONE { refuse()? }
+    Pipe.of(raw)
+}
+
+/// The other end of one that is there. It may know who we are and not act as us.
+pub fn Pipe.open(name: [u16]) -> Pipe needs { Kernel } fails { Refused } {
+    let raw = Kernel.open(name, 0xC000_0000, 0, 0, 3, 0x4000_0000 | 0x11_0000, 0)
+    if raw == NONE { refuse()? }
+    Pipe.of(raw)
+}
+
+/// The one of that `name` this process was started with.
+pub fn Pipe.inherited(name: str) -> Option<Pipe> needs { Kernel } {
+    let raw = Kernel.standard(0xFFFF_FFF6)
+    // `FILE_NAME_INFO`: the length in bytes, and the name in the directory of pipes.
+    let info = Vec.filled<u16>(256, 0)
+    if Kernel.file_info(raw, 2, mut info, 512) == 0 { return .None }
+    let n = std.num.min(info[0].to_u64() / 2, 254)
+    if !name.ends_with(std.utf16.utf16_to_utf8_lossy(info.view_of()[2..2 + n])) || n == 0 { return .None }
+    .Some(Pipe.of(raw))
+}
+
+/// Whether `user` made it: only then is it a hub's, and may hear our keys.
+pub fn Pipe.is_of(p: Pipe, user: User) -> bool needs { Kernel } {
+    let to = Vec.filled<u8>(256, 0)
+    let used: [u32; 1] = [0]
+    if Kernel.security(p.raw, 1, mut to, 256, mut used) == 0 { return false }
+    // `SECURITY_DESCRIPTOR_RELATIVE`: where the owner is, is its second word.
+    let at = to[4].to_u64() | to[5].to_u64() << 8
+    let n = user.sid.len()
+    at > 0 && at + n <= 256 && to.view_of()[at..at + n] == user.sid.view_of()
+}
+
+/// From now on the port is told of it. What is done at once is not told.
+pub fn Pipe.tell(p: Pipe, port: Port, key: u64) needs { Kernel } {
+    let _ = Kernel.port(p.raw, port.raw, key, 0)
+    let _ = Kernel.skip(p.raw, 1)
+}
+
+priv fn went(done: i32) -> Io needs { Kernel } {
+    if done != 0 { return .Done }
+    match Kernel.last_error() { 997 => .Pending, 535 => .Done, _ => .Broken }
+}
+
+/// Waits for somebody at the other end.
+pub fn Pipe.listen(mut p: Pipe) -> Io needs { Kernel } {
+    let io = went(Kernel.connect(p.raw, p.read))
+    p.reads = io == .Pending
+    io
+}
+
+/// Waits until there is something to `read`.
+pub fn Pipe.wait(mut p: Pipe) -> Io needs { Kernel } {
+    let nothing: [u8; 1] = [0]
+    let io = went(Kernel.read(p.raw, mut nothing, 0, 0, p.read))
+    p.reads = io == .Pending
+    io
+}
+
+/// What there is.
+pub fn Pipe.read(p: Pipe) -> std.bytes.Bytes needs { Kernel } {
+    let there: [u32; 1] = [0]
+    let _ = Kernel.peek(p.raw, 0, 0, 0, mut there, 0)
+    // (So the read is done at once, and nobody writes to `v` later.)
+    let n = std.num.min(there[0], PIECE)
+    if n == 0 { return std.bytes.Bytes.new() }
+    let v = Vec.filled<u8>(n.to_u64(), 0)
+    if Kernel.read(p.raw, mut v, n, 0, p.read) == 0 { v.clear() }
+    std.bytes.Bytes.from_vec(move v)
+}
+
+/// `bytes` have to stay until it is done.
+pub fn Pipe.write(mut p: Pipe, bytes: [u8]) -> Io needs { Kernel } {
+    let io = went(Kernel.write(p.raw, bytes, bytes.len().to_u32(), 0, p.write))
+    p.writes = io == .Pending
+    io
+}
+
+/// Something `Pending` is over. Whether it was the write.
+pub fn Pipe.ended(mut p: Pipe, packet: Packet) -> bool {
+    let is_write = packet.what == p.write
+    if is_write { p.writes = false } else { p.reads = false }
+    is_write
+}
+
+/// What goes on ends too. The port still tells of that: see `forget`.
+pub fn Pipe.close(move p: Pipe) needs { Kernel } {
+    let Pipe { raw, read, write, reads, writes } = move p
+    let _ = Kernel.cancel(raw, 0)
+    let _ = Kernel.close(raw)
+    if !reads { let _ = Kernel.free(read) }
+    if !writes { let _ = Kernel.free(write) }
+}
+
+/// For a packet of a pipe that is closed.
+pub fn forget(packet: Packet) needs { Kernel } { let _ = Kernel.free(packet.what) }
+
+/// Waits here for one byte, before the port is told of it. `.None`: too long.
+pub fn Pipe.first(mut p: Pipe, ms: u32) -> Option<bool> needs { Kernel } {
+    let late = p.wait() is .Pending && Kernel.wait(p.raw, ms) != 0
+    p.reads = false
+    if late {
+        let _ = Kernel.cancel(p.raw, 0)
+        let _ = Kernel.wait(p.raw, FOREVER)
+        return .None
+    }
+    let one: [u8; 1] = [0]
+    .Some(Kernel.read(p.raw, mut one, 1, 0, p.read) != 0)
+}
+
+/// Waits until one of that name is free, or there is none any more. `false`: too long.
+pub fn wait_free(name: [u16], ms: u32) -> bool needs { Kernel } {
+    Kernel.wait_pipe(name, ms) != 0 || Kernel.last_error() != 121
+}
+
+/// A pipe for what a process says: our end, and its own.
+pub fn output(nth: u64) -> (Pipe, Handle<End>) needs { Kernel } fails { Refused } {
+    let name = wide("\\\\.\\pipe\\harness-${Kernel.this_id()}-$nth")
+    let raw = Kernel.named_pipe(name, 0x4008_0001, 8, 1, 0, PIECE, 0, 0)
+    if raw == NONE { refuse()? }
+    let end = Kernel.open(name, 0x4000_0000, 0, 0, 3, 0, 0)
+    if end == NONE {
+        let code = Kernel.last_error()
+        let _ = Kernel.close(raw)
+        fail Refused { code }
+    }
+    (Pipe.of(raw), Handle { raw: end })
+}
+
+/// An input that says `bytes` and ends: as large as they are, so that all of them fit before
+/// anybody reads.
+pub fn input(bytes: [u8]) -> Handle<End> needs { Kernel } fails { Refused } {
+    let read: [u64; 1] = [0]
+    let write: [u64; 1] = [0]
+    let n = bytes.len().to_u32()
+    if Kernel.pipe(mut read, mut write, 0, n) == 0 { refuse()? }
+    let count: [u32; 1] = [0]
+    let _ = Kernel.write_now(write[0], bytes, n, mut count, 0)
+    let _ = Kernel.close(write[0])
+    Handle { raw: read[0] }
+}
+
+// Jobs and processes
+
+/// A job whose processes end with it, so with this process at the latest. The port is told of
+/// those that start and end.
+pub fn job(port: Port, key: u64) -> Handle<Job> needs { Kernel } fails { Refused } {
+    let raw = Kernel.job(0, 0)
+    if raw == 0 { refuse()? }
+    let j: Handle<Job> = Handle { raw }
+    j.limit(0x2000)
+    let tell: [u64; 2] = [key, port.raw]
+    let _ = Kernel.set_job(raw, 7, tell, 16)
+    j
+}
+
+priv fn Handle.limit(j: Handle<Job>, flags: u64) needs { Kernel } {
+    let limits: [u64; 18] = [0; 18]
+    limits[2] = flags
+    let _ = Kernel.set_job(j.raw, 9, limits, 144)
+}
+
+/// What is left in it is on its own.
+pub fn release(j: Handle<Job>) needs { Kernel } { j.limit(0) }
+
+pub fn end_all(j: Handle<Job>) needs { Kernel } { let _ = Kernel.end_job(j.raw, 1) }
+
+/// What a job tells: `value` of its packets; `what` is the process.
+/// (Of those that `end_all` ends it tells only that no more are left.)
+pub const ALL_ENDED: u32 = 4
+pub const STARTED: u32 = 6
+pub const ENDED: u32 = 7
+pub const CRASHED: u32 = 8
+
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and `.._JOB_LIST`.
+const HANDLES: u64 = 0x2_0002
+const JOBS: u64 = 0x2_000D
+
+/// Starts a command in its job, without a window. Its id goes with it.
+pub fn start_command(program: [u16], line: Vec<u16>, env: [u16], cwd: [u16], input: Handle<End>, output: Handle<End>, job: Handle<Job>) -> (Handle<Process>, u64) needs { Kernel } fails { Refused } {
+    start(program, line, .Some(env), .Some(cwd), [input.raw, output.raw, job.raw], 0x0800_0000)?
+}
+
+/// Starts a hub that has one end of `door` as its input: without a console, so it outlives the
+/// window, and out of the terminal's job if that lets it go.
+pub fn start_alone(program: [u16], line: Vec<u16>, cwd: [u16], door: Pipe) needs { Kernel } fails { Refused } {
+    let alone: u32 = 0x208
+    let handles: [u64; 3] = [door.raw, 0, 0]
+    let (process, _) = start(program, line, .None, .Some(cwd), handles, alone | 0x0100_0000) catch {
+        Refused { code: 5 } => start(program, line, .None, .Some(cwd), handles, alone)?
+        Refused { code } => fail Refused { code }
+    }
+    process.close()
+}
+
+/// `handles`: the input, the output or 0, the job or 0. It gets the first two and no others.
+priv fn start(program: [u16], line: Vec<u16>, env: Option<[u16]>, cwd: Option<[u16]>, handles: [u64; 3], flags: u32) -> (Handle<Process>, u64) needs { Kernel } fails { Refused } {
+    let input = handles[0]
+    let output = handles[1]
+    let job = handles[2]
+    // One block: the handles, `STARTUPINFOEXW`, and the list of attributes.
+    let at = Kernel.alloc(0x40, 512)
+    defer { let _ = Kernel.free(at) }
+    let info = at + 32
+    let list = at + 160
+    Kernel.copy(at, handles, 24)
+    let size: [u64; 1] = [512 - 160]
+    let _ = Kernel.list(list, 2, 0, mut size)
+    let _ = Kernel.attribute(list, 0, HANDLES, at, if output == 0 { 8 } else { 16 }, 0, 0)
+    if job != 0 { let _ = Kernel.attribute(list, 0, JOBS, at + 16, 8, 0, 0) }
+    for h in [input, output] { if h != 0 { let _ = Kernel.inheritable(h, 1, 1) } }
+    let startup: [u64; 14] = [0; 14]
+    startup[0] = 112
+    // `STARTF_USESTDHANDLES`
+    startup[7] = 0x100 << 32
+    startup[10] = input
+    startup[11] = output
+    startup[12] = output
+    startup[13] = list
+    Kernel.copy(info, startup, 112)
+    let text = line.clone()
+    let made: [u64; 3] = [0; 3]
+    if Kernel.create(program, mut text, 0, 0, 1, flags | 0x8_0400, env, cwd, info, mut made) == 0 { refuse()? }
+    let _ = Kernel.close(made[1])
+    (Handle { raw: made[0] }, made[2] & 0xFFFF_FFFF)
+}
+
+/// Waits for its end, which is near.
+pub fn exit_code(p: Handle<Process>) -> i64 needs { Kernel } {
+    let _ = Kernel.wait(p.raw, FOREVER)
+    let code: [u32; 1] = [0]
+    let _ = Kernel.exit_code(p.raw, mut code)
+    code[0].to_i64()
+}
+
+/// Has a process run at full speed. On battery the system otherwise holds back what has no window,
+/// to a third of the speed, and that somebody waits for this one it cannot know.
+pub fn hurry(id: u64) needs { Kernel } {
+    let h = Kernel.open_process(0x200, 0, id.to_u32())
+    if h == 0 { return }
+    let throttle: [u32; 3] = [1, 1, 0]
+    let _ = Kernel.set_process(h, 4, throttle, 12)
+    let _ = Kernel.close(h)
+}
+
+/// The file of this program.
+pub fn this_program() -> Vec<u16> needs { Kernel } {
+    let to = Vec.filled<u16>(32_768, 0)
+    let n = Kernel.this_file(0, mut to, 32_768)
+    to.truncate(n.to_u64() + 1)
+    to
+}
+
+/// The file `name` in one of the directories of `path`.
+pub fn find(path: str, name: str) -> Option<str> needs { Kernel } {
+    let to = Vec.filled<u16>(32_768, 0)
+    let n = Kernel.search(wide(path), wide(name), 0, 32_768, mut to, 0)
+    if n == 0 || n >= 32_768 { return .None }
+    .Some(std.utf16.utf16_to_utf8_lossy(to.view_of()[..n.to_u64()]))
+}
+
+/// A second name for a file. (There may be one, of the program before an update.)
+pub fn link(name: [u16], file: [u16]) -> bool needs { Kernel } {
+    let _ = Kernel.delete(name)
+    Kernel.link(name, file, 0) != 0
+}
+
+// Who we are
+
+pub struct User { priv sid: Vec<u8>, pub name: str }
+
+/// The one this process runs as, and `S-1-..`, which is how the system writes that.
+pub fn user() -> User needs { Kernel } {
+    let token: [u64; 1] = [0]
+    let _ = Kernel.token(-1, 8, mut token)
+    let info = Vec.filled<u8>(128, 0)
+    let used: [u32; 1] = [0]
+    let _ = Kernel.token_info(token[0], 1, mut info, 128, mut used)
+    let _ = Kernel.close(token[0])
+    // Behind `TOKEN_USER`: a revision, how many numbers, six bytes of authority, the numbers.
+    let sid = info.slice(16, 24 + 4 * std.num.min(info[17].to_u64(), 15))
+    let name = "S-1-${sid[7]}"
+    let i: u64 = 8
+    while i < sid.len() {
+        name.push("-${sid[i].to_u64() | sid[i + 1].to_u64() << 8 | sid[i + 2].to_u64() << 16 | sid[i + 3].to_u64() << 24}")
+        i += 4
+    }
+    User { sid: move sid, name: move name }
+}
+
+/// That something is one user's, and nobody else may do anything with it.
+pub linear struct Rights { priv at: u64, priv descriptor: u64 }
+
+pub fn Rights.only(user: User) -> Rights needs { Kernel } fails { Refused } {
+    let descriptor: [u64; 1] = [0]
+    if Kernel.descriptor(wide("O:${user.name}D:P(A;;GA;;;${user.name})"), 1, mut descriptor, 0) == 0 { refuse()? }
+    let at = Kernel.alloc(0x40, 24)
+    let attributes: [u64; 3] = [24, descriptor[0], 0]
+    Kernel.copy(at, attributes, 24)
+    Rights { at, descriptor: descriptor[0] }
+}
+
+pub fn Rights.close(move r: Rights) needs { Kernel } {
+    let Rights { at, descriptor } = move r
+    let _ = Kernel.free(at)
+    let _ = Kernel.free(descriptor)
+}

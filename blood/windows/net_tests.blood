@@ -1,0 +1,170 @@
+/// The real WinHTTP, with a server that is here too: it answers when the test says so, and nothing
+/// needs a second thread.
+namespace harness.net
+
+const SECOND: u64 = 1_000_000_000
+
+priv linear struct Desk { port: harness.windows.Port, net: Net, listener: std.os.Fd, at: str }
+
+priv fn Desk.new() -> Desk needs { harness.windows.Kernel, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let at = "127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}"
+    let port = harness.windows.Port.new()
+    Desk { net: Net.new(port), port: move port, listener: move listener, at }
+}
+
+priv fn Desk.close(move d: Desk) needs { Calls, std.sys.Net } {
+    let Desk { port, net, listener, .. } = move d
+    net.close(port)
+    port.close()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// The next connection, and what it said first, up to `end`.
+priv fn Desk.hear(d: Desk, end: str) -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(d.listener)?
+    errdefer std.sys.Net.close_quiet(move c)
+    let b = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(b).contains(end) { if std.sys.Net.recv(c, mut b)? == 0 { break } }
+    (move c, std.text.from_utf8_lossy(b))
+}
+
+/// What the loop gets within `ns`.
+priv fn Desk.next(mut d: Desk, ns: u64) -> Option<harness.os.Event> needs { Calls, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    let out: Vec<harness.os.Event> = []
+    while std.sys.Clock.now() < until {
+        if d.port.take(.Some(20)) is .Some(p) { d.net.took(p, mut out) }
+        // One thing comes of a packet, at most.
+        if out.try_remove(0) is .Some(e) { return .Some(move e) }
+    }
+    .None
+}
+
+priv fn Desk.get(d: Desk, path: str) -> harness.llm.Request {
+    harness.llm.Request { url: "http://${d.at}$path", headers: ["x-key: secret"], body: .None }
+}
+
+/// (What does not arrive is missed below.)
+priv fn tell(c: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send(c, bytes) ?? () }
+
+const CHUNKED: str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+
+test "pieces come as they are sent, the next when the last was seen, and then the end" {
+    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/a?b"))
+        let (c, head) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c)
+        assert head.starts_with("GET /a?b HTTP/1.1\r\n") && head.contains("x-key: secret\r\n")
+        tell(c, std.bytes.of_str("${CHUNKED}3\r\none\r\n"))
+        assert d.next(5 * SECOND) is .Some(.Piece { id: 1, bytes }) && bytes.view_of().eq(b"one")
+        tell(c, b"3\r\ntwo\r\n")
+        assert d.next(SECOND / 10) is .None
+        d.net.seen(1)
+        assert d.next(5 * SECOND) is .Some(.Piece { bytes, .. }) && bytes.view_of().eq(b"two")
+        d.net.seen(1)
+        tell(c, b"0\r\n\r\n")
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 1, error: .None })
+    }
+}
+
+test "a refusal is one error, with what the server said and how long to wait" {
+    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/"))
+        let (c, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c)
+        tell(c, b"HTTP/1.1 429 No\r\nretry-after: 7\r\ncontent-length: 34\r\n\r\n{\"error\":{\"message\":\"slow down\"}}\n")
+        let e = d.next(5 * SECOND)
+        assert e is .Some(.Ended { id: 1, error: .Some(x) }) && x.transient && x.wait_ms == 7000 && x.message.contains("slow down")
+    }
+}
+
+test "what breaks off is an error, and what was dropped is silent" {
+    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/"))
+        let (c, _) = d.hear("\r\n\r\n")?
+        tell(c, std.bytes.of_str("${CHUNKED}3\r\none\r\n"))
+        assert d.next(5 * SECOND) is .Some(.Piece { .. })
+        d.net.seen(1)
+        std.sys.Net.close_quiet(move c)
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 1, error: .Some(x) }) && x.transient
+
+        d.net.send(2, d.get("/"))
+        let (c2, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c2)
+        tell(c2, std.bytes.of_str("${CHUNKED}3\r\none\r\n"))
+        d.net.drop(2)
+        d.net.seen(2)
+        assert d.next(SECOND / 5) is .None
+        // It is forgotten, and not only quiet.
+        assert d.net.transfers.is_empty_linear()
+
+        d.net.send(3, harness.llm.Request { url: "nonsense", headers: [], body: .None })
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 3, error: .Some(x) }) && !x.transient
+    }
+}
+
+test "a long body goes compressed, and once more plain to a server that cannot read it" {
+    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+        let d = Desk.new()?
+        defer d.close()
+        let r = d.get("/")
+        r.gzip = true
+        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(harness.http.PACK, 'a')))
+        d.net.send(1, move r)
+        let (c, first) = d.hear("\r\n\r\n")?
+        assert first.starts_with("POST ") && first.contains("Content-Encoding: gzip\r\n")
+        tell(c, b"HTTP/1.1 415 No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        // (WinHTTP goes on when it is let: `next` does.)
+        assert d.next(SECOND / 5) is .None
+        std.sys.Net.close_quiet(move c)
+        let (c2, second) = d.hear("aaaa")?
+        defer std.sys.Net.close_quiet(move c2)
+        assert !second.contains("Content-Encoding") && second.contains("Content-Length: 16384\r\n")
+    }
+}
+
+test "a certificate's flags say more than the error does" {
+    assert failure(12175, 0x20) is .Expired && failure(12175, 0x08) is .Distrusted && failure(12175, 0x8000_0000) is .NoSecurity
+}
+
+priv fn end(move notes: std.sync.Sink<str>) { std.sync.Sink.release(move notes) }
+
+/// Writes down what is asked for, and passes it on to the layer below.
+layer harness.os.Http.Noted(move notes: std.sync.Sink<str>): harness.os.Http needs { harness.os.Http } {
+    defer end(move notes)
+
+    fn send(id: u64, move request: harness.llm.Request) {
+        let _ = notes.send("send $id ${request.url}")
+        harness.os.Http.send(id, move request)
+    }
+    fn drop(id: u64) {
+        let _ = notes.send("drop $id")
+        harness.os.Http.drop(id)
+    }
+    ..
+}
+
+test "the layer can be wrapped, and the loop gets its events in the one place" {
+    let notes = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move notes)
+    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            provide { harness.os.Http.Noted(notes.sink()) } {
+                harness.os.Http.send(5, harness.llm.Request { url: "nonsense", headers: [], body: .None })
+                harness.os.Http.drop(5)
+                harness.os.Http.send(6, harness.llm.Request { url: "ftp://x", headers: [], body: .None })
+                assert harness.os.Events.next(std.sys.Clock.now() + 5 * SECOND) is .Some(.Ended { id: 6, error: .Some(_) })
+            }
+        }
+    }
+    assert notes.recv()? == "send 5 nonsense"
+    assert notes.recv()? == "drop 5"
+    assert notes.recv()? == "send 6 ftp://x"
+}

@@ -12,7 +12,7 @@ pub service Events {
 
 pub service Http {
     /// Starts it: `Piece`s, then one `Ended`.
-    fn send(id: u64, request: harness.llm.Request)
+    fn send(id: u64, move request: harness.llm.Request)
     /// Nobody waits for it any more: no event of it follows.
     fn drop(id: u64)
     /// One of its pieces was dealt with.
@@ -22,7 +22,7 @@ pub service Http {
 /// A connection that stays, for whoever says only what is new. What comes is `Piece`s, a message
 /// each, and `Http.drop` ends it.
 pub service Socket {
-    fn open(id: u64, request: harness.llm.Request)
+    fn open(id: u64, move request: harness.llm.Request)
     fn say(id: u64, text: [u8])
 }
 

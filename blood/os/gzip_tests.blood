@@ -1,0 +1,31 @@
+/// std reads what ours writes.
+namespace harness.gzip
+
+priv fn comes_back(from: [u8]) -> bool {
+    let back = std.compress.gzip.decompress(pack(from), 1 << 20) catch { _ => return false }
+    back.view_of() == from
+}
+
+test "any bytes come back" {
+    verify.property(seed: 1951, trials: 300) { mut t =>
+        // From nearly always the same to noise, so that there are references of all lengths.
+        let kinds = t.uint_span(1, 256)
+        let bytes: Vec<u8> = []
+        for _ in 0..t.uint_span(0, 1500) { bytes.push(t.pick(kinds).to_u8()) }
+        // Again, from further back.
+        for _ in 0..t.uint_span(0, 4) { for i in 0..bytes.len() / 2 { bytes.push(bytes[i]) } }
+        comes_back(bytes)
+    }
+}
+
+test "references of every length, and as far back as they go" {
+    for n in 0..600u64 { assert comes_back(Vec.filled<u8>(n, 'x')) }
+    let bytes: Vec<u8> = []
+    let x: u64 = 1
+    for i in 0..200_000u64 {
+        x = x * 48271 % 2147483647
+        if i > 40_000 && x % 7 < 5 { bytes.push(bytes[i - 1 - i / 7 % 33_000]) } else { bytes.push((x >> 8 & 0xFF).to_u8()) }
+    }
+    assert comes_back(bytes)
+    assert pack(Vec.filled<u8>(100_000, 'x')).len() < 1000
+}

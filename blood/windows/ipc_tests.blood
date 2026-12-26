@@ -1,0 +1,119 @@
+/// Both ends of the pipe in one process. (Hubs that race for the name are in `finding_tests`.)
+namespace harness.ipc
+
+linear struct End { port: harness.windows.Port, link: Link, out: Vec<harness.os.Event> = [] }
+
+priv fn End.close(move e: End) needs { harness.windows.Kernel } {
+    let End { port, link, .. } = move e
+    link.close()
+    port.close()
+}
+
+/// Takes what comes until nothing does.
+priv fn End.turn(mut e: End) needs { harness.windows.Kernel } {
+    while e.port.take(.Some(50)) is .Some(p) { e.link.took(e.port, p, mut e.out) }
+}
+
+priv fn good(move r: Result<harness.windows.Pipe, harness.windows.Refused>) -> harness.windows.Pipe needs { harness.windows.Kernel } {
+    match move r {
+        .Ok(p) => move p
+        .Err(harness.windows.Refused { code }) => {
+            assert code == 0
+            harness.windows.Pipe.of(0)
+        }
+    }
+}
+
+priv fn door(nth: u64) -> Door needs { harness.windows.Kernel } fails { harness.windows.Refused } {
+    let rights = harness.windows.Rights.only(harness.windows.user())?
+    Door { name: harness.windows.wide("\\\\.\\pipe\\harness-test-${harness.windows.Kernel.this_id()}-$nth"), rights: move rights }
+}
+
+/// A hub, and a front end that is in.
+priv fn pair(nth: u64) -> (End, End) needs { harness.windows.Kernel, std.test.Asserts } fails { harness.windows.Refused } {
+    let d = door(nth)?
+    let first = good(try harness.windows.Pipe.make(d.name, true, d.rights))
+    // Nobody else can be the hub.
+    match move (try harness.windows.Pipe.make(d.name, true, d.rights)) {
+        .Err(harness.windows.Refused { code }) => assert code == 5
+        .Ok(p) => {
+            p.close()
+            assert false
+        }
+    }
+    let pipe = good(try harness.windows.Pipe.open(d.name))
+    assert pipe.is_of(harness.windows.user())
+    let hub = End { port: harness.windows.Port.new(), link: Link { all: Vec.new_linear(), door: .Some(move d) } }
+    harness.ipc.Link.add(mut hub.link, hub.port, move first, .Listens, mut hub.out)
+    assert hub.out[0] is .Joined { conn: 1 }
+    hub.out.clear()
+    assert pipe.first(1000) == .Some(true)
+    let front = End { port: harness.windows.Port.new(), link: Link { all: Vec.new_linear(), door: .None } }
+    harness.ipc.Link.add(mut front.link, front.port, move pipe, .Waits, mut front.out)
+    (move hub, move front)
+}
+
+priv fn bytes(n: u64) -> std.bytes.Bytes { std.bytes.Bytes.from_vec([(i % 251).to_u8() for i in 0..n]) }
+
+test "a long message arrives whole, and is sent once it is read" {
+    provide { harness.windows.Kernel } {
+        let (hub, front) = pair(1)?
+        hub.link.send(1, bytes(1_000_000), mut hub.out)
+        hub.turn()
+        // The front end does not read: it is not sent, and nothing more is asked for.
+        front.turn()
+        assert hub.out.is_empty()
+        assert front.out.len() == 1
+        let got = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            if got.len() == 1_000_000 { break }
+            for e in front.out { if e is .Said { bytes, .. } { got.push_bytes(bytes) } }
+            front.out.clear()
+            front.link.seen(front.port, 1, mut front.out)
+            front.turn()
+        }
+        assert got.view_of() == bytes(1_000_000).view_of()
+        hub.turn()
+        assert hub.out.len() == 1 && hub.out[0] is .Sent { conn: 1 }
+        front.close()
+        hub.close()
+    }
+}
+
+test "what was said before the end is heard, then the end, once" {
+    provide { harness.windows.Kernel } {
+        let (hub, front) = pair(2)?
+        // It is owed something, too.
+        hub.link.send(1, bytes(1_000_000), mut hub.out)
+        front.link.send(1, bytes(9), mut front.out)
+        assert front.out.any({ e => e is .Sent { .. } })
+        front.close()
+        hub.turn()
+        assert hub.out.len() == 1 && hub.out[0] is .Said { conn: 1, .. }
+        hub.link.seen(hub.port, 1, mut hub.out)
+        hub.turn()
+        assert hub.out.len() == 2 && hub.out[1] is .Gone { conn: 1 }
+        // It is not there any more.
+        hub.link.send(1, bytes(9), mut hub.out)
+        hub.turn()
+        assert hub.out.len() == 2 && hub.link.all.len() == 1
+        hub.close()
+    }
+}
+
+test "the hub can end one that does not read" {
+    provide { harness.windows.Kernel } {
+        let (hub, front) = pair(3)?
+        hub.link.send(1, bytes(1_000_000), mut hub.out)
+        hub.link.end(1)
+        hub.turn()
+        assert hub.out.is_empty()
+        for _ in 0..30 {
+            front.turn()
+            front.link.seen(front.port, 1, mut front.out)
+        }
+        assert front.out[front.out.len() - 1] is .Gone { conn: 1 }
+        front.close()
+        hub.close()
+    }
+}

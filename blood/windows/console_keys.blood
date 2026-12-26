@@ -1,0 +1,160 @@
+/// From the console's records to what any terminal sends.
+///
+/// A console says what a terminal would, a character a record, but then Shift+Enter is Enter and a
+/// lone Esc may begin something. With `?9001` it says each key as `ESC [ Vk;Sc;Uc;Kd;Cs;Rc _`: the
+/// key, its character, whether it goes down, what is held with it, and how often. These become
+/// `ESC [ code;mods u` and the like. A console that does not know `?9001` is read as it is.
+namespace harness.console
+
+const ESC: u8 = 0x1b
+const SHIFT: u32 = 0x10
+const CTRL: u32 = 0x0c
+const ALT: u32 = 0x03
+const VK_ALT: u32 = 0x12
+/// More is a key somebody fell asleep on.
+const MOST_REPEATS: u32 = 64
+
+@derive(Copy)
+struct Key { vk: u32, code: u32, end: u8 }
+
+/// The keys that are no characters. (Others, like F1, do nothing here.)
+const NAMED: [Key; 14] = [
+    Key { vk: 0x0d, code: 13, end: 'u' }, Key { vk: 0x09, code: 9, end: 'u' }, Key { vk: 0x08, code: 127, end: 'u' }, Key { vk: 0x1b, code: 27, end: 'u' },
+    Key { vk: 0x2d, code: 2, end: '~' }, Key { vk: 0x2e, code: 3, end: '~' }, Key { vk: 0x21, code: 5, end: '~' }, Key { vk: 0x22, code: 6, end: '~' },
+    Key { vk: 0x25, code: 1, end: 'D' }, Key { vk: 0x26, code: 1, end: 'A' }, Key { vk: 0x27, code: 1, end: 'C' }, Key { vk: 0x28, code: 1, end: 'B' },
+    Key { vk: 0x23, code: 1, end: 'F' }, Key { vk: 0x24, code: 1, end: 'H' },
+]
+
+priv fn named(vk: u32) -> Option<Key> {
+    for k in NAMED { if k.vk == vk { return .Some(k) } }
+    .None
+}
+
+/// Where in `ESC [ n;n;n;n;n;n _` it is.
+@derive(Copy, Eq)
+enum At { Text, Esc, Field(u8) }
+
+struct Keys {
+    at: At = At.Text
+    fields: [u32; 6] = [0; 6]
+    /// What may be a key, as it came.
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The console says keys: what is held is one that goes on.
+    is_sure: bool = false
+    /// The last bytes of the text between keys, and whether they began a paste. In one everything
+    /// is text, the Enters too.
+    last: u64 = 0
+    is_paste: bool = false
+    /// The first half of a character of two.
+    high: u32 = 0
+}
+
+/// `ESC [ 200~` and `ESC [ 201~`.
+const PASTE: u64 = 0x1b5b_3230_307e
+const PASTED: u64 = 0x1b5b_3230_317e
+
+fn Keys.record(mut k: Keys, r: std.sys.WinInputRecord, mut out: std.bytes.Bytes) {
+    // (Alt and digits: the character comes when Alt goes up.)
+    let unit = r.d2 >> 16
+    if unit == 0 || (r.d0 == 0 && r.d1 >> 16 != VK_ALT) { return }
+    for _ in 0..std.num.clamp(r.d1 & 0xffff, 1, MOST_REPEATS) { k.unit(unit, mut out) }
+}
+
+priv fn Keys.unit(mut k: Keys, unit: u32, mut out: std.bytes.Bytes) {
+    if unit == ESC.to_u32() {
+        k.flush(mut out)
+        k.at = .Esc
+        k.held.push_byte(ESC)
+        return
+    }
+    match k.at {
+        .Text => return k.text(unit, mut out),
+        .Esc => if unit == '[' {
+            k.at = .Field(0)
+            k.fields = [0; 6]
+            k.held.push_byte('[')
+            return
+        },
+        .Field(i) => {
+            if unit >= '0' && unit <= '9' && k.fields[i.to_u64()] < 0x1_0000 {
+                k.fields[i.to_u64()] = k.fields[i.to_u64()] * 10 + unit - '0'
+                k.held.push_byte(unit.to_u8())
+                return
+            }
+            if unit == ';' && i < 5 {
+                k.at = .Field(i + 1)
+                k.held.push_byte(';')
+                return
+            }
+            if unit == '_' && i == 5 {
+                k.at = .Text
+                k.held.clear()
+                k.is_sure = true
+                return k.key(mut out)
+            }
+        },
+    }
+    k.flush(mut out)
+    k.text(unit, mut out)
+}
+
+/// It was no key.
+priv fn Keys.flush(mut k: Keys, mut out: std.bytes.Bytes) {
+    k.at = .Text
+    for i in 0..k.held.len() { k.text(k.held.byte(i).to_u32(), mut out) }
+    k.held.clear()
+}
+
+/// Nothing more has come for now.
+fn Keys.pause(mut k: Keys, mut out: std.bytes.Bytes) { if !k.is_sure { k.flush(mut out) } }
+
+fn Keys.text(mut k: Keys, unit: u32, mut out: std.bytes.Bytes) {
+    k.last = (k.last << 8 | (unit & 0xff).to_u64()) & 0xffff_ffff_ffff
+    if k.last == PASTE { k.is_paste = true }
+    if k.last == PASTED { k.is_paste = false }
+    let high = k.high
+    k.high = 0
+    if unit >= 0xd800 && unit < 0xdc00 {
+        k.high = unit
+        return
+    }
+    let is_low = unit >= 0xdc00 && unit < 0xe000
+    if is_low && high == 0 { return }
+    let c = if is_low { 0x1_0000 + ((high - 0xd800) << 10) + unit - 0xdc00 } else { unit }
+    out.push_str(std.text.from_scalar(c))
+}
+
+/// (The scan code is of no use.)
+priv fn Keys.key(mut k: Keys, mut out: std.bytes.Bytes) {
+    let (vk, unit, down, state, count) = (k.fields[0], k.fields[2], k.fields[3], k.fields[4], k.fields[5])
+    // Text the console was sent as text, and what is composed.
+    if vk == 0 || k.is_paste || vk == VK_ALT {
+        if unit != 0 && (down != 0 || vk == VK_ALT) { for _ in 0..std.num.clamp(count, 1, MOST_REPEATS) { k.text(unit, mut out) } }
+        return
+    }
+    if down == 0 { return }
+    let (shift, alt, ctrl) = (state & SHIFT != 0, state & ALT != 0, state & CTRL != 0)
+    let held: u32 = (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
+    let all = held + if shift { 1 } else { 0 }
+    let is_printable = unit >= 0x20 && unit != 0x7f && !(unit >= 0x80 && unit < 0xa0)
+    // `ESC [ code ; what is held + 1` and its end.
+    let (code, end, with): (u32, u8, u32) = if named(vk) is .Some(n) { (n.code, n.end, all) }
+        // AltGr is Ctrl and Alt.
+        else if is_printable && (held == 0 || (ctrl && alt)) { (0, 0, 0) }
+        else if ctrl && vk >= 'A' && vk <= 'Z' { (vk + 32, 'u', all) }
+        else if is_printable { (unit, 'u', held) }
+        // Ctrl with [ \ ] ^ _
+        else if unit != 0 && unit < 0x20 && ctrl { (unit | 0x40, 'u', held) }
+        else { return }
+    for _ in 0..std.num.clamp(count, 1, MOST_REPEATS) {
+        if end == 0 {
+            k.text(unit, mut out)
+            continue
+        }
+        out.push_str("\u{1b}[")
+        out.push_u64(code.to_u64())
+        out.push_byte(';')
+        out.push_u64(with.to_u64() + 1)
+        out.push_byte(end)
+    }
+}

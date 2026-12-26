@@ -1,0 +1,173 @@
+/// What every HTTP client of ours keeps to, whichever system it calls: where a URL goes, how a
+/// transfer lives, what is compressed, and what a failure means. `http_tests` takes the life of a
+/// transfer through everything that can happen.
+namespace harness.http
+
+/// Bodies are compressed from this length on: the first packets of a connection take as much.
+pub const PACK: u64 = 16 * 1024
+/// Of a message that something is wrong. (None is that long.)
+pub const MOST_REFUSAL: u64 = 100_000
+/// Of a message on a socket.
+pub const MOST_MESSAGE: u64 = 64 << 20
+/// A server that says nothing for that long is gone. (All send signs of life.)
+pub const SILENCE_MS: u32 = 300_000
+pub const CONNECT_MS: u32 = 30_000
+
+/// Where a URL goes.
+pub struct Url { pub secure: bool, pub host: str, pub port: u16, pub path: str }
+
+pub fn Url.read(url: str) -> Option<Url> {
+    let start = std.text.find(url, "://") catch { NotFound { .. } => return .None }
+    let secure = match url[..start].clone() {
+        "https" | "wss" => true,
+        "http" | "ws" => false,
+        _ => return .None,
+    }
+    let rest = url[start + 3..].clone()
+    let end = std.text.find(rest, "/") ?? rest.len()
+    let host = rest[..end].clone()
+    let port: u16 = if secure { 443 } else { 80 }
+    // (An address in brackets has colons too.)
+    let at = host.len()
+    while at > 0 && std.text.is_ascii_digit(host.byte(at - 1)) { at -= 1 }
+    if at > 0 && at < host.len() && host.byte(at - 1) == ':' {
+        let n = std.num.parse_u64(host[at..]) ?? 0
+        if n == 0 || n > 65_535 { return .None }
+        port = n.to_u16()
+        host = host[..at - 1].clone()
+    }
+    if host.is_empty() { return .None }
+    .Some(Url { secure, host, port, path: if end < rest.len() { rest[end..].clone() } else { "/" } })
+}
+
+/// The body as it goes out, if it is worth compressing and the server reads that.
+pub fn pack(r: harness.llm.Request) -> Option<Vec<u8>> {
+    let .Some(body) = r.body else { return .None }
+    if r.gzip && body.len() >= PACK { .Some(harness.gzip.pack(body)) } else { .None }
+}
+
+/// All of the head but its first line, for a body that is `packed` or not.
+pub fn lines(r: harness.llm.Request, packed: bool) -> str {
+    let all = std.text.join(r.headers, "\r\n")
+    if packed { all.push("\r\ncontent-encoding: gzip") }
+    all
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Life {
+    /// It connects, and says what it was given.
+    Asking
+    /// for the head of the answer.
+    Waiting
+    /// for more of the body.
+    Reading
+    /// The loop has a piece to deal with; nothing is asked for.
+    Resting
+    /// The body says what is wrong, and is not for the loop.
+    Refused
+    /// Its connection is closed. The system may use its memory until it says that it is gone.
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Heard {
+    Sent
+    /// The head: a body for the loop follows,
+    Good
+    /// one that says what is wrong,
+    Bad
+    /// or one that may do so only because the request was compressed.
+    Unreadable
+    Piece
+    /// A piece of something that is only whole with the next.
+    Part
+    End
+    Broken
+    /// The loop: it dealt with the piece; it wants no more of it.
+    Seen
+    Dropped
+}
+
+/// What a head with this `status` is.
+pub fn Heard.head(status: u64, packed: bool) -> Heard {
+    if packed && (status == 400 || status == 415) { return .Unreadable }
+    if status >= 200 && status < 300 { .Good } else { .Bad }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Do {
+    Nothing
+    /// Get the head.
+    Receive
+    Read
+    /// Give the loop what was read.
+    Pass
+    /// Say it again, not compressed.
+    Repeat
+    /// Close it. All but the first tell the loop: it is whole, it was refused, it broke.
+    Close
+    Finish
+    Refuse
+    Fail
+}
+
+pub fn Life.hears(mut l: Life, heard: Heard) -> Do {
+    let (next, todo) = match (l, heard) {
+        (.Closed, _) => (Life.Closed, Do.Nothing),
+        (_, .Dropped) => (Life.Closed, Do.Close),
+        (.Refused, .End | .Broken) => (Life.Closed, Do.Refuse),
+        (_, .Broken) => (Life.Closed, Do.Fail),
+        (_, .End) => (Life.Closed, Do.Finish),
+        (_, .Sent) => (Life.Waiting, Do.Receive),
+        (_, .Good) => (Life.Reading, Do.Read),
+        (_, .Bad) => (Life.Refused, Do.Read),
+        (_, .Unreadable) => (Life.Asking, Do.Repeat),
+        (.Refused, .Piece) | (_, .Part) => (l, Do.Read),
+        (_, .Piece) => (Life.Resting, Do.Pass),
+        (.Resting, .Seen) => (Life.Reading, Do.Read),
+        (_, .Seen) => (l, Do.Nothing),
+    }
+    l = next
+    todo
+}
+
+/// What kept a server from answering. Each system has numbers of its own for these.
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    BadUrl
+    NoName
+    NoConnection
+    NoSecurity
+    /// Its certificate.
+    Expired
+    OtherName
+    Distrusted
+    Revoked
+    Invalid
+    Silent
+    Broken
+    Unreadable
+    /// By the system's number for it.
+    Other(u32)
+}
+
+pub fn Failure.error(f: Failure) -> harness.llm.Error {
+    // What a second try would not change.
+    let lasts = f is .BadUrl | .Expired | .OtherName | .Distrusted | .Revoked | .Invalid
+    let message = match f {
+        .BadUrl => "that is no URL",
+        .NoName => "the server's name is not known: is there a network?",
+        .NoConnection => "no connection to the server",
+        .NoSecurity => "no secure connection to the server",
+        .Expired => "the server's certificate has expired, or this computer's clock is wrong",
+        .OtherName => "the server's certificate is for another name",
+        .Distrusted => "the server's certificate is from nobody this computer trusts",
+        .Revoked => "the server's certificate was revoked",
+        .Invalid => "the server's certificate is not valid",
+        .Silent => "the server says nothing",
+        .Broken => "the connection broke",
+        .Unreadable => "the server's answer is unreadable",
+        .Other(code) => "HTTP failed ($code)",
+    }
+    harness.llm.Error { message, transient: !lasts }
+}

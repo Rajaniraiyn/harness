@@ -1,0 +1,118 @@
+/// gzip, only as much as a conversation needs: what was there before within 32 KB is written as a
+/// reference, all with deflate's fixed codes. 3 times smaller in 2 KB of program; std's makes it 3.6
+/// times smaller in 54.
+namespace harness.gzip
+
+const CRC: [u32; 16] = crcs()
+
+priv fn crcs() -> [u32; 16] {
+    let t: [u32; 16] = [0; 16]
+    for i in 0..16 {
+        let c = i.to_u32()
+        for _ in 0..4 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 } }
+        t[i] = c
+    }
+    t
+}
+
+/// How many earlier places are looked at.
+const TRIES: u64 = 16
+
+struct Bits { out: Vec<u8>, held: u64 = 0, count: u64 = 0 }
+
+priv fn Bits.put(mut b: Bits, value: u64, n: u64) {
+    b.held |= value << b.count
+    b.count += n
+    while b.count >= 8 {
+        b.out.push((b.held & 0xFF).to_u8())
+        b.held = b.held >> 8
+        b.count -= 8
+    }
+}
+
+/// A code goes with its first bit first.
+priv fn Bits.code(mut b: Bits, code: u64, n: u64) {
+    let turned: u64 = 0
+    for i in 0..n { turned |= (code >> i & 1) << (n - 1 - i) }
+    b.put(turned, n)
+}
+
+priv fn Bits.symbol(mut b: Bits, s: u64) {
+    if s < 144 { b.code(0x30 + s, 8) } else if s < 256 { b.code(0x190 + s - 144, 9) } else if s < 280 { b.code(s - 256, 7) } else { b.code(0xC0 + s - 280, 8) }
+}
+
+/// Lengths and distances alike: groups that double, `per` (a power of two) codes in each.
+priv fn group(v: u64, per_bits: u64) -> (u64, u64) {
+    let extra: u64 = 0
+    while v >> extra >= 2 << per_bits { extra += 1 }
+    ((extra << per_bits) + (v >> extra), extra)
+}
+
+priv fn Bits.again(mut b: Bits, len: u64, distance: u64) {
+    if len == 258 { b.symbol(285) } else {
+        let (c, extra) = group(len - 3, 2)
+        b.symbol(257 + c)
+        b.put(len - 3 & (1 << extra) - 1, extra)
+    }
+    let (c, extra) = group(distance - 1, 1)
+    b.code(c, 5)
+    b.put(distance - 1 & (1 << extra) - 1, extra)
+}
+
+pub fn pack(from: [u8]) -> Vec<u8> {
+    let b = Bits { out: Vec.with_capacity(from.len() / 2) }
+    for x in [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255] { b.out.push(x) }
+    b.put(3, 3)
+    // Where four such bytes were last, and before each place where they were before that; one more
+    // than it is, so that 0 is nowhere.
+    let last = Vec.filled<u32>(1 << 14, 0)
+    let before = Vec.filled<u32>(32768, 0)
+    let crc: u32 = 0xFFFF_FFFF
+    let i: u64 = 0
+    // The bytes up to here are part of what was said again.
+    let done: u64 = 0
+    while i < from.len() {
+        if i + 4 <= from.len() {
+            let four = from[i].to_u64() | from[i + 1].to_u64() << 8 | from[i + 2].to_u64() << 16 | from[i + 3].to_u64() << 24
+            let slot = four * 0x9E37_79B1 >> 18 & 0x3FFF
+            let at = last[slot].to_u64()
+            before[i & 32767] = last[slot]
+            last[slot] = (i + 1).to_u32()
+            if i == done {
+                let most = std.num.min(from.len() - i, 258)
+                let (best, where) = (3u64, 0u64)
+                for _ in 0..TRIES {
+                    if at == 0 || i + 1 - at > 32768 { break }
+                    // (Only what matches there too can be longer.)
+                    let len: u64 = 0
+                    let is_near = best < most && from[at - 1 + best] == from[i + best]
+                    while is_near && len < most && from[at - 1 + len] == from[i + len] { len += 1 }
+                    if len > best {
+                        best = len
+                        where = at
+                    }
+                    at = before[at - 1 & 32767].to_u64()
+                }
+                if where > 0 {
+                    b.again(best, i + 1 - where)
+                    done = i + best
+                }
+            }
+        }
+        if i == done {
+            b.symbol(from[i].to_u64())
+            done += 1
+        }
+        crc = crc ^ from[i].to_u32()
+        crc = crc >> 4 ^ CRC[(crc & 15).to_u64()]
+        crc = crc >> 4 ^ CRC[(crc & 15).to_u64()]
+        i += 1
+    }
+    b.symbol(256)
+    b.put(0, 7)
+    b.held = 0
+    b.count = 0
+    b.put((crc ^ 0xFFFF_FFFF).to_u64(), 32)
+    b.put(from.len() & 0xFFFF_FFFF, 32)
+    b.out
+}

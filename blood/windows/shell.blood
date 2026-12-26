@@ -1,0 +1,210 @@
+/// The model's commands: a shell for each, whose output is told while it runs.
+///
+/// The system tells the port of their output, their processes and their end.
+namespace harness.shell
+
+/// All that run, and what they left running.
+pub linear struct Programs {
+    /// The shell and its arguments, once there is a command.
+    priv program: Vec<u16> = []
+    priv line: Vec<u16> = []
+    priv all: Vec<Program>
+    priv started: u64 = 0
+}
+
+linear struct Program {
+    id: u64
+    key: u64
+    life: harness.command.Life = harness.command.Life.new()
+    pipe: harness.windows.Pipe
+    job: harness.windows.Handle<harness.windows.Job>
+    process: harness.windows.Handle<harness.windows.Process>
+    /// Of the shell itself.
+    pid: u64
+    code: i64 = 0
+    /// Then the grace is over.
+    until: Option<u64> = .None
+}
+
+/// Whose a packet of the port is. The rest of its key is twice the program's, and one more if it is
+/// of its job and not of its output.
+pub const PART: u64 = 2
+
+/// PowerShell 7 if it is there.
+pub fn find() -> str needs { harness.windows.Kernel, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    harness.windows.find(path, "pwsh.exe") ?? harness.windows.find(path, "powershell.exe") ?? "powershell.exe"
+}
+
+/// It reads the script from its input, where no quoting is needed and no length is too much. (Its
+/// output is in the system's old code page unless it is told.)
+const READ: str = r#"-NoLogo -NoProfile -NonInteractive -Command "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; . ([scriptblock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput()).ReadToEnd()))""#
+/// It ends as it would in a shell elsewhere: with what its last program ended with.
+const AFTER: str = r"if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }"
+/// Its output is read by a model: no colors, no pagers, no editors.
+const VARS: [str; 5] = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true"]
+
+/// How long what a command left running may still add to its output.
+const GRACE: u64 = 100_000_000
+
+pub fn Programs.new() -> Programs { Programs { all: Vec.new_linear() } }
+
+/// Ends them all, but for what a command that is over left running.
+pub fn Programs.close(move ps: Programs) needs { harness.windows.Kernel } {
+    let Programs { all, .. } = move ps
+    // (Their jobs end with us.)
+    all.drain_with { move p => p.close() }
+}
+
+priv fn Program.close(move p: Program) needs { harness.windows.Kernel } {
+    let Program { pipe, job, process, .. } = move p
+    job.close()
+    pipe.close()
+    process.close()
+}
+
+pub fn Programs.start(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel, std.sys.Env } {
+    if ps.program.is_empty() {
+        let program = find()
+        ps.program = harness.windows.wide(program)
+        ps.line = harness.windows.wide("\"$program\" $READ")
+    }
+    let why = match (try ps.begin(port, id, command, cwd, env)) {
+        .Ok(_) => return ps.wait(ps.all.len() - 1, mut out),
+        .Err(harness.windows.Refused { code }) => match code { 267 => "there is no directory $cwd", 2 | 3 => "there is no shell", _ => "error $code" },
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_str("could not run it: $why")
+    out.push(.Printed { id, bytes: move text })
+    out.push(.Exited { id, code: -1 })
+}
+
+/// It ends, with all it started, and that is told as any end.
+pub fn Programs.kill(ps: Programs, id: u64) needs { harness.windows.Kernel } {
+    if ps.find(id) is .Some(i) { harness.windows.end_all(ps.all[i].job) }
+}
+
+pub fn Programs.seen(mut ps: Programs, id: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    if ps.find(id) is .Some(i) { ps.hears(i, .Seen, mut out) }
+}
+
+/// The one the loop calls `id`, unless that is over.
+priv fn Programs.find(ps: Programs, id: u64) -> Option<u64> { ps.all.find_index { p => p.id == id && !(p.life is .Left) } }
+
+/// Goes on with what the port told.
+pub fn Programs.took(mut ps: Programs, packet: harness.windows.Packet, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel, std.sys.Clock } {
+    let key = harness.windows.nth(packet.key)
+    let .Some(i) = ps.all.find_index({ p => p.key == key / 2 }) else {
+        if key % 2 == 0 { harness.windows.forget(packet) }
+        return
+    }
+    if key % 2 == 0 {
+        let _ = ps.all[i].pipe.ended(packet)
+        return ps.hears(i, if packet.ok { .Output } else { .End }, mut out)
+    }
+    let is_end = match packet.value {
+        harness.windows.STARTED => {
+            harness.windows.hurry(packet.what)
+            false
+        }
+        harness.windows.ENDED | harness.windows.CRASHED => packet.what == ps.all[i].pid,
+        harness.windows.ALL_ENDED => true,
+        _ => false,
+    }
+    if is_end && ps.all[i].life is .Runs(_) {
+        ps.all[i].code = harness.windows.exit_code(ps.all[i].process)
+        ps.all[i].until = .Some(std.sys.Clock.now() + GRACE)
+        ps.hears(i, .Exit, mut out)
+    }
+}
+
+/// When it wants to hear that nothing came. `u64.MAX`: never.
+pub fn Programs.deadline(ps: Programs) -> u64 {
+    let first = harness.os.NEVER
+    for p in ps.all { if p.until is .Some(t) { first = std.num.min(first, t) } }
+    first
+}
+
+/// Nothing came by `now`, so all that was said by then is dealt with.
+pub fn Programs.late(mut ps: Programs, now: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let i = ps.all.len()
+    while i > 0 {
+        i -= 1
+        if ps.all[i].until is .Some(t) && t <= now {
+            ps.all[i].until = .None
+            ps.hears(i, .Late, mut out)
+        }
+    }
+}
+
+priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.command.Heard, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let id = ps.all[i].id
+    let piece = if heard is .Output { ps.all[i].pipe.read() } else { std.bytes.Bytes.new() }
+    // (Who writes nothing is heard too.)
+    if heard is .Output && piece.is_empty() { return ps.wait(i, mut out) }
+    match ps.all[i].life.hears(heard) {
+        .Nothing => {}
+        .Wait | .Drop => ps.wait(i, mut out)
+        .Pass => out.push(.Printed { id, bytes: move piece })
+        .PassAndTell => {
+            out.push(.Printed { id, bytes: move piece })
+            ps.tell(i, mut out)
+            ps.wait(i, mut out)
+        }
+        .Tell => ps.tell(i, mut out)
+        .Finish => {
+            ps.tell(i, mut out)
+            ps.forget(i)
+        }
+        .Close => ps.forget(i)
+    }
+}
+
+/// Waits for output, or goes on at once with what there is of it.
+priv fn Programs.wait(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let heard = match ps.all[i].pipe.wait() { .Done => harness.command.Heard.Output, .Pending => harness.command.Heard.Empty, .Broken => harness.command.Heard.End }
+    ps.hears(i, heard, mut out)
+}
+
+priv fn Programs.tell(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    harness.windows.release(ps.all[i].job)
+    ps.all[i].until = .None
+    out.push(.Exited { id: ps.all[i].id, code: ps.all[i].code })
+}
+
+priv fn Programs.forget(mut ps: Programs, i: u64) needs { harness.windows.Kernel } { if ps.all.try_remove(i) is .Some(p) { p.close() } }
+
+priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>) needs { harness.windows.Kernel } fails { harness.windows.Refused } {
+    ps.started += 1
+    let key = ps.started
+    let input = harness.windows.input("$command\n$AFTER")?
+    defer input.close()
+    let (pipe, output) = harness.windows.output(key)?
+    defer output.close()
+    errdefer pipe.close()
+    let job = harness.windows.job(port, harness.windows.key(PART, key * 2 + 1))?
+    errdefer job.close()
+    let (process, pid) = harness.windows.start_command(ps.program, ps.line, variables(env), harness.windows.wide(cwd), input, output, job)?
+    pipe.tell(port, harness.windows.key(PART, key * 2))
+    ps.all.push_linear(Program { id, key, pipe: move pipe, job: move job, process: move process, pid })
+}
+
+/// As the system takes them: a zero after each and one after all.
+priv fn variables(env: Vec<str>) -> Vec<u16> {
+    let block: Vec<u16> = []
+    for v in VARS { add(mut block, v) }
+    for v in env { if !VARS.any({ ours => is_same_name(ours, v) }) { add(mut block, v) } }
+    block.push(0)
+    block
+}
+
+priv fn add(mut block: Vec<u16>, v: str) {
+    std.utf16.utf8_to_utf16_into(v, mut block)
+    block.push(0)
+}
+
+/// Whether two `NAME=value` have one name, for which case does not count.
+priv fn is_same_name(a: str, b: str) -> bool {
+    let n = a.find("=") ?? a.len()
+    b.len() > n && b.byte(n) == '=' && b[..n].eq_ignore_ascii_case(a[..n])
+}

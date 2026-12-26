@@ -1,0 +1,160 @@
+/// Commands with real processes.
+namespace harness.shell
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn next(ns: u64) -> Option<harness.os.Event> needs { harness.os.Events, std.sys.Clock } { harness.os.Events.next(std.sys.Clock.now() + ns) }
+
+/// What came of a command.
+struct Told { text: str, code: i64 }
+
+/// As the loop does: takes what comes, and says it saw it, until `n` commands ended.
+priv fn hear(n: u64) -> std.Map<u64, Told> needs { harness.os.Events, harness.os.Programs, std.sys.Clock, std.test.Asserts } {
+    let all: std.Map<u64, Told> = Map.new()
+    let bytes: std.Map<u64, std.bytes.Bytes> = Map.new()
+    while all.len() < n {
+        match next(30 * SECOND) {
+            .Some(.Printed { id, bytes: b }) => {
+                // Nothing after its end.
+                assert !all.contains(id)
+                let so_far = bytes.remove(id) ?? std.bytes.Bytes.new()
+                so_far.push_bytes(b)
+                bytes.insert(id, move so_far)
+                harness.os.Programs.seen(id)
+            }
+            .Some(.Exited { id, code }) => {
+                assert !all.contains(id)
+                let b = bytes.remove(id) ?? std.bytes.Bytes.new()
+                all.insert(id, Told { text: std.text.from_utf8_lossy(b), code })
+            }
+            .Some(_) => assert false
+            .None => {
+                assert false
+                break
+            }
+        }
+    }
+    all
+}
+
+priv fn run(command: str, cwd: str, env: Vec<str>) -> Told needs { harness.os.Events, harness.os.Programs, std.sys.Clock, std.test.Asserts } {
+    harness.os.Programs.start(1, command, cwd, env)
+    let all = hear(1)
+    all.remove(1) ?? Told { text: "", code: -2 }
+}
+
+test "output, both kinds, and the exit code" {
+    provide { Real } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            let told = run("'one'; [Console]::Error.WriteLine('two'); 'grüße 🚀'; exit 3", "C:\\", harness.windows.machine().env)
+            assert told.text == "one\r\ntwo\r\ngrüße 🚀\r\n"
+            assert told.code == 3
+        }
+    }
+}
+
+/// The bundle a test here needs.
+pub bundle Real = { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel }
+
+test "a directory that is not there, and quotes, and a script longer than a command line may be" {
+    provide { Real } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            let told = run("'x'", "C:\\no such place", harness.windows.machine().env)
+            assert told.text == "could not run it: there is no directory C:\\no such place"
+            assert told.code == -1
+            let env = harness.windows.machine().env
+            env.push("HARNESS=ä b")
+            env.push("pager=less")
+            let told = run("Write-Output \"a 'b' `\"c`\"\"; cmd /c echo %HARNESS%; $$env:PAGER", "C:\\", env)
+            assert told.text == "a 'b' \"c\"\r\nä b\r\ncat\r\n"
+            let long = std.text.repeat("# nothing to see here\n", 20_000)
+            let told = run("$long'done'", "C:\\", harness.windows.machine().env)
+            assert told.text == "done\r\n"
+            assert told.code == 0
+        }
+    }
+}
+
+test "all of a long output arrives, in order and before the end" {
+    provide { Real } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            let told = run("foreach ($$i in 0..4999) { [Console]::Out.Write(('{0:d6}' -f $$i) + 'x' * 993 + \"`n\") }", "C:\\", harness.windows.machine().env)
+            assert told.text.len() == 5_000_000
+            let good = for i in 0..5000 {
+                let want = "${1_000_000 + i}"
+                if !(told.text[i * 1000..i * 1000 + 6] == want[1..]) { break false }
+            } else { true }
+            assert good
+        }
+    }
+}
+
+test "eight at once" {
+    provide { Real } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            for i in 0..8 { harness.os.Programs.start(i, "'I am $i'; exit $i", "C:\\", harness.windows.machine().env) }
+            let all = hear(8)
+            for i in 0..8 {
+                let .Some(told) = all.get_view(i) else { continue }
+                assert told.text == "I am $i\r\n"
+                assert told.code == i.to_i64()
+            }
+        }
+    }
+}
+
+priv fn is_running(pid: str) -> bool needs { harness.windows.Kernel } {
+    let h = harness.windows.Kernel.open_process(0x10_0000, 0, (std.num.parse_u64(pid.trim()) ?? 0).to_u32())
+    if h == 0 { return false }
+    let running = harness.windows.Kernel.wait(h, 0) != 0
+    let _ = harness.windows.Kernel.close(h)
+    running
+}
+
+test "a kill ends the grandchildren too, and the end is told" {
+    provide { Real } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            harness.os.Programs.start(1, "cmd /c start /b ping -n 60 127.0.0.1 '>NUL'; (Get-Process ping | Sort-Object StartTime)[-1].Id; Start-Sleep 60", "C:\\", harness.windows.machine().env)
+            let .Some(.Printed { bytes, .. }) = next(30 * SECOND) else { return assert false }
+            let pid = std.text.from_utf8_lossy(bytes)
+            assert is_running(pid)
+            harness.os.Programs.kill(1)
+            harness.os.Programs.seen(1)
+            let all = hear(1)
+            assert all.get_view(1) is .Some(told) && told.code == 1
+            assert !is_running(pid)
+        }
+    }
+}
+
+test "nobody looks: it waits; and a kill while it prints" {
+    provide { Real } {
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            harness.os.Programs.start(1, "while (1) { [Console]::Out.Write('x' * 5000) }", "C:\\", harness.windows.machine().env)
+            assert next(30 * SECOND) is .Some(.Printed { .. })
+            assert next(SECOND / 2) is .None
+            harness.os.Programs.kill(1)
+            harness.os.Programs.seen(1)
+            let all = hear(1)
+            assert all.get_view(1) is .Some(told) && told.code == 1
+        }
+    }
+}
+
+test "what is left running does not hold up the end, and goes on" {
+    provide { Real } {
+        let pid = provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
+            let from = std.sys.Clock.now()
+            harness.os.Programs.start(1, "$$p = Start-Process ping -ArgumentList '-n','20','127.0.0.1' -PassThru -NoNewWindow; $$p.Id", "C:\\", harness.windows.machine().env)
+            let all = hear(1)
+            assert std.sys.Clock.now() - from < 15 * SECOND
+            let .Some(told) = all.get_view(1) else { return assert false }
+            assert told.code == 0
+            assert is_running(told.text.lines()[0])
+            told.text.lines()[0].clone()
+        }
+        // The harness is gone, and it is not.
+        assert is_running(pid)
+        provide { harness.os.System.Windows(.Alone), harness.os.Windows } { let _ = run("Stop-Process -Id $pid", "C:\\", harness.windows.machine().env) }
+    }
+}

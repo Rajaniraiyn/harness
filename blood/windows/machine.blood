@@ -1,0 +1,28 @@
+/// What Windows says of itself.
+namespace harness.windows
+
+pub fn machine() -> harness.os.Machine needs { Kernel, std.sys.Env } {
+    harness.os.Machine {
+        name: "windows x86_64",
+        shell: if harness.shell.find().ends_with("pwsh.exe") { "pwsh" } else { "powershell" },
+        state: if folder("LOCALAPPDATA") is .Some(d) { .Some("$d\\harness") } else { .None },
+        scratch: "${folder("TEMP") ?? "C:\\Windows\\Temp"}\\harness\\output",
+        env: environment(),
+    }
+}
+
+/// What this variable says, if it is a whole path.
+priv fn folder(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)?
+    if v.len() > 3 && v.byte(1) == ':' { .Some(v) } else { .None }
+}
+
+priv fn environment() -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        // (Some are Windows' own and have none.)
+        if !name.is_empty() { all.push("$name=${std.text.from_utf8_lossy(e.value)}") }
+    }
+    all
+}

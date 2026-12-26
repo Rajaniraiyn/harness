@@ -1,0 +1,214 @@
+/// The way between the hub and its front ends: a pipe that only this user can use, named after them.
+///
+/// The program is its own daemon: a front end that finds no hub starts this program again as one
+/// (see `harness.finding`).
+namespace harness.ipc
+
+/// A process is called what its file is. Not `harness`: whoever ends the programs of that name (an
+/// agent that works on this one, say) does not mean the hub, and every session in it.
+const NAME: str = "agent-hub.exe"
+
+/// The hub of this user that speaks `version`.
+pub fn place(version: u64, argument: str, dir: str) -> harness.os.Place needs { harness.windows.Kernel } {
+    let program = harness.windows.this_program()
+    program.truncate(program.len() - 1)
+    harness.os.Place {
+        name: "\\\\.\\pipe\\harness-$version-${harness.windows.user().name}",
+        program: std.utf16.utf16_to_utf8_lossy(program), argument: argument.clone(), dir: dir.clone(),
+    }
+}
+
+/// The connections. The numbers count from `harness.os.HUB`.
+pub linear struct Link {
+    priv all: Vec<Conn>
+    /// The hub's.
+    priv door: Option<Door>
+    priv last: u64 = 0
+}
+
+/// What it takes to make a pipe for the next one.
+linear struct Door { name: Vec<u16>, rights: harness.windows.Rights }
+
+linear struct Conn {
+    id: u64
+    pipe: harness.windows.Pipe
+    state: State
+    /// What is on its way out.
+    out: Option<std.bytes.Bytes> = .None
+}
+
+@derive(Copy, Eq)
+enum State {
+    /// Nobody is there yet.
+    Listens
+    /// Until something is said.
+    Waits
+    /// The loop has yet to deal with what was.
+    Held
+}
+
+/// Whose a packet of the port is; the rest of its key is the connection's number.
+pub const PART: u64 = 3
+/// How long a hub may take to answer.
+const PATIENCE_MS: u32 = 10_000
+
+pub fn Link.new(port: harness.windows.Port, side: harness.os.Side, mut out: Vec<harness.os.Event>) -> Link needs { harness.windows.Kernel } fails { harness.os.Unreachable } {
+    let (pipe, state, door): (Option<harness.windows.Pipe>, State, Option<Door>) = match side {
+        .Alone => (.None, .Waits, .None)
+        .Front(place) => (.Some(find(place)?), .Waits, .None)
+        .Hub(place) => {
+            let .Some(pipe) = harness.windows.Pipe.inherited(place.name) else { fail .NoHub }
+            errdefer pipe.close()
+            let rights = harness.windows.Rights.only(harness.windows.user()) catch { harness.windows.Refused { code } => fail .Refused(code) }
+            (.Some(pipe), .Listens, .Some(Door { name: harness.windows.wide(place.name), rights: move rights }))
+        }
+    }
+    let l = Link { all: Vec.new_linear(), door: move door }
+    if move pipe is .Some(p) { l.add(port, move p, state, mut out) }
+    l
+}
+
+/// Ends all connections. A front end that came too late for the loop looks for another hub.
+pub fn Link.close(move l: Link) needs { harness.windows.Kernel } {
+    let Link { all, door, .. } = move l
+    all.drain_with { move c => c.free() }
+    if move door is .Some(Door { rights, .. }) { rights.close() }
+}
+
+priv fn Conn.free(move c: Conn) needs { harness.windows.Kernel } {
+    let Conn { pipe, .. } = move c
+    pipe.close()
+}
+
+fn Link.add(mut l: Link, port: harness.windows.Port, move pipe: harness.windows.Pipe, state: State, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    l.last += 1
+    pipe.tell(port, harness.windows.key(PART, l.last))
+    l.all.push_linear(Conn { id: l.last, pipe: move pipe, state })
+    l.wait(port, l.all.len() - 1, mut out)
+}
+
+priv fn Link.find(l: Link, conn: u64) -> Option<u64> { l.all.find_index { c => c.id == conn } }
+
+/// `Sent` follows, unless the other side goes.
+pub fn Link.send(mut l: Link, conn: u64, move bytes: std.bytes.Bytes, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let .Some(i) = l.find(conn) else { return }
+    assert l.all[i].out is .None
+    if bytes.is_empty() { return out.push(.Sent { conn }) }
+    let went = l.all[i].pipe.write(bytes)
+    match went {
+        .Done => out.push(.Sent { conn })
+        .Pending => { l.all[i].out = .Some(move bytes) }
+        // (That will be heard too, after what it said before.)
+        .Broken => {}
+    }
+}
+
+/// Nothing more is heard of it.
+pub fn Link.end(mut l: Link, conn: u64) needs { harness.windows.Kernel } {
+    if l.find(conn) is .Some(i) && l.all.try_remove(i) is .Some(c) { c.free() }
+}
+
+pub fn Link.seen(mut l: Link, port: harness.windows.Port, conn: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    if l.find(conn) is .Some(i) && l.all[i].state == .Held {
+        l.all[i].state = .Waits
+        l.wait(port, i, mut out)
+    }
+}
+
+/// Goes on with what the port told.
+pub fn Link.took(mut l: Link, port: harness.windows.Port, packet: harness.windows.Packet, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let .Some(i) = l.find(harness.windows.nth(packet.key)) else { return harness.windows.forget(packet) }
+    if l.all[i].pipe.ended(packet) {
+        l.all[i].out = .None
+        if packet.ok { out.push(.Sent { conn: l.all[i].id }) }
+        return
+    }
+    l.hears(port, i, packet.ok, mut out)
+}
+
+/// For the next front end or for more, or goes on at once.
+priv fn Link.wait(mut l: Link, port: harness.windows.Port, i: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let io = if l.all[i].state == .Listens { l.all[i].pipe.listen() } else { l.all[i].pipe.wait() }
+    if io != .Pending { l.hears(port, i, io == .Done, mut out) }
+}
+
+/// Somebody came or said something; or `!ok`: is gone.
+priv fn Link.hears(mut l: Link, port: harness.windows.Port, i: u64, ok: bool, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let conn = l.all[i].id
+    if l.all[i].state == .Listens {
+        // (The next first: while there is a pipe of that name, it is ours.)
+        l.all[i].state = .Waits
+        l.listen(port, mut out)
+        if !ok { return l.end(conn) }
+        // The loop hears of it before it can decide to leave: now that one is in. (One byte has
+        // room in any new pipe.)
+        out.push(.Joined { conn })
+        let _ = l.all[i].pipe.write(b"!")
+        return l.wait(port, i, mut out)
+    }
+    if !ok {
+        out.push(.Gone { conn })
+        return l.end(conn)
+    }
+    let bytes = l.all[i].pipe.read()
+    // (Who writes nothing is heard too.)
+    if bytes.is_empty() { return l.wait(port, i, mut out) }
+    l.all[i].state = .Held
+    out.push(.Said { conn, bytes: move bytes })
+}
+
+priv fn Link.listen(mut l: Link, port: harness.windows.Port, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+    let made: Result<harness.windows.Pipe, harness.windows.Refused> = match l.door {
+        .Some(d) => try harness.windows.Pipe.make(d.name, false, d.rights)
+        .None => return
+    }
+    if move made is .Ok(pipe) { l.add(port, move pipe, .Listens, mut out) }
+}
+
+/// The way to the hub.
+priv fn find(place: harness.os.Place) -> harness.windows.Pipe needs { harness.windows.Kernel } fails { harness.os.Unreachable } {
+    let name = harness.windows.wide(place.name)
+    let user = harness.windows.user()
+    loop (step: harness.finding.Step = harness.finding.Step.new()) {
+        let met = match step {
+            .Look { .. } => match move (try harness.windows.Pipe.open(name)) {
+                .Ok(pipe) => {
+                    if !pipe.is_of(user) {
+                        pipe.close()
+                        fail .Foreign
+                    }
+                    let greeted = pipe.first(PATIENCE_MS)
+                    if greeted == .Some(true) { return move pipe }
+                    pipe.close()
+                    if greeted is .None { fail .Silent }
+                    continue(step.meets(.Yes).meets(.Nobody))
+                }
+                .Err(harness.windows.Refused { code }) => match code { 2 => harness.finding.Met.Nobody, 231 => harness.finding.Met.Busy, _ => fail .Refused(code) }
+            }
+            .Wait { .. } => if harness.windows.wait_free(name, PATIENCE_MS) { harness.finding.Met.Yes } else { fail .Silent }
+            .Make { .. } => if make(place, name, user)? { harness.finding.Met.Yes } else { harness.finding.Met.Busy }
+            _ => fail .Dead
+        }
+        continue(step.meets(met))
+    }
+}
+
+/// `false`: somebody else did.
+priv fn make(place: harness.os.Place, name: [u16], user: harness.windows.User) -> bool needs { harness.windows.Kernel } fails { harness.os.Unreachable } {
+    let rights = harness.windows.Rights.only(user) catch { harness.windows.Refused { code } => fail .Refused(code) }
+    defer rights.close()
+    let door = match move (try harness.windows.Pipe.make(name, true, rights)) {
+        .Ok(p) => move p
+        .Err(harness.windows.Refused { code }) => if code == 5 { return false } else { fail .Refused(code) }
+    }
+    // (Its hub has it too.)
+    defer door.close()
+    let second = "${place.dir}\\$NAME"
+    let program = if harness.windows.link(harness.windows.wide(second), harness.windows.wide(place.program)) { move second } else { place.program.clone() }
+    // The top of the disk: no directory is kept from being removed.
+    let line = harness.windows.wide("\"$program\" ${place.argument}")
+    harness.windows.start_alone(harness.windows.wide(program), line, harness.windows.wide(program[..3]), door) catch {
+        harness.windows.Refused { code } => fail .Refused(code)
+    }
+    true
+}
