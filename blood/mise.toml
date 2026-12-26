@@ -19,6 +19,8 @@ run = "blood run harness.main --"
 
 [tasks.build]
 description = "The release binary: build/harness"
+# For every 64-bit processor, not only ones like this: 10 KB.
+env = { BLOOD_CPU = "generic" }
 run = "blood build harness.main --opt z --lto full --strip-blame -o build/harness{% if os() == 'windows' %}.exe{% endif %}"
 
 [tasks.test]
