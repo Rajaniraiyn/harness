@@ -1,10 +1,13 @@
 /// The hub with real front ends, against providers, tools and a clock that are the test's.
-namespace harness.hub
+namespace harness.sim
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1000 * MS
 
 struct Seat { conn: u64, f: harness.front.Front }
 
 struct World {
-    hub: Hub
+    hub: harness.hub.Hub
     now: u64 = SECOND
     seats: Vec<Seat> = []
     fetches: Vec<(u64, harness.llm.Request)> = []
@@ -13,7 +16,7 @@ struct World {
 
 const ENV: str = "ANTHROPIC_API_KEY=k"
 
-priv fn world() -> World { World { hub: Hub.new(true, "linux (x86_64)", SECOND) } }
+priv fn world() -> World { World { hub: harness.hub.Hub.new(true, "linux (x86_64)", SECOND) } }
 
 priv fn body_of(r: harness.llm.Request) -> str { if r.body is .Some(b) { b.to_str() ?? "" } else { "" } }
 
@@ -152,7 +155,7 @@ test "nobody left: a turn goes on without them, and the hub after it is over" {
         w.seats[b].f.core.asks.push(.Quit)
         w.pump()
         assert w.hub.sessions.is_empty() && w.hub.io.conns.is_empty()
-        w.pass(IDLE)
+        w.pass(harness.hub.IDLE)
         assert w.hub.is_over(w.now)
     }
 }
@@ -194,7 +197,7 @@ test "another model: the cache is asked about, the lists say which there are" {
         assert w.fetches.len() == 2
         w.reply(r#"{"data":[{"id":"claude-haiku-5-5","display_name":"Haiku"}],"has_more":true,"last_id":"claude-haiku-5-5"}"#)
         assert w.fetches.len() == 2 && w.fetches[1].1.url.ends_with("after_id=claude-haiku-5-5")
-        w.pass(LISTING)
+        w.pass(harness.hub.LISTING)
         assert w.fetches.is_empty() && w.seats[a].f.core.offers.len() == 1
         assert w.screen(a).contains("openai: no answer")
         w.keys(a, "haiku\r")
@@ -211,7 +214,7 @@ test "another model: the cache is asked about, the lists say which there are" {
 
 test "what cannot be is said" {
     provide { harness.disk.Disk.Empty } {
-        let h = Hub.new(true, "", 0)
+        let h = harness.hub.Hub.new(true, "", 0)
         for (ask, why) in [
             (harness.proto.Ask.Open(harness.proto.Open { version: 999 }), "another version of harness is running"),
             (.Usage, "the session has to be opened first"),
@@ -226,10 +229,10 @@ test "what cannot be is said" {
         }
         // Whoever says nothing, or nonsense, is not waited for.
         let mute = h.connect(0)
-        h.tick(GREETING)
+        h.tick(harness.hub.GREETING)
         assert h.io.conns[0].closing
         h.gone(mute, GREETING)
-        let odd = h.connect(GREETING)
+        let odd = h.connect(harness.hub.GREETING)
         h.receive(odd, [1, 0, 0, 0, 99], GREETING)
         assert h.io.conns[0].closing && h.deadline() == NEVER
         h.gone(odd, GREETING)
