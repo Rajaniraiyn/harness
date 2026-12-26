@@ -14,7 +14,7 @@ struct Desk {
 const HOME: str = "/work"
 
 priv fn desk() -> Desk needs { Disk } {
-    let machine = harness.os.Machine { name: "test", shell: "sh", state: .Some("/state"), scratch: "/scratch", env: [] }
+    let machine = harness.os.Machine { name: "test", shell: "sh", state: .Some("/state"), scratch: "/scratch", cwd: "/work", env: [] }
     let hub = Hub.new(true, move machine, SECOND)
     let conn = hub.connect(SECOND)
     let d = Desk { hub: move hub, conn }
@@ -121,7 +121,7 @@ fn Desk.last(d: Desk, session: u64) -> str {
 }
 
 test "a session is saved as it goes, and comes back; its past can be gone back to" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Test } {
         let d = desk()
         d.ask(.Say("one"))
         d.reply("1", [])
@@ -172,7 +172,7 @@ test "a session is saved as it goes, and comes back; its past can be gone back t
 }
 
 test "a command that takes too long goes on, and its end is told" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Test } {
         let d = desk()
         d.ask(.Say("serve"))
         d.reply("", [("sh", "{\"command\":\"serve\",\"background\":true}")])
@@ -194,7 +194,7 @@ test "a command that takes too long goes on, and its end is told" (seed: u64) {
 }
 
 test "agents work for a call, and report" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Test } {
         let d = desk()
         d.ask(.Say("go"))
         d.reply("", [("agent", "{\"task\":\"look\"}"), ("agent", "{\"task\":\"see\",\"fork\":true}")])
@@ -217,7 +217,7 @@ test "agents work for a call, and report" (seed: u64) {
 }
 
 test "over a line only what is new is said" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Test } {
         let d = line_desk()
         let line = d.hub.sessions[0].line.id
         assert d.todo[d.todo.len() - 1] is .Open { id, .. } && id == line
@@ -257,7 +257,7 @@ fn Desk.silence(mut d: Desk, all: bool) needs { Disk } {
 }
 
 test "a line that dies in the middle of a reply is noticed" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Fixed } {
         let begun = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6\"}}"
         // Before it said anything: the same is asked in another way.
         let d = line_desk()

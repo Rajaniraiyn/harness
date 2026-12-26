@@ -1,7 +1,7 @@
 namespace harness.tool
 
 test "output is shown whole characters at a time, and answers with its start and end" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let o = Output.new()
         assert o.push([0x61, 0xe4, 0xb8], "") == "a"
         assert o.push([0x96], "") == "世"
@@ -17,7 +17,7 @@ test "output is shown whole characters at a time, and answers with its start and
 }
 
 test "only the middle of long output is left out" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let o = Output.new()
         let line = "0123456789abcde\n"
         let shown: u64 = 0

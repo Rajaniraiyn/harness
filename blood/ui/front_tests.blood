@@ -4,7 +4,7 @@ namespace harness.front
 
 struct Desk { f: Front, term: vt.Terminal, now: u64 = 1 }
 
-priv fn desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
+priv fn desk(cols: u64, rows: u64) -> Desk needs { harness.os.Files } {
     let term = vt.Terminal.new(rows, cols)
     term.feed_str("\x1b[?2027h")
     let d = Desk { f: Front.new(harness.paint.Caps {}, harness.paint.Size { cols, rows }, "/none", harness.edit.History.new()), term: move term }
@@ -15,22 +15,22 @@ priv fn desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
     d
 }
 
-fn Desk.look(mut d: Desk) needs { std.sys.Fs } {
+fn Desk.look(mut d: Desk) needs { harness.os.Files } {
     d.f.paint()
     d.term.feed_str(std.mem.take(mut d.f.out))
 }
-fn Desk.keys(mut d: Desk, bytes: str) needs { std.sys.Fs } {
+fn Desk.keys(mut d: Desk, bytes: str) needs { harness.os.Files } {
     d.f.bytes(bytes, d.now)
     // (So long nothing comes that Esc is Esc.)
     d.now += 10_000_000_000
     d.f.bytes("", d.now)
     d.look()
 }
-fn Desk.tell(mut d: Desk, move tells: Vec<harness.proto.Tell>) needs { std.sys.Fs } {
+fn Desk.tell(mut d: Desk, move tells: Vec<harness.proto.Tell>) needs { harness.os.Files } {
     for t in move tells { d.f.told(move t) }
     d.look()
 }
-fn Desk.event(mut d: Desk, move e: harness.proto.Event) needs { std.sys.Fs } { d.tell([.Event(move e)]) }
+fn Desk.event(mut d: Desk, move e: harness.proto.Event) needs { harness.os.Files } { d.tell([.Event(move e)]) }
 
 /// All there is, scrolled away or not.
 fn Desk.all(d: Desk) -> str { d.term.format_plain(1000) }
@@ -46,7 +46,7 @@ fn Desk.last(d: Desk, n: u64) -> str {
 priv fn took(input: u64) -> harness.llm.Usage { harness.llm.Usage { input, output: 7 } }
 
 test "a question and its answer" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(50, 20)
         assert d.last(2) == "harness · anthropic/m-1|> message"
         d.keys("hi there")
@@ -62,7 +62,7 @@ test "a question and its answer" {
 }
 
 test "calls are shown one below the other, whichever is done first" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(50, 24)
         d.tell([.Event(.Said { by: 2, text: "from elsewhere" }), .Event(.Started { nth: 0, title: "$$ a" }), .Event(.Started { nth: 1, title: "$$ b" })])
         d.tell([.Event(.Output { nth: 1, text: "second\n" }), .Event(.Finished { nth: 1, error: "" }), .Event(.Output { nth: 0, text: "fir" })])
@@ -73,7 +73,7 @@ test "calls are shown one below the other, whichever is done first" {
 }
 
 test "what is said meanwhile waits above the input, and Up takes it back" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 20)
         d.keys("one\r")
         d.tell([.Event(.Said { by: 1, text: "one" })])
@@ -91,7 +91,7 @@ test "what is said meanwhile waits above the input, and Up takes it back" {
 }
 
 test "Esc stops the turn, and what waits begins the next" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 20)
         d.keys("one\r")
         d.tell([.Event(.Said { by: 1, text: "one" }), .Event(.Text("some"))])
@@ -106,7 +106,7 @@ test "Esc stops the turn, and what waits begins the next" {
 }
 
 test "a model is picked, and the cache asked about" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(120, 20)
         d.keys("/model\r")
         assert d.asked() == [.Warm, .Discover]
@@ -129,7 +129,7 @@ test "a model is picked, and the cache asked about" {
 }
 
 test "commands: help, one that is none, and the menu" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(80, 30)
         d.keys("/")
         assert d.last(7).split("|")[1] == "  › /help  show commands and keys" && d.last(1).ends_with("1/10")
@@ -146,7 +146,7 @@ test "commands: help, one that is none, and the menu" {
 }
 
 test "leaving in the middle of a reply is asked about" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(110, 20)
         d.keys("one\r")
         d.keys("\x04")
@@ -160,7 +160,7 @@ test "leaving in the middle of a reply is asked about" {
 }
 
 test "whatever happens, the screen is what it would be painted anew" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         verify.property(trials: 250, name: "front") { mut t =>
             let d = desk(20 + t.pick(50), 6 + t.pick(14))
             let ok = true
@@ -195,7 +195,7 @@ test "whatever happens, the screen is what it would be painted anew" {
 }
 
 test "Ctrl+Z ends the input on an empty line, or stops the program where a shell can" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 12)
         d.keys("kept\x1a")
         assert d.f.quit is .None && !d.f.suspend
@@ -210,7 +210,7 @@ test "Ctrl+Z ends the input on an empty line, or stops the program where a shell
 }
 
 test "a refused key still ends the search, and Up keeps to its column" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 12)
         d.keys("\x12")
         assert d.last(2) == "(search) '':|> message"
@@ -222,7 +222,7 @@ test "a refused key still ends the search, and Up keeps to its column" {
 }
 
 test "a message can be stopped right away, and one gone back to" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 12)
         d.keys("go\r\x1b[27u")
         assert d.asked() == [.Warm, .Say("go"), .Cancel]
@@ -240,7 +240,7 @@ test "a message can be stopped right away, and one gone back to" {
 }
 
 test "a terminal that does not know its size gets the usual one" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(80, 24)
         d.f.resize(harness.paint.Size { cols: 0, rows: 0 })
         assert d.f.rows.size == harness.paint.Size {}
@@ -248,19 +248,19 @@ test "a terminal that does not know its size gets the usual one" {
 }
 
 @budget(max_heap_allocs: 24, max_buffer_copies: 0)
-priv fn one_key(mut f: Front) needs { std.sys.Fs } {
+priv fn one_key(mut f: Front) needs { harness.os.Files } {
     f.bytes("x", 5)
     f.paint()
 }
 
 @budget(max_heap_allocs: 12, max_buffer_copies: 0)
-priv fn one_piece(mut f: Front, move tell: harness.proto.Tell) needs { std.sys.Fs } {
+priv fn one_piece(mut f: Front, move tell: harness.proto.Tell) needs { harness.os.Files } {
     f.told(move tell)
     f.paint()
 }
 
 test "a key and a piece of a reply cost little, however long the reply is" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(100, 30)
         d.keys("a line of text to be longer than a word")
         d.tell([.Event(.Said { by: 1, text: "go" }), .Event(.Text("line\n".repeat(5000))), .Event(.Text("The first words, "))])

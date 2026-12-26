@@ -231,9 +231,9 @@ test "bugs put into that model are found" {
 }
 
 test "Hub does the same" {
-    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Fixed } {
         let m = Viewers {}
-        let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "", env: [] }
+        let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "", cwd: "/work", env: [] }
         // Each state once, with a hub that is in it.
         let known: std.Set<S> = std.Set.new()
         let todo: Vec<(S, Real)> = [(S {}, Real { hub: Hub.new(true, move machine, SECOND), eyes: [Eyes {}, Eyes {}] })]

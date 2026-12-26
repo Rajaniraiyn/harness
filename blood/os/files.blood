@@ -1,0 +1,103 @@
+/// Files. None stays open: an operation names one, and is done with it when it returns.
+namespace harness.os
+
+pub struct Entry {
+    /// Without its folder; where one file was asked for, empty.
+    pub name: str
+    pub is_dir: bool
+    pub len: u64
+    /// When it last changed, in nanoseconds since 1970.
+    pub changed: u64
+}
+
+/// It did not work.
+@derive(Copy, Eq, Show)
+pub struct Trouble { pub why: Why }
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    Missing
+    Denied
+    /// Another program holds it.
+    Busy
+    /// It is not as long as whoever adds to it thought.
+    Grown
+    /// The system's number for anything else.
+    Other(u32)
+}
+
+/// For people, behind "could not write it: ".
+pub fn Why.says(w: Why) -> str {
+    match w {
+        .Missing => "there is no such file",
+        .Denied => "permission denied",
+        .Busy => "another program is using it",
+        .Grown => "somebody else added to it",
+        .Other(code) => "error $code",
+    }
+}
+
+pub service Files {
+    /// What a link leads to, if it is one.
+    fn look(path: str) -> Entry fails { Trouble }
+    /// What is in a folder, in no order.
+    fn list(dir: str) -> Vec<Entry> fails { Trouble }
+    /// Adds to `into` what the file has from `at` on, `most` bytes at most.
+    fn read(path: str, at: u64, most: u64, mut into: std.bytes.Bytes) fails { Trouble }
+    /// Adds to the end of the file, if that is at `at`. At 0 the file may be new, and its folders.
+    fn append(path: str, at: u64, bytes: [u8]) fails { Trouble }
+    /// Puts something else into the file, all of it or nothing. What a link leads to changes, not
+    /// the link, and whoever may read the file still may. It may be new.
+    fn replace(path: str, bytes: [u8]) fails { Trouble }
+    fn remove(path: str) fails { Trouble }
+}
+
+/// Over `std.sys.Fs`, whichever that is: one in memory, for a test.
+pub layer Files.Std: Files needs { std.sys.Fs } {
+    fn look(path: str) -> Entry fails { Trouble } {
+        try { entry("", std.sys.Fs.stat(path)?) } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
+    }
+    fn list(dir: str) -> Vec<Entry> fails { Trouble } {
+        let out: Vec<Entry> = []
+        let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
+        for d in names { if (try std.sys.Fs.stat("$dir/${d.name}")) is .Ok(s) { out.push(entry(d.name, s)) } }
+        out
+    }
+    fn read(path: str, at: u64, most: u64, mut into: std.bytes.Bytes) fails { Trouble } {
+        try {
+            let f = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move f)
+            let got = 0u64
+            while got < most {
+                let n = std.sys.Fs.read_at(f, at + got, most - got, mut into)?
+                if n == 0 { break }
+                got += n
+            }
+        } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
+    }
+    fn append(path: str, at: u64, bytes: [u8]) fails { Trouble } {
+        let is_same = true
+        try {
+            if at == 0 { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")? }
+            let f = std.sys.Fs.open(path, .Append)?
+            defer std.sys.Fs.close_quiet(move f)
+            is_same = std.sys.Fs.size(f)? == at
+            if is_same { std.sys.Fs.write_all(f, bytes)? }
+        } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
+        if !is_same { fail Trouble { why: .Grown } }
+    }
+    fn replace(path: str, bytes: [u8]) fails { Trouble } {
+        try { std.sys.Fs.write(std.sys.Fs.resolve(path) ?? path, std.slice.to_vec(bytes))? } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
+    }
+    fn remove(path: str) fails { Trouble } {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
+    }
+}
+
+priv fn entry(name: str, s: std.sys.Stat) -> Entry {
+    Entry { name: name.clone(), is_dir: s.kind is .Dir, len: s.len, changed: std.num.max(s.modified.ns, 0).to_u64() }
+}
+
+priv fn trouble(kind: std.sys.IoKind) -> Trouble {
+    Trouble { why: match kind { .NotFound => .Missing, .Denied => .Denied, _ => .Other(0) } }
+}

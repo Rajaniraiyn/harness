@@ -7,6 +7,7 @@ pub fn machine() -> harness.os.Machine needs { Kernel, std.sys.Env } {
         shell: if harness.shell.find().ends_with("pwsh.exe") { "pwsh" } else { "powershell" },
         state: if folder("LOCALAPPDATA") is .Some(d) { .Some("$d\\harness") } else { .None },
         scratch: "${folder("TEMP") ?? "C:\\Windows\\Temp"}\\harness\\output",
+        cwd: here(),
         env: environment(),
     }
 }

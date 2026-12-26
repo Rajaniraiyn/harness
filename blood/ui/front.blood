@@ -208,7 +208,7 @@ pub fn Front.start(mut f: Front, first: str) {
 // ── from the terminal ───────────────────────────────────────────────────────
 
 /// What was typed, in pieces cut anywhere.
-pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { std.sys.Fs } {
+pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { harness.os.Files } {
     f.keys.push(bytes, now)
     while f.quit is .None && !f.suspend {
         let .Some(a) = f.keys.next(now) else { return }
@@ -246,7 +246,7 @@ priv fn Front.hears(f: Front) -> Hears {
 }
 
 @inline(never)
-priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { std.sys.Fs } {
+priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.os.Files } {
     let hears = f.hears()
     let running = f.core.turn is .Running
     let is_done = match hears {
@@ -574,7 +574,7 @@ priv fn Front.echo(mut f: Front, text: str) {
 }
 
 /// Asks for suggestions if the text or the cursor is another than last time.
-priv fn Front.suggest(mut f: Front) needs { std.sys.Fs } {
+priv fn Front.suggest(mut f: Front) needs { harness.os.Files } {
     if !f.editor.wants() { return }
     let text = f.editor.buf.text.clone()
     let at = f.editor.buf.at
@@ -610,7 +610,7 @@ priv fn Front.notes(f: Front) -> Vec<harness.paint.Note> {
 }
 
 /// Brings the screen up to date, if anything is different.
-pub fn Front.paint(mut f: Front) needs { std.sys.Fs } {
+pub fn Front.paint(mut f: Front) needs { harness.os.Files } {
     if f.picker is .None { f.suggest() }
     if !f.dirty { return }
     f.dirty = false

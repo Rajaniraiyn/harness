@@ -8,7 +8,7 @@ conversations. The logic is pure and is told what happens; the system is behind 
   ├ ui       keys → what is asked; what is told → bytes for a terminal or a pipe      pure
   ├ hub      sessions, tools, commands, the protocol between hub and front ends       pure
   │  └ llm   the conversation, the agent loop, each provider's API                    pure
-  ├ os       the contract: Events · Http · Programs · Link · Console, `Machine`       pure
+  ├ os       the contract: Events · Http · Socket · Programs · Link · Console · Files  pure
   └ windows  its layers for Windows. Another system: another package beside it
 ```
 
@@ -23,23 +23,23 @@ conversations. The logic is pure and is told what happens; the system is behind 
 - **A system's package has all of it and nothing else**: FFI is allowed there only, by name;
   `@target` marks its foreign calls. Neither `llm`, `hub` nor `ui` may name a system, assume `/` or
   a drive letter, or look for a shell or a home: they are told.
-- **A part is written per system only if Blood's `std` has none that is as good.** Files, the clock,
-  arguments and the environment are `std`'s on every system.
-
+- **A part is written per system only if Blood's `std` has none that is as good**, in size and in
+  speed. The clock, arguments and the environment are `std`'s. Files are ours on Windows: `std`'s
+  are 79 KB of the program there, ours a few; `Files.Std` puts the same service on `std`.
 
 ## Layers and effects
 
 - **Pure means the compiler says so.** `llm`, `hub` and `ui` get no capabilities in their
   `package.blood`, and their functions say in `needs` what little they use. They take events and
   the time as arguments, and return what is to be done as values (`Do`).
-- **A seam is a service** (`os/services.blood`). The loop `needs { Events, Http, Programs, Link, Console }`
-  and never names an implementation. `main` alone picks the layers. Files and the clock are
-  Blood's own services, `std.sys.Fs` and `std.sys.Clock`, whose layers in memory are for tests.
+- **A seam is a service** (`os/services.blood`). The loop `needs { Events, Http, Socket, Programs, Link, Console, Files }`
+  and never names an implementation. `main` alone picks the layers. Tests put `Files.Std` on
+  Blood's file system in memory, and have a clock of their own.
 - **A layer can wrap another**: a log, a recording or a limit is `layer Http.Log: Http needs { Http }`,
   and nothing else changes.
 - **One loop, one place to wait.** `Events.next` is the only call that waits, on the queue the
   system has for that (Windows: a completion port, to which HTTP, pipes and jobs report by
-  themselves). The loop owns all state: no locks, no channels, no thread per source. Idle, nothing
+  themselves). No file stays open, either. The loop owns all state: no locks, no channels, no thread per source. Idle, nothing
   wakes. Blood's own channels, mutexes and flags would bring its task scheduler along: 100 KB.
 
 ## What is open and what is closed

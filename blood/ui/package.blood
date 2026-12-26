@@ -3,6 +3,7 @@ Package {
     name: "harness.ui"
     src: "."
     caps: []
+    test_caps: [.Fs]
     test_deps: [Dep { name: "vt", source: .Blood }]
-    deps: [Dep { name: "harness.hub" }, Dep { name: "harness.llm" }]
+    deps: [Dep { name: "harness.hub" }, Dep { name: "harness.llm" }, Dep { name: "harness.os" }]
 }

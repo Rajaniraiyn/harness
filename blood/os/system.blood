@@ -12,6 +12,8 @@ pub struct Machine {
     /// For what is kept (none: there is no home), and for long outputs. They need not be there yet.
     pub state: Option<str>
     pub scratch: str
+    /// Where the program was started.
+    pub cwd: str
     /// `NAME=value`.
     pub env: Vec<str>
 }

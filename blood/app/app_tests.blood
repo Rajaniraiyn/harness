@@ -59,10 +59,10 @@ test "a question on a pipe gets its answer, and the program ends" {
     let desk = std.sync.Shared.new_mutex(Desk {})
     let status: u8 = provide {
         harness.os.Events.Script(desk.share()), harness.os.Http.Script(desk.share(), REPLY.clone()), harness.os.Socket.None, harness.os.Programs.None, harness.os.Link.None
-        harness.os.Console.Told(desk.share()), std.sys.Fs.Empty, std.sys.Clock.Live
+        harness.os.Console.Told(desk.share()), std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Live
     } {
         let open = harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }
-        let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "/tmp", env: [] }
+        let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "/tmp", cwd: "/work", env: [] }
         let way = harness.loop.Way.new(.None, move machine, std.sys.Clock.now())
         harness.loop.answer(mut way, open, "2+2?")
     }

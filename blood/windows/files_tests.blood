@@ -1,0 +1,92 @@
+namespace harness.windows
+
+priv fn note(what: str, r: Result<(), harness.os.Trouble>) -> str { match r { .Ok(_) => "$what: ok", .Err(t) => "$what: ${t.why.says()}" } }
+
+/// All that can be done with files in `dir`, and what came of it.
+priv fn story(dir: str) -> Vec<str> needs { harness.os.Files, std.sys.Clock } {
+    let out: Vec<str> = []
+    let long = "$dir/${"a folder with a long name, é/".repeat(12)}"
+    let file = "$dir/deep/er/one.txt"
+    out.push(note("read none", try read_all(file, mut out)))
+    out.push(note("remove none", try harness.os.Files.remove(file)))
+    out.push(note("add to none", try harness.os.Files.append(file, 3, "x")))
+    out.push(note("new", try harness.os.Files.append(file, 0, "one\n")))
+    out.push(note("add", try harness.os.Files.append(file, 4, "two\n")))
+    out.push(note("add in the wrong place", try harness.os.Files.append(file, 4, "no")))
+    out.push(note("new, but it is there", try harness.os.Files.append(file, 0, "no")))
+    out.push(note("read", try read_all(file, mut out)))
+    out.push(note("replace", try harness.os.Files.replace(file, "three, é\n")))
+    out.push(note("read", try read_all(file, mut out)))
+    out.push(note("replace by nothing", try harness.os.Files.replace(file, "")))
+    out.push(note("read", try read_all(file, mut out)))
+    out.push(note("new and empty", try harness.os.Files.append("$dir/empty", 0, "")))
+    out.push(note("add to it", try harness.os.Files.append("$dir/empty", 0, "x")))
+    out.push(note("replace what is not there", try harness.os.Files.replace("$dir/new é", "n")))
+    out.push(note("a long name", try harness.os.Files.append("${long}f.txt", 0, "long")))
+    out.push(note("read it", try read_all("${long}f.txt", mut out)))
+    out.push(note("replace it", try harness.os.Files.replace("${long}f.txt", "longer")))
+    out.push(note("list none", try { let _ = harness.os.Files.list("$dir/none")? }))
+    for d in [dir.clone(), "$dir/deep/er", long[..long.len() - 1].clone()] {
+        let all = harness.os.Files.list(d) ?? []
+        all.sort_by({ a, b => a.name.cmp(b.name) })
+        for e in all { out.push("${e.name} ${e.is_dir} ${if e.is_dir { 0 } else { e.len }}") }
+    }
+    if (try harness.os.Files.look(dir)) is .Ok(e) { out.push("${e.is_dir} ${e.name}") }
+    if (try harness.os.Files.look("$dir/empty")) is .Ok(e) {
+        let wall = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        out.push("${e.len}, now: ${wall - e.changed / 1_000_000_000 < 60}")
+    }
+    let part = std.bytes.Bytes.new()
+    part.push_str("<")
+    out.push(note("a part", try harness.os.Files.read("$dir/deep/er/../../empty", 0, 1, mut part)))
+    out.push(note("behind the end", try harness.os.Files.read("$dir/empty", 5, 10, mut part)))
+    out.push(part.to_str() ?? "?")
+    out.push(note("remove", try harness.os.Files.remove("$dir/empty")))
+    out.push(note("remove again", try harness.os.Files.remove("$dir/empty")))
+    out
+}
+
+priv fn read_all(file: str, mut out: Vec<str>) needs { harness.os.Files } fails { harness.os.Trouble } {
+    let all = std.bytes.Bytes.new()
+    harness.os.Files.read(file, 0, 1 << 20, mut all)?
+    out.push(all.to_str() ?? "?")
+}
+
+test "files here are what they are for std" {
+    provide { std.sys.Host, std.sys.FsSys, Kernel } {
+        let dir = "${std.sys.Env.var("TEMP") ?? "."}\\harness-files-${Kernel.this_id()}"
+        std.sys.Fs.make_dir_all("$dir/a")?
+        std.sys.Fs.make_dir_all("$dir/b")?
+        let ours = provide { harness.os.Files.Windows } { story("$dir/a") }
+        let theirs = provide { harness.os.Files.Std } { story("$dir/b") }
+        let same = ours == theirs
+        for i in 0..std.num.max(ours.len(), theirs.len()) {
+            let (a, b) = (if i < ours.len() { ours[i].clone() } else { "-" }, if i < theirs.len() { theirs[i].clone() } else { "-" })
+            if a != b { std.sys.Stdio.eprintln("ours: $a | theirs: $b") }
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert same
+    }
+}
+
+test "a file that another holds, and a link" {
+    provide { std.sys.Host, std.sys.FsSys, Kernel, harness.os.Files.Windows } {
+        let dir = "${std.sys.Env.var("TEMP") ?? "."}\\harness-held-${Kernel.this_id()}"
+        harness.os.Files.append("$dir\\f", 0, "one")?
+        // Shared with nobody.
+        let h = Kernel.open(wide("$dir\\f"), 0x8000_0000, 0, 0, 3, 0, 0)
+        assert (try harness.os.Files.append("$dir\\f", 3, "x")) is .Err(t) && t.why is .Busy
+        assert (try harness.os.Files.replace("$dir\\f", "x")) is .Err(_)
+        let _ = Kernel.close(h)
+        let left = harness.os.Files.list(dir)?
+        assert left.len() == 1 && left[0].len == 3
+        // (Not everybody may make one.)
+        if (try std.sys.Fs.symlink("$dir\\f", "$dir\\link")) is .Ok(_) {
+            harness.os.Files.replace("$dir\\link", "through it")?
+            let all = std.bytes.Bytes.new()
+            harness.os.Files.read("$dir\\f", 0, 100, mut all)?
+            assert all.to_str()? == "through it"
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

@@ -1,0 +1,184 @@
+/// Files on Windows. (`std.sys.Fs` does the same and more, in 79 KB of the program and 1 MB of
+/// memory for its paths.)
+namespace harness.windows
+
+pub layer harness.os.Files.Windows: harness.os.Files needs { Kernel } {
+    fn look(path: str) -> harness.os.Entry fails { harness.os.Trouble } {
+        // (To read what it is, a folder too.)
+        let h = open(path, 0x80, 3, 0x0200_0000)?
+        let info = [0u32; 13]
+        let ok = Kernel.about(h, mut info) != 0
+        let code = Kernel.last_error()
+        let _ = Kernel.close(h)
+        if !ok { fail trouble(code) }
+        entry("", info[0], info[5], info[6], info[8], info[9])
+    }
+
+    fn list(dir: str) -> Vec<harness.os.Entry> fails { harness.os.Trouble } {
+        let out: Vec<harness.os.Entry> = []
+        let found = [0u32; 148]
+        let h = Kernel.first(whole("$dir\\*"), mut found)
+        if h == NONE { fail trouble(Kernel.last_error()) }
+        loop {
+            let name = name_of(found)
+            if name != "." && name != ".." { out.push(entry(name, found[0], found[5], found[6], found[7], found[8])) }
+            if Kernel.next(h, mut found) == 0 { break }
+        }
+        let _ = Kernel.no_more(h)
+        out
+    }
+
+    fn read(path: str, at: u64, most: u64, mut into: std.bytes.Bytes) fails { harness.os.Trouble } {
+        let h = open(path, 0x8000_0000, 3, 0)?
+        let left = std.num.min(most, length(h).saturating_sub(at))
+        let _ = Kernel.seek(h, at, 0, 0)
+        let ok = true
+        while left > 0 && ok {
+            let size = std.num.min(left, MOST)
+            let some = Vec.filled<u8>(size, 0)
+            let n = [0u32]
+            ok = Kernel.read_now(h, mut some, size.to_u32(), mut n, 0) != 0
+            // (It has become shorter.)
+            if n[0] == 0 { break }
+            some.truncate(n[0].to_u64())
+            left -= n[0].to_u64()
+            if into.is_empty() { into = std.bytes.Bytes.from_vec(move some) } else { into.push_bytes(some) }
+        }
+        close(h, ok)?
+    }
+
+    fn append(path: str, at: u64, bytes: [u8]) fails { harness.os.Trouble } {
+        if at == 0 { folders(harness.windows.above(path))? }
+        // To add to it, and to see how long it is.
+        let h = open(path, 0x84, if at == 0 { 4 } else { 3 }, 0)?
+        if length(h) != at {
+            let _ = Kernel.close(h)
+            fail harness.os.Trouble { why: .Grown }
+        }
+        close(h, write_all(h, bytes))?
+    }
+
+    fn replace(path: str, bytes: [u8]) fails { harness.os.Trouble } {
+        let real = real(path)
+        // (Whoever does the same at this moment is another process.)
+        let beside = "$real.${Kernel.this_id()}.tmp"
+        let h = open(beside, 0x4000_0000, 2, 0)?
+        let ok = write_all(h, bytes) && Kernel.flush(h) != 0
+        try {
+            close(h, ok)?
+            // The first keeps who may read it, the second also makes a new one.
+            if Kernel.replace(whole(real), whole(beside), 0, 2, 0, 0) == 0 && Kernel.rename(whole(beside), whole(real), 9) == 0 { fail trouble(Kernel.last_error()) }
+        } catch { harness.os.Trouble { why } => {
+            let _ = Kernel.delete(whole(beside))
+            fail harness.os.Trouble { why }
+        } }
+    }
+
+    fn remove(path: str) fails { harness.os.Trouble } { if Kernel.delete(whole(path)) == 0 { fail trouble(Kernel.last_error()) } }
+}
+
+/// Bytes read or written at once.
+const MOST: u64 = 16 << 20
+
+/// The current folder.
+pub fn here() -> str needs { Kernel } {
+    let to = Vec.filled<u16>(32_768, 0)
+    let n = Kernel.current(32_768, mut to)
+    std.utf16.utf16_to_utf8_lossy(to.view_of()[..n.to_u64()])
+}
+
+/// A name as Windows takes it, however long it is.
+priv fn whole(path: str) -> Vec<u16> needs { Kernel } {
+    if path.len() < 240 { return wide(path) }
+    let to = Vec.filled<u16>(32_768, 0)
+    let n = Kernel.whole(wide(path), 32_768, mut to, 0).to_u64()
+    if n == 0 || n >= 32_768 { return wide(path) }
+    let full = std.utf16.utf16_to_utf8_lossy(to.view_of()[..n])
+    wide(if full.starts_with("\\\\?\\") { full } else if full.starts_with("\\\\") { "\\\\?\\UNC${full[1..]}" } else { "\\\\?\\$full" })
+}
+
+/// Shared with all, or it would be in the way of others.
+priv fn open(path: str, access: u32, how: u32, flags: u32) -> u64 needs { Kernel } fails { harness.os.Trouble } {
+    let h = Kernel.open(whole(path), access, 7, 0, how, flags, 0)
+    if h == NONE { fail trouble(Kernel.last_error()) }
+    h
+}
+
+/// `ok`: whether all went well with it.
+priv fn close(h: u64, ok: bool) needs { Kernel } fails { harness.os.Trouble } {
+    let code = Kernel.last_error()
+    let _ = Kernel.close(h)
+    if !ok { fail trouble(code) }
+}
+
+priv fn length(h: u64) -> u64 needs { Kernel } {
+    let n = [0u64]
+    let _ = Kernel.length(h, mut n)
+    n[0]
+}
+
+priv fn write_all(h: u64, bytes: [u8]) -> bool needs { Kernel } {
+    let at = 0u64
+    while at < bytes.len() {
+        let some = bytes[at..at + std.num.min(bytes.len() - at, MOST)]
+        let n = [0u32]
+        if Kernel.write_now(h, some, some.len().to_u32(), mut n, 0) == 0 || n[0] == 0 { return false }
+        at += n[0].to_u64()
+    }
+    true
+}
+
+/// Where a link ends.
+priv fn real(path: str) -> str needs { Kernel } {
+    let h = open(path, 0x80, 3, 0x0200_0000) ?? return path.clone()
+    let to = Vec.filled<u16>(32_768, 0)
+    let n = Kernel.final_name(h, mut to, 32_768, 0).to_u64()
+    let _ = Kernel.close(h)
+    if n == 0 || n >= 32_768 { path.clone() } else { std.utf16.utf16_to_utf8_lossy(to.view_of()[..n]) }
+}
+
+/// The folder it is in.
+priv fn above(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '\\' && path.byte(i - 1) != '/' { i -= 1 }
+    path[..i.saturating_sub(1)].clone()
+}
+
+/// Makes the folder, and those it is in.
+priv fn folders(dir: str) needs { Kernel } fails { harness.os.Trouble } {
+    if dir.is_empty() || Kernel.folder(whole(dir), 0) != 0 { return }
+    let code = Kernel.last_error()
+    // It is there. (A drive says that it may not be made.)
+    if code == 183 || code == 5 { return }
+    let up = above(dir)
+    if code != 3 || up.len() >= dir.len() { fail trouble(code) }
+    folders(up)?
+    if Kernel.folder(whole(dir), 0) == 0 && Kernel.last_error() != 183 { fail trouble(Kernel.last_error()) }
+}
+
+priv fn name_of(found: [u32]) -> str {
+    let name: Vec<u16> = []
+    for x in found[11..] {
+        for c in [(x & 0xFFFF).to_u16(), (x >> 16).to_u16()] {
+            if c == 0 { return std.utf16.utf16_to_utf8_lossy(name) }
+            name.push(c)
+        }
+    }
+    std.utf16.utf16_to_utf8_lossy(name)
+}
+
+/// Windows counts tenths of microseconds since 1601.
+priv fn entry(name: str, attributes: u32, low: u32, high: u32, len_high: u32, len_low: u32) -> harness.os.Entry {
+    let changed = (high.to_u64() << 32 | low.to_u64()).saturating_sub(116_444_736_000_000_000) * 100
+    harness.os.Entry { name: name.clone(), is_dir: attributes & 0x10 != 0, len: len_high.to_u64() << 32 | len_low.to_u64(), changed }
+}
+
+priv fn trouble(code: u32) -> harness.os.Trouble {
+    harness.os.Trouble { why: match code {
+        // No file, no path, no drive, no such name, no folder.
+        2 | 3 | 15 | 123 | 267 => .Missing,
+        5 | 19 => .Denied,
+        32 | 33 => .Busy,
+        _ => .Other(code),
+    } }
+}

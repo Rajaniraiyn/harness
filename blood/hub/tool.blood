@@ -90,7 +90,7 @@ pub fn system(system: str, cwd: str, guide: str) -> str {
 
 /// The nearest instructions there are, up to the top of the repository; "": none. (The model reads
 /// them itself, if it comes to work.)
-pub fn guide(cwd: str) -> str needs { std.sys.Fs } {
+pub fn guide(cwd: str) -> str needs { harness.os.Files } {
     let dir = cwd.clone()
     let found = ""
     loop {
@@ -99,7 +99,7 @@ pub fn guide(cwd: str) -> str needs { std.sys.Fs } {
             if found.is_empty() && is_file(path) { found = path }
         }
         // In no repository, only here.
-        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return found }
+        if (try harness.os.Files.look(std.path.join(dir, ".git"))) is .Ok(_) { return found }
         let up = std.path.parent(dir) ?? break
         if up == dir { break }
         dir = up
@@ -107,7 +107,7 @@ pub fn guide(cwd: str) -> str needs { std.sys.Fs } {
     if (std.path.parent(found) ?? "") == cwd { found } else { "" }
 }
 
-priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    let s = std.sys.Fs.stat(path) ?? return false
-    !(s.kind is .Dir)
+priv fn is_file(path: str) -> bool needs { harness.os.Files } {
+    let e = harness.os.Files.look(path) ?? return false
+    !e.is_dir
 }

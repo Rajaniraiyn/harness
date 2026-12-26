@@ -26,7 +26,7 @@ pub struct Change {
 pub struct Refused { pub why: str }
 
 /// Makes the changes. What the model hears of it, and what the user sees.
-pub fn edit(path: str, changes: [Change]) -> (str, str) needs { std.sys.Fs } fails { Refused } {
+pub fn edit(path: str, changes: [Change]) -> (str, str) needs { harness.os.Files } fails { Refused } {
     let creates = changes.len() == 1 && changes[0].old.is_empty()
     let there = open(path, creates)?
     let text = there ?? ""
@@ -34,28 +34,26 @@ pub fn edit(path: str, changes: [Change]) -> (str, str) needs { std.sys.Fs } fai
     let found = find(flat, changes)?
     let out = made(text, found)
     try {
-        if there is .Some(_) { std.sys.Fs.write(std.sys.Fs.resolve(path)?, out)? } else {
-            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
-            let f = std.sys.Fs.open(path, .CreateNew)?
-            defer std.sys.Fs.close_quiet(move f)
-            std.sys.Fs.write_all(f, out)?
-        }
-    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "could not write it: ${kind.message()}" } };
+        if there is .Some(_) { harness.os.Files.replace(path, out)? } else { harness.os.Files.append(path, 0, out)? }
+    } catch { harness.os.Trouble { why } => fail Refused { why: "could not write it: ${why.says()}" } };
     (if there is .None { "created" } else if found.len() == 1 { "done" } else { "done in ${found.len()} places" }, diff(flat, found))
 }
 
 /// What is in it; `.None`: it is to be created.
-priv fn open(path: str, creates: bool) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+priv fn open(path: str, creates: bool) -> Option<str> needs { harness.os.Files } fails { Refused } {
     let why = ""
     try {
-        let real = std.sys.Fs.resolve(path)?
-        let s = std.sys.Fs.stat(real)?
-        why = if !(s.kind is .File) { "it is no file" } else if s.len > LARGE { "it is too large, so use the shell" } else { return .Some(std.sys.Fs.read_text(real)?) }
+        let s = harness.os.Files.look(path)?
+        let all = std.bytes.Bytes.new()
+        why = if s.is_dir { "it is no file" } else if s.len > LARGE { "it is too large, so use the shell" } else { 
+            harness.os.Files.read(path, 0, s.len, mut all)?
+            return .Some(std.text.from_utf8(all.into_vec())?)
+         }
     } catch {
         std.Malformed { .. } => why = "it is not UTF-8: change it with the shell",
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound && creates { return .None }
-            why = if kind is .NotFound { "there is no such file: $path" } else { "could not open it to change it: ${kind.message()}" }
+        harness.os.Trouble { why: t } => {
+            if t is .Missing && creates { return .None }
+            why = if t is .Missing { "there is no such file: $path" } else { "could not open it to change it: ${t.says()}" }
         }
     }
     fail Refused { why }

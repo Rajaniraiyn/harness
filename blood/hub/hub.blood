@@ -9,7 +9,7 @@ namespace harness.hub
 const MS: u64 = 1_000_000
 const SECOND: u64 = 1000 * MS
 /// What saves sessions, and knows the time of day.
-pub bundle Disk = { std.sys.Fs, std.sys.Clock }
+pub bundle Disk = { harness.os.Files, std.sys.Clock }
 
 /// How long a hub stays when nobody is connected and nothing runs.
 const IDLE: u64 = 10 * SECOND

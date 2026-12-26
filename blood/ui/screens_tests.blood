@@ -28,7 +28,7 @@ println!("{n}");
 That is all."#
 
 /// The front end of a session with `model`, and nothing on the screen yet.
-priv fn at_desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
+priv fn at_desk(cols: u64, rows: u64) -> Desk needs { harness.os.Files } {
     let d = desk(cols, rows)
     d.f = Front.new(harness.paint.Caps {}, harness.paint.Size { cols, rows }, "/none", harness.edit.History.new())
     d.term = vt.Terminal.new(rows, cols)
@@ -41,7 +41,7 @@ priv fn at_desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
 }
 
 /// A reply, a word at a time.
-fn Desk.words(mut d: Desk, text: str) needs { std.sys.Fs } {
+fn Desk.words(mut d: Desk, text: str) needs { harness.os.Files } {
     let from: u64 = 0
     for i in 0..text.len() {
         if text.byte(i) == ' ' || i + 1 == text.len() {
@@ -51,12 +51,12 @@ fn Desk.words(mut d: Desk, text: str) needs { std.sys.Fs } {
     }
 }
 
-fn Desk.say(mut d: Desk, text: str) needs { std.sys.Fs } {
+fn Desk.say(mut d: Desk, text: str) needs { harness.os.Files } {
     d.keys("$text\r")
     d.event(.Said { by: 1, text: text.clone() })
 }
 
-fn Desk.call(mut d: Desk, nth: u64, title: str, output: str) needs { std.sys.Fs } {
+fn Desk.call(mut d: Desk, nth: u64, title: str, output: str) needs { harness.os.Files } {
     d.event(.Calling("say"))
     d.event(.Started { nth, title: title.clone() })
     if !output.is_empty() { d.event(.Output { nth, text: output.clone() }) }
@@ -74,7 +74,7 @@ priv fn is_screen(d: Desk, want: str) -> bool {
 const DIFF: str = "@@ -12,4 +12,5 @@ fn paint\n     let rows = 3;\n-    let old = rows;\n+    let new = rows + 1;\n+    check(new);\n }\n"
 
 /// Up to the end of the build.
-priv fn build(mut d: Desk) needs { std.sys.Fs } {
+priv fn build(mut d: Desk) needs { harness.os.Files } {
     d.say("rename it")
     d.words("I will change `paint` and build it.")
     d.call(0, "edit src/lib.rs", DIFF)
@@ -83,7 +83,7 @@ priv fn build(mut d: Desk) needs { std.sys.Fs } {
 }
 
 test "a reply in Markdown, 80 columns" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(80, 44)
         d.say("what does it do?")
         d.words(MARKDOWN)
@@ -121,7 +121,7 @@ That is all.
 }
 
 test "a turn with tools: a diff, a build, a failure" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(80, 44)
         build(mut d)
         d.event(.Finished { nth: 1, error: "" })
@@ -166,7 +166,7 @@ It does not build: `nwe` is a typo.
 }
 
 test "the same while the build runs and a message waits, 40 columns" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(40, 18)
         build(mut d)
         d.keys("and tell me what is slow in it\r")
@@ -192,7 +192,7 @@ $ cargo build
 }
 
 test "requests that fail, and a turn that is stopped" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(80, 24)
         d.say("hi")
         d.event(.Retrying { wait: 500, error: "HTTP 529: overloaded" })
@@ -221,7 +221,7 @@ unknown command /nope (try /help)
 }
 
 test "a question" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(80, 12)
         d.keys("/model\r")
         d.tell([.Offers { models: [harness.proto.Offer { id: "anthropic/claude-a", name: "Claude A" }, harness.proto.Offer { id: "openai/gpt-a", name: "" }], errors: [] }])
@@ -235,7 +235,7 @@ model: cl
 }
 
 test "commands" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(80, 14)
         d.keys("/re")
         assert is_screen(d, r#"harness · anthropic/claude-opus-5-6
@@ -246,7 +246,7 @@ test "commands" {
 }
 
 test "a very small terminal" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = at_desk(24, 5)
         d.say("hi")
         d.words("One line that is longer than it.")

@@ -22,9 +22,9 @@ pub fn Output.new() -> Output { Output {} }
 
 /// It wrote this; `path`: for a file, if it gets that long. What of it can be shown now: whole
 /// characters.
-pub fn Output.push(mut o: Output, bytes: [u8], path: str) -> str needs { std.sys.Fs } {
+pub fn Output.push(mut o: Output, bytes: [u8], path: str) -> str needs { harness.os.Files } {
     if o.file.is_empty() && o.cut == 0 && o.len() + bytes.len() > 2 * KEEP { o.save(path) }
-    if !o.file.is_empty() && !append(o.file, bytes, .Append) { o.file = "" }
+    if !o.file.is_empty() && (try harness.os.Files.append(o.file, o.len(), bytes)) is .Err(_) { o.file = "" }
     let first = std.num.min(KEEP.saturating_sub(o.head.len()), bytes.len())
     o.head.push_bytes(bytes[..first])
     o.tail.push_bytes(bytes[first..])
@@ -47,20 +47,13 @@ priv fn Output.cut_to_end(mut o: Output) {
 }
 
 /// From now on all of it is in the file `path`.
-pub fn Output.save(mut o: Output, path: str) needs { std.sys.Fs } {
+pub fn Output.save(mut o: Output, path: str) needs { harness.os.Files } {
     if !o.file.is_empty() || o.cut > 0 || path.is_empty() { return }
-    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")
-    if append(path, o.head, .CreateNew) && append(path, o.tail, .Append) { o.file = path.clone() }
-}
-
-/// Whether that worked.
-priv fn append(path: str, bytes: [u8], how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
     try {
-        let f = std.sys.Fs.open(path, how)?
-        defer std.sys.Fs.close_quiet(move f)
-        std.sys.Fs.write_all(f, bytes)?
-        true
-    } catch { std.sys.IoError { .. } => false }
+        harness.os.Files.append(path, 0, o.head)?
+        harness.os.Files.append(path, o.head.len(), o.tail)?
+        o.file = path.clone()
+    } catch { harness.os.Trouble { .. } => {} }
 }
 
 /// How many bytes at the end begin a character and do not end it.

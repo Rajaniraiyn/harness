@@ -43,6 +43,20 @@ pub shareable extern service Kernel {
     fn file_info(h: u64, class: u32, @ptr mut to: [u16], size: u32) -> i32 = "GetFileInformationByHandleEx";
     fn link(@ptr name: [u16], @ptr file: [u16], attributes: u64) -> i32 = "CreateHardLinkW";
     fn delete(@ptr name: [u16]) -> i32 = "DeleteFileW";
+    fn read_now(h: u64, @ptr mut to: [u8], size: u32, @ptr mut count: [u32], at: u64) -> i32 = "ReadFile";
+    fn seek(h: u64, at: u64, now: u64, from: u32) -> i32 = "SetFilePointerEx";
+    fn length(h: u64, @ptr mut len: [u64]) -> i32 = "GetFileSizeEx";
+    fn flush(h: u64) -> i32 = "FlushFileBuffers";
+    fn about(h: u64, @ptr mut to: [u32]) -> i32 = "GetFileInformationByHandle";
+    fn final_name(h: u64, @ptr mut to: [u16], size: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn first(@ptr pattern: [u16], @ptr mut found: [u32]) -> u64 = "FindFirstFileW";
+    fn next(h: u64, @ptr mut found: [u32]) -> i32 = "FindNextFileW";
+    fn no_more(h: u64) -> i32 = "FindClose";
+    fn folder(@ptr name: [u16], attributes: u64) -> i32 = "CreateDirectoryW";
+    fn replace(@ptr old: [u16], @ptr new: [u16], backup: u64, flags: u32, a: u64, b: u64) -> i32 = "ReplaceFileW";
+    fn rename(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn whole(@ptr name: [u16], size: u32, @ptr mut to: [u16], part: u64) -> u32 = "GetFullPathNameW";
+    fn current(size: u32, @ptr mut to: [u16]) -> u32 = "GetCurrentDirectoryW";
 
     fn token(process: i64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
     fn token_info(token: u64, class: u32, @ptr mut to: [u8], size: u32, @ptr mut used: [u32]) -> i32 = "GetTokenInformation";

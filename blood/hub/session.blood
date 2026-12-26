@@ -335,7 +335,7 @@ fn Session.halt(mut s: Session, mut io: Io) {
 /// Stops what runs in the background, too.
 fn Session.stop_all(mut s: Session, mut io: Io) needs { Disk } {
     for r in std.mem.take(mut s.runs) { io.todo.push(.Kill(r.id)) }
-    for f in std.mem.take(mut s.files) { let _ = try std.sys.Fs.remove(f) }
+    for f in std.mem.take(mut s.files) { let _ = try harness.os.Files.remove(f) }
 }
 
 /// Nothing of it is needed any more.

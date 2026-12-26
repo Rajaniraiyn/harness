@@ -51,7 +51,7 @@ priv fn Parts.close(move p: Parts) needs { harness.net.Calls } {
 
 priv fn with<R>(f: |mut Parts| -> R from { f }) -> R needs { System } { std.hot.with_box_mut<Parts, R>(System.at(), f) }
 
-pub bundle Windows = { Events.Windows, Http.Windows, Programs.Windows, Link.Windows }
+pub bundle Windows = { Files.Windows, Events.Windows, Http.Windows, Programs.Windows, Link.Windows }
 
 pub layer Events.Windows: Events needs { System, harness.net.Calls, std.sys.Clock } {
     fn next(until: u64) -> Option<Event> { with { mut p => p.next(until) } }
