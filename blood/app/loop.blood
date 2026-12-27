@@ -70,7 +70,7 @@ priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<
 
 priv fn Way.tick(mut w: Way, now: u64) needs { harness.hub.Disk } { if w.far is .None && now >= w.own.hub.deadline() { w.own.hub.tick(now) } }
 
-priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.hub.deadline() } else { harness.hub.NEVER } }
+priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.hub.deadline() } else { harness.os.NEVER } }
 
 /// Everything asked for is on its way.
 priv fn Way.is_said(w: Way) -> bool { w.asks.is_empty() && !w.sending }

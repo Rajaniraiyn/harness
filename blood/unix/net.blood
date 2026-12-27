@@ -13,7 +13,7 @@ pub linear struct Net {
 
 linear struct Transfer {
     id: u64
-    life: harness.http.Life = .Asking
+    life: harness.os.http.Life = .Asking
     easy: Option<harness.unix.curl.Easy> = .None
     /// curl's name for it.
     handle: u64 = 0
@@ -33,7 +33,7 @@ linear struct Transfer {
     out: Vec<std.bytes.Bytes> = []
 }
 
-const SILENCE: u64 = harness.http.SILENCE_MS.to_u64() * 1_000_000
+const SILENCE: u64 = harness.os.http.SILENCE_MS.to_u64() * 1_000_000
 /// What a socket's message is read into at a time.
 const BLOCK: u64 = 16_384
 
@@ -62,7 +62,7 @@ priv fn shut(move easy: Option<harness.unix.curl.Easy>, curl: Option<harness.uni
 
 /// Starts it: `Piece`s, each after the last was `seen`, then one `Ended`.
 pub fn Net.send(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
-    let packed = harness.http.pack(request)
+    let packed = harness.os.http.pack(request)
     n.transfers.push_linear(Transfer { id, request: move request, packed })
     n.ask(n.transfers.len() - 1)
 }
@@ -75,11 +75,9 @@ pub fn Net.open(mut n: Net, id: u64, move request: harness.llm.Request) needs { 
     n.ask(n.transfers.len() - 1)
 }
 
-pub fn Net.say(mut n: Net, id: u64, text: [u8]) {
+pub fn Net.say(mut n: Net, id: u64, move text: std.bytes.Bytes) {
     let .Some(i) = n.find(id) else { return }
-    let copy = std.bytes.Bytes.new()
-    copy.push_bytes(text)
-    n.transfers[i].out.push(move copy)
+    n.transfers[i].out.push(move text)
     n.eager = true
 }
 
@@ -213,7 +211,7 @@ priv fn Net.goes_on(mut n: Net, i: u64, mut out: Vec<harness.os.Event>) -> bool 
         .Reading | .Refused => {
             if is_there {
                 if n.transfers[i].take(l) { n.eager = true }
-                let is_too_long = n.transfers[i].life is .Refused && n.transfers[i].body.len() > harness.http.MOST_REFUSAL
+                let is_too_long = n.transfers[i].life is .Refused && n.transfers[i].body.len() > harness.os.http.MOST_REFUSAL
                 return n.hears(i, if is_too_long { .End } else { .Piece }, 0, mut out)
             }
             let .Some(code) = over else { return n.is_silent(i, mut out) }
@@ -230,7 +228,7 @@ priv fn Net.is_silent(mut n: Net, i: u64, mut out: Vec<harness.os.Event>) -> boo
 }
 
 /// Does what follows for transfer `i`; `code` is curl's if it broke. `false`: that is all for now.
-priv fn Net.hears(mut n: Net, i: u64, heard: harness.http.Heard, code: i32, mut out: Vec<harness.os.Event>) -> bool needs { Calls } {
+priv fn Net.hears(mut n: Net, i: u64, heard: harness.os.http.Heard, code: i32, mut out: Vec<harness.os.Event>) -> bool needs { Calls } {
     let id = n.transfers[i].id
     match n.transfers[i].life.hears(heard) {
         .Nothing | .Receive => return false
@@ -260,7 +258,7 @@ priv fn Net.hears(mut n: Net, i: u64, heard: harness.http.Heard, code: i32, mut 
 priv fn Net.forget(mut n: Net, i: u64) needs { Calls } { if n.transfers.try_remove(i) is .Some(t) { t.free(n.curl) } }
 
 /// What the head says; a socket is one from here on.
-priv fn Transfer.head(mut t: Transfer, l: harness.unix.curl.Library) -> harness.http.Heard needs { Calls } {
+priv fn Transfer.head(mut t: Transfer, l: harness.unix.curl.Library) -> harness.os.http.Heard needs { Calls } {
     let (status, fd) = if t.easy is .Some(e) { (e.ask(l, harness.unix.curl.RESPONSE_CODE), e.ask(l, harness.unix.curl.ACTIVESOCKET)) } else { (0u64, 0u64) }
     t.status = status
     // Nobody answered.
@@ -270,7 +268,7 @@ priv fn Transfer.head(mut t: Transfer, l: harness.unix.curl.Library) -> harness.
         t.fd = fd.to_i32()
         return .Good
     }
-    let heard = harness.http.Heard.head(status, t.packed is .Some(_))
+    let heard = harness.os.http.Heard.head(status, t.packed is .Some(_))
     if heard is .Unreadable { return heard }
     // It got through, whole: it is not needed any more.
     t.packed = .None
@@ -298,7 +296,7 @@ priv fn Transfer.flush(mut t: Transfer, l: harness.unix.curl.Library) -> i32 nee
 }
 
 /// What came next, and curl's code if it broke. None: nothing for now.
-priv fn Transfer.hear(mut t: Transfer, l: harness.unix.curl.Library) -> Option<(harness.http.Heard, i32)> needs { Calls } {
+priv fn Transfer.hear(mut t: Transfer, l: harness.unix.curl.Library) -> Option<(harness.os.http.Heard, i32)> needs { Calls } {
     let .Some(e) = t.easy else { return .None }
     let had = t.body.len()
     t.body.resize(had + BLOCK, 0)
@@ -314,7 +312,7 @@ priv fn Transfer.hear(mut t: Transfer, l: harness.unix.curl.Library) -> Option<(
         t.body.truncate(had)
         return .Some((.Part, 0))
     }
-    if t.body.len() > harness.http.MOST_MESSAGE { return .Some((.Broken, 0)) }
+    if t.body.len() > harness.os.http.MOST_MESSAGE { return .Some((.Broken, 0)) }
     .Some((if frame.left > 0 || (frame.flags & harness.unix.curl.CONT) != 0 { .Part } else { .Piece }, 0))
 }
 
@@ -322,7 +320,7 @@ priv fn Transfer.hear(mut t: Transfer, l: harness.unix.curl.Library) -> Option<(
 const TIMED_OUT: i32 = 28
 
 /// What curl's code means.
-priv fn failure(code: i32) -> harness.http.Failure {
+priv fn failure(code: i32) -> harness.os.http.Failure {
     match code {
         3 => .BadUrl
         5 | 6 => .NoName

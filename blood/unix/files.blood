@@ -36,7 +36,7 @@ pub layer harness.os.Files.Unix(own: Option<str>): harness.os.Files needs { harn
         let is_same = true
         try {
             let is_own = is_in(path, own)
-            if at == 0 { harness.unix.make_folders(above(path), if is_own { 0o700 } else { 0o777 }) }
+            if at == 0 { harness.unix.make_folders(harness.os.path.above(path) ?? "", if is_own { 0o700 } else { 0o777 }) }
             let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC | if at == 0 { std.os.O_CREAT } else { 0 }, if is_own { 0o600 } else { 0o666 })?
             defer std.os.close_quiet(move fd)
             is_same = size(fd.fstat()?) == at
@@ -91,13 +91,6 @@ priv fn write_all(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { std.
 }
 
 pub fn is_in(path: str, dir: Option<str>) -> bool { dir is .Some(d) && path.len() > d.len() && path.starts_with(d) && path.byte(d.len()) == '/' }
-
-/// The folder it is in.
-pub fn above(path: str) -> str {
-    let i = path.len()
-    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
-    path[..i.saturating_sub(1)].clone()
-}
 
 /// (26: a program that runs, on both.)
 priv fn trouble(code: i32) -> harness.os.Trouble {

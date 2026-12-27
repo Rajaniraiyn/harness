@@ -1,6 +1,6 @@
 /// The real WinHTTP, with a server that is here too: it answers when the test says so, and nothing
 /// needs a second thread.
-namespace harness.net
+namespace harness.windows.net
 
 const SECOND: u64 = 1_000_000_000
 
@@ -51,7 +51,7 @@ priv fn tell(c: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send
 const CHUNKED: str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
 
 test "pieces come as they are sent, the next when the last was seen, and then the end" {
-    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+    provide { std.sys.Host, harness.windows.winhttp.WinHttp, harness.windows.Kernel } {
         let d = Desk.new()?
         defer d.close()
         d.net.send(1, d.get("/a?b"))
@@ -71,7 +71,7 @@ test "pieces come as they are sent, the next when the last was seen, and then th
 }
 
 test "a refusal is one error, with what the server said and how long to wait" {
-    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+    provide { std.sys.Host, harness.windows.winhttp.WinHttp, harness.windows.Kernel } {
         let d = Desk.new()?
         defer d.close()
         d.net.send(1, d.get("/"))
@@ -84,7 +84,7 @@ test "a refusal is one error, with what the server said and how long to wait" {
 }
 
 test "what breaks off is an error, and what was dropped is silent" {
-    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+    provide { std.sys.Host, harness.windows.winhttp.WinHttp, harness.windows.Kernel } {
         let d = Desk.new()?
         defer d.close()
         d.net.send(1, d.get("/"))
@@ -111,12 +111,12 @@ test "what breaks off is an error, and what was dropped is silent" {
 }
 
 test "a long body goes compressed, and once more plain to a server that cannot read it" {
-    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
+    provide { std.sys.Host, harness.windows.winhttp.WinHttp, harness.windows.Kernel } {
         let d = Desk.new()?
         defer d.close()
         let r = d.get("/")
         r.gzip = true
-        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(harness.http.PACK, 'a')))
+        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(harness.os.http.PACK, 'a')))
         d.net.send(1, move r)
         let (c, first) = d.hear("\r\n\r\n")?
         assert first.starts_with("POST ") && first.contains("Content-Encoding: gzip\r\n")

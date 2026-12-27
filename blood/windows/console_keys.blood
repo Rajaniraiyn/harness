@@ -4,7 +4,7 @@
 /// lone Esc may begin something. With `?9001` it says each key as `ESC [ Vk;Sc;Uc;Kd;Cs;Rc _`: the
 /// key, its character, whether it goes down, what is held with it, and how often. These become
 /// `ESC [ code;mods u` and the like. A console that does not know `?9001` is read as it is.
-namespace harness.console
+namespace harness.windows.console
 
 const ESC: u8 = 0x1b
 const SHIFT: u32 = 0x10

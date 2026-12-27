@@ -8,7 +8,7 @@ fn pressed(pieces: [str]) -> Vec<harness.edit.Action> {
         k.push(p, 1)
         while k.next(1) is .Some(a) { all.push(a) }
     }
-    while k.deadline() != NEVER { while k.next(k.deadline()) is .Some(a) { all.push(a) } }
+    while k.deadline() != harness.os.NEVER { while k.next(k.deadline()) is .Some(a) { all.push(a) } }
     assert k.bytes.is_empty() && k.pasted is .None
     all
 }
@@ -47,7 +47,7 @@ test "what is no key does nothing, and takes nothing with it" {
     let k = Keys.new()
     k.push("\x1b[1;", 5)
     assert k.next(5) is .None && k.deadline() == 5 + WAIT
-    assert k.next(5 + WAIT) is .None && k.deadline() == NEVER
+    assert k.next(5 + WAIT) is .None && k.deadline() == harness.os.NEVER
     k.push("\x1b", 7)
     assert k.next(8) is .None && k.next(7 + ESC_WAIT) == .Some(.Dismiss) && k.next(9) is .None
     assert pressed(["\x1b\x1b"]) == [.Dismiss, .Dismiss]
@@ -63,7 +63,7 @@ test "a paste is one, however long" {
     let line = "0123456789abcde\n".repeat(4096)
     for _ in 0..40 {
         k.push(line, 1)
-        assert k.next(1) is .None && k.deadline() == NEVER && k.bytes.len() <= MOST_PASTED + 200_000
+        assert k.next(1) is .None && k.deadline() == harness.os.NEVER && k.bytes.len() <= MOST_PASTED + 200_000
     }
     k.push("\x1b[20", 1)
     assert k.next(1) is .None

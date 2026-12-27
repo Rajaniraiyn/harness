@@ -24,3 +24,13 @@ test "nothing reaches the terminal that would command it" {
 test "numbers" {
     assert count(999) == "999" && count(1_234) == "1.2k" && count(12_345_678) == "12.3M"
 }
+
+test "text is found and swapped where std finds and swaps it" {
+    verify.property(trials: 5000, name: "found") { mut t =>
+        // (Few letters: so that much is nearly right.)
+        let s = ""
+        for _ in 0..t.pick(40) { s.push(["a", "b", "ab", "é", "\r\n"][t.pick(5)]) }
+        let what = ["a", "ab", "aab", "é", "\r\n", "bé"][t.pick(6)]
+        find(s, what) == (try s.find(what)) && swap(s, what, "-a-") == s.replace(what, "-a-")
+    }
+}

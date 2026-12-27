@@ -1,7 +1,7 @@
 /// What every HTTP client of ours keeps to, whichever system it calls: where a URL goes, how a
 /// transfer lives, what is compressed, and what a failure means. `http_tests` takes the life of a
 /// transfer through everything that can happen.
-namespace harness.http
+namespace harness.os.http
 
 /// Bodies are compressed from this length on: the first packets of a connection take as much.
 pub const PACK: u64 = 16 * 1024
@@ -17,14 +17,14 @@ pub const CONNECT_MS: u32 = 30_000
 pub struct Url { pub secure: bool, pub host: str, pub port: u16, pub path: str }
 
 pub fn Url.read(url: str) -> Option<Url> {
-    let start = std.text.find(url, "://") catch { NotFound { .. } => return .None }
+    let start = harness.text.find(url, "://") ?? return .None
     let secure = match url[..start].clone() {
         "https" | "wss" => true,
         "http" | "ws" => false,
         _ => return .None,
     }
     let rest = url[start + 3..].clone()
-    let end = std.text.find(rest, "/") ?? rest.len()
+    let end = harness.text.find(rest, "/") ?? rest.len()
     let host = rest[..end].clone()
     let port: u16 = if secure { 443 } else { 80 }
     // (An address in brackets has colons too.)
@@ -43,12 +43,12 @@ pub fn Url.read(url: str) -> Option<Url> {
 /// The body as it goes out, if it is worth compressing and the server reads that.
 pub fn pack(r: harness.llm.Request) -> Option<Vec<u8>> {
     let .Some(body) = r.body else { return .None }
-    if r.gzip && body.len() >= PACK { .Some(harness.gzip.pack(body)) } else { .None }
+    if r.gzip && body.len() >= PACK { .Some(harness.os.gzip.pack(body)) } else { .None }
 }
 
 /// All of the head but its first line, for a body that is `packed` or not.
 pub fn lines(r: harness.llm.Request, packed: bool) -> str {
-    let all = std.text.join(r.headers, "\r\n")
+    let all = harness.text.join(r.headers, "\r\n")
     if packed { all.push("\r\ncontent-encoding: gzip") }
     all
 }

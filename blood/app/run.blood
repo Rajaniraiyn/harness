@@ -9,9 +9,6 @@ namespace harness.run
 const KEPT: u64 = 4 << 20
 
 pub enum Job {
-    /// To say this, or that this is wrong, and end with this status.
-    Print(str)
-    Refuse { why: str, status: u8 }
     /// To answer what comes on a pipe.
     Answer { first: str, open: harness.proto.Open }
     /// To be a terminal's front end.
@@ -20,31 +17,27 @@ pub enum Job {
     Serve
 }
 
-pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> Job {
+/// There was only something to say: the status to end with.
+pub struct Said { pub status: u8 }
+
+pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> Job needs { std.sys.Stdio } fails { Said } {
     match harness.config.args(words) {
-        .Print(text) => .Print(text.clone()),
-        .Wrong(why) => .Refuse { why: why.clone(), status: 2 },
+        .Print(text) => fail Said { status: if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 } },
+        .Wrong(why) => refuse(why, 2)?,
         .Hub => .Serve,
         .Run(first) => {
             // Whatever is missing is better said before anything starts.
             let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(machine.env)
-            if config is .Err(e) { return .Refuse { why: e.why.clone(), status: 1 } }
+            if config is .Err(e) { return refuse(e.why, 1)? }
             let open = harness.proto.Open { cwd: machine.cwd.clone(), env: machine.env.clone() }
             if is_terminal { .Talk { first: first.clone(), open } } else { .Answer { first: first.clone(), open } }
         }
     }
 }
 
-/// The status to end with, if there was only something to say.
-pub fn Job.said(j: Job) -> Option<u8> needs { std.sys.Stdio } {
-    match j {
-        .Print(text) => .Some(if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 })
-        .Refuse { why, status } => {
-            std.sys.Stdio.eprintln("harness: $why")
-            .Some(status)
-        }
-        .Answer { .. } | .Talk { .. } | .Serve => .None
-    }
+priv fn refuse(why: str, status: u8) -> Job needs { std.sys.Stdio } fails { Said } {
+    std.sys.Stdio.eprintln("harness: $why")
+    fail Said { status }
 }
 
 /// The ends of the hub's connection to try, one after the other. `place`: where the user's hub is, if
@@ -62,7 +55,6 @@ pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side
 pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine, size: (u64, u64), turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
     let far: Option<u64> = if side is .Front(_) { .Some(harness.os.HUB) } else { .None }
     match j {
-        .Print(_) | .Refuse { .. } => 0,
         .Serve => {
             let server = harness.server.Server.new(true, move machine, std.sys.Clock.now())
             harness.loop.serve(mut server, turn)

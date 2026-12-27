@@ -1,6 +1,6 @@
 /// Every life a command can have, through the real `Life`: a shell that prints, starts something that
 /// stays, ends or is killed; a system that tells of it in any order it may; a loop that looks late.
-namespace harness.command
+namespace harness.os.command
 
 /// What a system sees to, but as a value.
 @derive(Copy, Eq, Hash, Show)
@@ -193,7 +193,7 @@ test "the model sees what is lost if the grace ends too soon" {
 
 test "ours stand in for the same variables of the user" {
     let env: Vec<str> = ["HOME=/home/a", "pager=less", "PAGER=less", "TERMINAL=x", "TERM", "=C:=C:\\"]
-    let ours = harness.command.variables([], false)
-    assert harness.command.variables(env, false)[ours.len()..] == ["HOME=/home/a", "pager=less", "TERMINAL=x", "TERM", "=C:=C:\\"]
-    assert harness.command.variables(env, true)[ours.len()..] == ["HOME=/home/a", "TERMINAL=x", "TERM", "=C:=C:\\"]
+    let ours = harness.os.command.variables([], false)
+    assert harness.os.command.variables(env, false)[ours.len()..] == ["HOME=/home/a", "pager=less", "TERMINAL=x", "TERM", "=C:=C:\\"]
+    assert harness.os.command.variables(env, true)[ours.len()..] == ["HOME=/home/a", "TERMINAL=x", "TERM", "=C:=C:\\"]
 }

@@ -11,7 +11,7 @@ pub linear struct Programs {
 
 linear struct Program {
     id: u64
-    life: harness.command.Life = harness.command.Life.new()
+    life: harness.os.command.Life = harness.os.command.Life.new()
     output: std.os.Fd
     /// Of the shell, and of the group of all that it started.
     pid: i32
@@ -64,12 +64,12 @@ pub fn Programs.start(mut ps: Programs, id: u64, command: str, cwd: str, env: Ve
             _ => "error $code"
         }
     }
-    harness.command.did_not_start(id, why, mut out)
+    harness.os.command.did_not_start(id, why, mut out)
 }
 
 priv fn Programs.begin(mut ps: Programs, id: u64, command: str, cwd: str, env: Vec<str>) needs { Calls } fails { harness.unix.Refused } {
     let (output, end) = harness.unix.pipe()?
-    let all = harness.command.variables(env, false)
+    let all = harness.os.command.variables(env, false)
     let own = harness.unix.raw(end)
     let started = try harness.unix.start(ps.program, [ps.program.clone(), "-c", command.clone()], all, cwd, [-1, own, own])
     std.os.close_quiet(move end)
@@ -143,7 +143,7 @@ pub fn Programs.late(mut ps: Programs, now: u64, mut out: Vec<harness.os.Event>)
 
 priv fn Programs.read(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) needs { Calls } {
     let piece = std.bytes.Bytes.new()
-    let heard = match harness.unix.read(ps.all[i].output, mut piece, PIECE) { .Some => harness.command.Heard.Output, .Later => harness.command.Heard.Empty, .Over => harness.command.Heard.End }
+    let heard = match harness.unix.read(ps.all[i].output, mut piece, PIECE) { .Some => harness.os.command.Heard.Output, .Later => harness.os.command.Heard.Empty, .Over => harness.os.command.Heard.End }
     let id = ps.all[i].id
     match ps.all[i].life.hears(heard) {
         .Pass => out.push(.Printed { id, bytes: move piece })
@@ -155,12 +155,12 @@ priv fn Programs.read(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) 
     }
 }
 
-priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.command.Heard, mut out: Vec<harness.os.Event>) needs { Calls } {
+priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.os.command.Heard, mut out: Vec<harness.os.Event>) needs { Calls } {
     let todo = ps.all[i].life.hears(heard)
     ps.follow(i, todo, mut out)
 }
 
-priv fn Programs.follow(mut ps: Programs, i: u64, todo: harness.command.Do, mut out: Vec<harness.os.Event>) needs { Calls } {
+priv fn Programs.follow(mut ps: Programs, i: u64, todo: harness.os.command.Do, mut out: Vec<harness.os.Event>) needs { Calls } {
     match todo {
         // Otherwise the next `waits` asks for more.
         .Wait => if ps.all[i].life is .Late { ps.read(i, mut out) }

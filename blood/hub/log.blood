@@ -44,21 +44,9 @@ pub fn Log.push(mut l: Log, move e: harness.proto.Event) {
 priv fn Log.join(mut l: Log, move more: harness.proto.Event) {
     l.size += size(more) - ENTRY
     match (l.events.try_pop(), move more) {
-        (.Some(.Text(t)), .Text(m)) => {
-            let all = move t
-            all.push(m)
-            l.events.push(.Text(move all))
-        }
-        (.Some(.Thinking(t)), .Thinking(m)) => {
-            let all = move t
-            all.push(m)
-            l.events.push(.Thinking(move all))
-        }
-        (.Some(.Output { nth, text }), .Output { text: m, .. }) => {
-            let all = move text
-            all.push(m)
-            l.events.push(.Output { nth, text: move all })
-        }
+        (.Some(.Text(t)), .Text(m)) => l.events.push(.Text(harness.text.with(move t, m)))
+        (.Some(.Thinking(t)), .Thinking(m)) => l.events.push(.Thinking(harness.text.with(move t, m)))
+        (.Some(.Output { nth, text }), .Output { text: m, .. }) => l.events.push(.Output { nth, text: harness.text.with(move text, m) })
         _ => {}
     }
 }

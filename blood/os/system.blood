@@ -1,7 +1,7 @@
 /// What a system's package takes and answers besides the services: values, the same for all.
 namespace harness.os
 
-pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const NEVER: u64 = std.u64.MAX
 
 /// What a system says of itself.
 pub struct Machine {
@@ -55,4 +55,16 @@ pub enum Unreachable {
     NoHub
     /// The system said no: its number for why.
     Refused(u32)
+}
+
+/// How long to wait then, in milliseconds, and not too short. None: for ever.
+pub fn patience(until: u64) -> Option<u32> needs { std.sys.Clock } {
+    if until == NEVER { return .None }
+    let ms = (until.saturating_sub(std.sys.Clock.now()) + 999_999) / 1_000_000
+    .Some(std.num.min(ms, 0x7FFF_FFFF).to_u32())
+}
+
+/// Every `NAME=value`. (Some of Windows' own have no name.)
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in std.sys.Env.vars_bytes() if !e.key.is_empty()]
 }

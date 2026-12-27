@@ -33,7 +33,6 @@ pub fn Value.known(text: [u8]) -> Value { Value { src: text } }
 pub fn Value.starts(v: Value, c: u8) -> bool { !v.src.is_empty() && v.src[0] == c }
 
 /// Without the escapes; one that means no character is U+FFFD.
-@inline(never)
 priv fn Value.text(v: Value) -> Option<str> {
     if !v.starts('"') || v.src.len() < 2 { return .None }
     let b = v.src[1..v.src.len() - 1]
@@ -76,7 +75,6 @@ priv fn hex(b: [u8], at: u64) -> Option<u32> {
 
 /// Goes through the values in it. `at`: where the last one ended, at first 0; `key`: the bytes
 /// between the quotes, in an object.
-@inline(never)
 pub fn Value.next(v: Value, mut at: u64) -> Option<([u8], Value)> {
     let b = v.src
     let is_object = v.starts('{')
@@ -179,7 +177,7 @@ priv fn digits(b: [u8], at: u64) -> u64 fails { Bad } {
 
 // ── into types ──────────────────────────────────────────────────────────────
 
-@deriver(harness.json.derive_read, attrs: harness.json.Attrs, uses: [harness.json.member, harness.json.kind])
+@deriver(harness.json.derive_read, attrs: harness.json.Attrs, uses: [harness.json.member, harness.json.kind, harness.json.text])
 pub trait Read {
     /// `.None`: there is nothing.
     fn read(at: Option<Value>) -> Self from {}
@@ -196,13 +194,11 @@ pub struct Attrs {
 pub struct Raw { pub text: str }
 
 impl Read for str {
-    @inline(never)
-    fn read(at: Option<Value>) -> str { if at is .Some(v) { v.text() ?? "" } else { "" } }
+        fn read(at: Option<Value>) -> str { if at is .Some(v) { v.text() ?? "" } else { "" } }
 }
 impl Read for u64 {
     /// (0, if it has a fraction, a sign, or is too large.)
-    @inline(never)
-    fn read(at: Option<Value>) -> u64 {
+        fn read(at: Option<Value>) -> u64 {
         let .Some(v) = at else { return 0 }
         let n = 0u64
         for c in v.src {
@@ -214,8 +210,7 @@ impl Read for u64 {
     }
 }
 impl Read for Raw {
-    @inline(never)
-    fn read(at: Option<Value>) -> Raw { Raw { text: if at is .Some(v) { std.text.from_utf8_lossy(v.src) } else { "" } } }
+        fn read(at: Option<Value>) -> Raw { Raw { text: if at is .Some(v) { std.text.from_utf8_lossy(v.src) } else { "" } } }
 }
 impl<T: Read> Read for Option<T> {
     fn read(at: Option<Value>) -> Option<T> { if at is .Some(_) { .Some(Read.read(at)) } else { .None } }
@@ -238,7 +233,6 @@ impl<T: Read> Read for Vec<T> {
 pub fn read<T: Read>(text: [u8]) -> T fails { Bad } { Read.read(.Some(Value.of(text)?)) }
 
 /// The first of that name in an object, unless it is `null`. (Nobody writes our names with escapes.)
-@inline(never)
 pub fn member(at: Option<Value>, name: str) -> Option<Value> {
     let .Some(all) = at else { return .None }
     if !all.starts('{') { return .None }
@@ -247,8 +241,9 @@ pub fn member(at: Option<Value>, name: str) -> Option<Value> {
     .None
 }
 
+pub fn text(at: Option<Value>) -> str { Read.read(at) }
+
 /// What tells the variants apart.
-@inline(never)
 pub fn kind(at: Option<Value>) -> str { Read.read(member(at, "type")) }
 
 /// Whether `s` is one JSON object.
@@ -257,7 +252,6 @@ pub fn is_object(s: str) -> bool { if (try Value.of(s)) is .Ok(v) { v.starts('{'
 // ── writing ─────────────────────────────────────────────────────────────────
 
 /// `s` in quotes.
-@inline(never)
 pub fn put_text(mut w: std.bytes.Bytes, s: str) {
     let b: [u8] = s
     w.reserve(b.len() + 2)
@@ -284,6 +278,23 @@ pub fn put_text(mut w: std.bytes.Bytes, s: str) {
     w.push_byte('"')
 }
 
+/// Begins one more element of a list, an object of this `type`.
+pub fn begin(mut w: std.bytes.Bytes, kind: str) {
+    comma(mut w)
+    w.push_str("{\"type\":\"")
+    w.push_str(kind)
+    w.push_byte('"')
+}
+
+/// An object for each of `parts`.
+pub fn texts(mut w: std.bytes.Bytes, kind: str, parts: [str]) {
+    for t in parts {
+        begin(mut w, kind)
+        put(mut w, "text", t)
+        w.push_byte('}')
+    }
+}
+
 /// `,"key":"value"`
 pub fn put(mut w: std.bytes.Bytes, key: str, value: str) {
     put_key(mut w, key)
@@ -297,13 +308,47 @@ pub fn put_u64(mut w: std.bytes.Bytes, key: str, value: u64) {
 }
 
 pub fn put_key(mut w: std.bytes.Bytes, key: str) {
-    w.push_str(",\"")
+    comma(mut w)
+    w.push_byte('"')
     w.push_str(key)
     w.push_str("\":")
 }
 
 /// Between two elements.
-pub fn comma(mut w: std.bytes.Bytes) { if w.byte(w.len() - 1) != '[' { w.push_byte(',') } }
+pub fn comma(mut w: std.bytes.Bytes) { if !(w.byte(w.len() - 1) is '[' | '{') { w.push_byte(',') } }
+
+/// What `Read` reads again. A field that says nothing (empty, 0, false) is left out: a missing one
+/// is read as that.
+@deriver(harness.json.derive_write, uses: [harness.json.open, harness.json.field, harness.json.close, harness.json.put_text])
+pub trait Write { fn write(v: Self, mut w: std.bytes.Bytes) }
+
+pub fn open(mut w: std.bytes.Bytes) { w.push_byte('{') }
+pub fn close(mut w: std.bytes.Bytes) { w.push_byte('}') }
+pub fn field<T: Write>(mut w: std.bytes.Bytes, name: str, v: T) {
+    let from = w.len()
+    put_key(mut w, name)
+    let at = w.len()
+    Write.write(v, mut w)
+    if is_nothing(w.view_of()[at..]) { w.truncate(from) }
+}
+
+/// `0`, `""`, `[]`, `{}`
+priv fn is_nothing(b: [u8]) -> bool { b.len() == 0 || (b.len() == 1 && b[0] == '0') || (b.len() == 2 && (b[0] is '"' | '[' | '{')) }
+
+impl Write for str { fn write(v: str, mut w: std.bytes.Bytes) { put_text(mut w, v) } }
+impl Write for u64 { fn write(v: u64, mut w: std.bytes.Bytes) { w.push_u64(v) } }
+impl Write for bool { fn write(v: bool, mut w: std.bytes.Bytes) { w.push_str(if v { "true" } else { "0" }) } }
+impl<T: Write> Write for Option<T> { fn write(v: Option<T>, mut w: std.bytes.Bytes) { if v is .Some(x) { Write.write(x, mut w) } else { w.push_byte('0') } } }
+impl<T: Write> Write for Vec<T> {
+    fn write(v: Vec<T>, mut w: std.bytes.Bytes) {
+        w.push_byte('[')
+        for i in 0..v.len() {
+            if i > 0 { w.push_byte(',') }
+            Write.write(v[i], mut w)
+        }
+        w.push_byte(']')
+    }
+}
 
 // ── the reader's writer, in the compiler ────────────────────────────────────
 
@@ -334,7 +379,9 @@ pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
         let target = s.target
         let body = match std.meta.def_info(s, target).shape {
             .Enum { variants, .. } => {
-                let kind = std.meta.declared_use(s, "harness.json.kind")?
+                // (One that knows no `Other` is its name; what is none of them is the first.)
+                let is_name = !variants.any({ v => v.name == "Other" })
+                let text = std.meta.declared_use(s, if is_name { "harness.json.text" } else { "harness.json.kind" })?
                 let arms: Vec<std.meta.MatchArm> = []
                 for v in variants {
                     if v.name == "Other" { continue }
@@ -347,8 +394,8 @@ pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
                     }
                 }
                 let at = std.meta.param(mut b, 0)
-                let other = std.meta.enum_unit(mut b, target, "Other")
-                quote { match $kind($at) { ..$arms, _ => $other } }
+                let other = std.meta.enum_unit(mut b, target, if is_name { variants[0].name } else { "Other" })
+                quote { match $text($at) { ..$arms, _ => $other } }
             }
             _ => {
                 let all = inits(mut b, s, s.fields())?
@@ -356,5 +403,41 @@ pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
             }
         }
         std.meta.emit_one(b, "read", .Default, body)
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+pub fn derive_write(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let target = s.target
+        let w = std.meta.param(mut b, 1)
+        let body = match std.meta.def_info(s, target).shape {
+            .Enum { variants, .. } => {
+                let put = std.meta.declared_use(s, "harness.json.put_text")?
+                let arms: Vec<std.meta.MatchArm> = []
+                for v in variants {
+                    let name = name_of(v.name, v.attrs)?
+                    let pat = std.meta.variant_bind_pat(mut b, target, v.name, "f_", v.fields)
+                    arms.push(std.meta.arm(mut b, pat, quote { $put(mut $w, $name) }))
+                }
+                let x = std.meta.param(mut b, 0)
+                quote { match $x { ..$arms } }
+            }
+            _ => {
+                let field = std.meta.declared_use(s, "harness.json.field")?
+                let open = std.meta.declared_use(s, "harness.json.open")?
+                let close = std.meta.declared_use(s, "harness.json.close")?
+                let all: Vec<std.meta.Expr> = [quote { $open(mut $w) }]
+                let ops = std.meta.struct_ops(0, s.fields())
+                for i in 0..ops.len() {
+                    let v = std.meta.read_op(mut b, ops[i])
+                    let name = name_of(s.fields()[i].name, s.fields()[i].attrs)?
+                    all.push(quote { $field(mut $w, $name, $v) })
+                }
+                all.push(quote { $close(mut $w) })
+                std.meta.block_stmts(mut b, all)
+            }
+        }
+        std.meta.emit_one(b, "write", .Default, body)
     } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }

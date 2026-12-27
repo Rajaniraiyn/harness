@@ -1,5 +1,5 @@
 /// Every way front ends and hubs can meet, through the real `Step`.
-namespace harness.finding
+namespace harness.os.finding
 
 const FRONTS: u64 = 3
 /// Hubs that exist at once, were that possible.

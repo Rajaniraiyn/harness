@@ -1,5 +1,5 @@
 /// Commands with real processes.
-namespace harness.shell
+namespace harness.windows.shell
 
 const SECOND: u64 = 1_000_000_000
 
@@ -100,10 +100,11 @@ test "eight at once" {
     }
 }
 
-priv fn is_running(pid: str) -> bool needs { harness.windows.Kernel } {
+/// Still, after so many milliseconds.
+priv fn is_running(pid: str, ms: u32) -> bool needs { harness.windows.Kernel } {
     let h = harness.windows.Kernel.open_process(0x10_0000, 0, (std.num.parse_u64(pid.trim()) ?? 0).to_u32())
     if h == 0 { return false }
-    let running = harness.windows.Kernel.wait(h, 0) != 0
+    let running = harness.windows.Kernel.wait(h, ms) != 0
     let _ = harness.windows.Kernel.close(h)
     running
 }
@@ -112,15 +113,15 @@ test "a kill ends the grandchildren too, and the end is told" {
     provide { harness.windows.Real } {
         let b = harness.windows.Bench.new()?
         defer b.close()
-        start(mut b, 1, "cmd /c start /b ping -n 60 127.0.0.1 '>NUL'; (Get-Process ping | Sort-Object StartTime)[-1].Id; Start-Sleep 60", "C:\\", harness.windows.machine().env)
+        start(mut b, 1, "(Start-Process ping '-n 60 127.0.0.1' -NoNewWindow -PassThru -RedirectStandardOutput NUL).Id; Start-Sleep 60", "C:\\", harness.windows.machine().env)
         let .Some(.Printed { bytes, .. }) = b.next(30 * SECOND) else { return assert false }
         let pid = std.text.from_utf8_lossy(bytes)
-        assert is_running(pid)
+        assert is_running(pid, 0)
         b.ask(.Kill(1))
         b.ask(.Seen(1))
         let all = hear(mut b, 1)
         assert all.get_view(1) is .Some(told) && told.code == 1
-        assert !is_running(pid)
+        assert !is_running(pid, 5000)
     }
 }
 
@@ -149,11 +150,11 @@ test "what is left running does not hold up the end, and goes on" {
             assert std.sys.Clock.now() - from < 15 * SECOND
             let .Some(told) = all.get_view(1) else { return assert false }
             assert told.code == 0
-            assert is_running(told.text.lines()[0])
+            assert is_running(told.text.lines()[0], 0)
             told.text.lines()[0].clone()
         }
         // The harness is gone, and it is not.
-        assert is_running(pid)
+        assert is_running(pid, 0)
         let b = harness.windows.Bench.new()?
         defer b.close()
         let _ = run(mut b, "Stop-Process -Id $pid", "C:\\", harness.windows.machine().env)

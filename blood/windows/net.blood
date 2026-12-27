@@ -1,10 +1,10 @@
 /// HTTP and WebSockets by WinHTTP: its TLS, certificates, proxies, HTTP/2, and its connections,
 /// which stay for the next request.
 ///
-/// WinHTTP's callbacks only post to the port that the loop waits on (`harness.winhttp`), and the
+/// WinHTTP's callbacks only post to the port that the loop waits on (`harness.windows.winhttp`), and the
 /// loop passes on to `took` what is for here. So nothing is shared: no handle is used while another
 /// thread closes it, and what WinHTTP reads and writes is freed when it has let go of it.
-namespace harness.net
+namespace harness.windows.net
 
 /// See `harness.windows.key`.
 pub const PART: u64 = 1
@@ -13,21 +13,21 @@ pub linear struct Net {
     /// (Lent.)
     priv port: u64
     /// From the first request on.
-    priv session: Option<harness.winhttp.Handle>
+    priv session: Option<harness.windows.winhttp.Handle>
     priv hosts: Vec<Host>
     priv transfers: Vec<Transfer>
     priv last_key: u64 = 0
 }
 
 /// (`WinHttpConnect` connects to nobody: it is a name and a port.)
-linear struct Host { name: str, handle: harness.winhttp.Handle }
+linear struct Host { name: str, handle: harness.windows.winhttp.Handle }
 
 linear struct Transfer {
     /// The loop's name for it, and the port's.
     id: u64
     key: u64
-    life: harness.http.Life = .Asking
-    handle: Option<harness.winhttp.Handle>
+    life: harness.os.http.Life = .Asking
+    handle: Option<harness.windows.winhttp.Handle>
     is_socket: bool = false
     request: harness.llm.Request
     /// The body as it goes out, if compressed.
@@ -38,7 +38,7 @@ linear struct Transfer {
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     reading: u64 = 0
     /// What a socket still has to say; the first of it is on its way if `saying`.
-    out: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new()
+    out: Vec<std.bytes.Bytes> = []
     saying: bool = false
     /// `WINHTTP_CALLBACK_STATUS_FLAG_*`: what is wrong with a certificate.
     why: u32 = 0
@@ -50,18 +50,18 @@ pub fn Net.new(port: harness.windows.Port) -> Net {
     Net { port: harness.windows.Port.raw(port), session: .None, hosts: Vec.new_linear(), transfers: Vec.new_linear() }
 }
 
-pub bundle Calls = { harness.winhttp.WinHttp, harness.windows.Kernel }
+pub bundle Calls = { harness.windows.winhttp.WinHttp, harness.windows.Kernel }
 
 /// Starts it: `Piece`s, each after the last was `seen`, then one `Ended`.
 pub fn Net.send(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
-    let packed = harness.http.pack(request)
+    let packed = harness.os.http.pack(request)
     n.begin(Transfer { id, key: 0, handle: .None, request: move request, packed })
 }
 
 /// Opens a socket, and says the request's body on it. Every message that comes is a `Piece`.
 pub fn Net.open(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
     let t = Transfer { id, key: 0, handle: .None, is_socket: true, request: move request }
-    if std.mem.take(mut t.request.body) is .Some(first) { t.out.push_back(move first) }
+    if std.mem.take(mut t.request.body) is .Some(first) { t.out.push(move first) }
     n.begin(move t)
 }
 
@@ -72,11 +72,9 @@ priv fn Net.begin(mut n: Net, move t: Transfer) needs { Calls } {
     n.ask(n.transfers.len() - 1)
 }
 
-pub fn Net.say(mut n: Net, id: u64, text: [u8]) needs { Calls } {
+pub fn Net.say(mut n: Net, id: u64, move text: std.bytes.Bytes) needs { Calls } {
     let .Some(i) = n.find(id) else { return }
-    let copy = std.bytes.Bytes.new()
-    copy.push_bytes(text)
-    n.transfers[i].out.push_back(move copy)
+    n.transfers[i].out.push(move text)
     n.flush(i)
 }
 
@@ -108,7 +106,7 @@ pub fn Net.close(move n: Net, port: harness.windows.Port) needs { Calls } {
     transfers.drain_with { move t => t.free() }
     hosts.drain_with { move h =>
         let Host { handle, .. } = move h
-        harness.winhttp.Handle.close(move handle)
+        harness.windows.winhttp.Handle.close(move handle)
     }
     shut(move session)
 }
@@ -130,27 +128,27 @@ pub fn Net.took(mut n: Net, packet: harness.windows.Packet, mut out: Vec<harness
     if i == all.len() { return }
     let value = packet.value
     let heard = match (packet.what & 0xFFFF_FFFF).to_u32() {
-        harness.winhttp.CLOSING => return n.forget(i),
-        harness.winhttp.INSECURE => {
+        harness.windows.winhttp.CLOSING => return n.forget(i),
+        harness.windows.winhttp.INSECURE => {
             n.transfers[i].why = value
             return
         },
-        harness.winhttp.WRITTEN => {
+        harness.windows.winhttp.WRITTEN => {
             n.transfers[i].saying = false
-            let _ = n.transfers[i].out.pop_front()
+            let _ = n.transfers[i].out.try_remove(0)
             return n.flush(i)
         },
-        harness.winhttp.AVAILABLE => if value == 0 { harness.http.Heard.End } else { return n.fetch(i, value.to_u64()) },
-        harness.winhttp.SENT => harness.http.Heard.Sent,
-        harness.winhttp.HEAD => n.head(i),
-        harness.winhttp.READ => n.transfers[i].got(packet.what >> 32, value.to_u64()),
-        _ => harness.http.Heard.Broken,
+        harness.windows.winhttp.AVAILABLE => if value == 0 { harness.os.http.Heard.End } else { return n.fetch(i, value.to_u64()) },
+        harness.windows.winhttp.SENT => harness.os.http.Heard.Sent,
+        harness.windows.winhttp.HEAD => n.head(i),
+        harness.windows.winhttp.READ => n.transfers[i].got(packet.what >> 32, value.to_u64()),
+        _ => harness.os.http.Heard.Broken,
     }
     n.hears(i, heard, value, mut out)
 }
 
 /// Does what follows for transfer `i`; `code` is WinHTTP's if it broke.
-priv fn Net.hears(mut n: Net, i: u64, heard: harness.http.Heard, code: u32, mut out: Vec<harness.os.Event>) needs { Calls } {
+priv fn Net.hears(mut n: Net, i: u64, heard: harness.os.http.Heard, code: u32, mut out: Vec<harness.os.Event>) needs { Calls } {
     let id = n.transfers[i].id
     match n.transfers[i].life.hears(heard) {
         .Nothing => return,
@@ -179,16 +177,16 @@ priv fn Net.hears(mut n: Net, i: u64, heard: harness.http.Heard, code: u32, mut 
     if !was_open { n.forget(i) }
 }
 
-priv fn Net.forget(mut n: Net, i: u64) needs { harness.winhttp.WinHttp } { if n.transfers.try_remove(i) is .Some(t) { t.free() } }
+priv fn Net.forget(mut n: Net, i: u64) needs { harness.windows.winhttp.WinHttp } { if n.transfers.try_remove(i) is .Some(t) { t.free() } }
 
-priv fn Transfer.free(move t: Transfer) needs { harness.winhttp.WinHttp } {
+priv fn Transfer.free(move t: Transfer) needs { harness.windows.winhttp.WinHttp } {
     let Transfer { handle, .. } = move t
     shut(move handle)
 }
 
-priv fn shut(move h: Option<harness.winhttp.Handle>) needs { harness.winhttp.WinHttp } {
+priv fn shut(move h: Option<harness.windows.winhttp.Handle>) needs { harness.windows.winhttp.WinHttp } {
     match move h {
-        .Some(open) => harness.winhttp.Handle.close(move open),
+        .Some(open) => harness.windows.winhttp.Handle.close(move open),
         .None => {},
     }
 }
@@ -201,32 +199,32 @@ priv fn Net.went(n: Net, i: u64, ok: bool) needs { harness.windows.Kernel } {
 }
 
 priv fn Net.fails(n: Net, i: u64, code: u32) needs { harness.windows.Kernel } {
-    if code != 0 && code != PENDING { harness.winhttp.tell(n.context(i), harness.winhttp.BROKEN, code, 0) }
+    if code != 0 && code != PENDING { harness.windows.winhttp.tell(n.context(i), harness.windows.winhttp.BROKEN, code, 0) }
 }
 
 const PENDING: u32 = 997
 const BAD_URL: u32 = 12005
 
-/// What WinHTTP is to call transfer `i`: `harness.winhttp.tell` takes it apart.
+/// What WinHTTP is to call transfer `i`: `harness.windows.winhttp.tell` takes it apart.
 priv fn Net.context(n: Net, i: u64) -> u64 { n.port << 32 | n.transfers[i].key }
 
 /// Sends the request, on a handle of its own.
 priv fn Net.ask(mut n: Net, i: u64) needs { Calls } {
-    let .Some(url) = harness.http.Url.read(n.transfers[i].request.url) else { return n.fails(i, BAD_URL) }
+    let .Some(url) = harness.os.http.Url.read(n.transfers[i].request.url) else { return n.fails(i, BAD_URL) }
     if n.session is .None { shut(std.mem.replace(mut n.session, open_session())) }
     let .Some(host) = n.host(url) else { return n.went(i, false) }
     let path = harness.windows.wide(url.path)
-    let verb = if n.transfers[i].request.body is .Some(_) { harness.winhttp.POST } else { harness.winhttp.GET }
+    let verb = if n.transfers[i].request.body is .Some(_) { harness.windows.winhttp.POST } else { harness.windows.winhttp.GET }
     let flags: u32 = if url.secure { 0x0080_0000 } else { 0 }
-    let opened = harness.winhttp.WinHttp.request(n.hosts[host].handle, verb, path, .None, .None, .None, flags)
+    let opened = harness.windows.winhttp.WinHttp.request(n.hosts[host].handle, verb, path, .None, .None, .None, flags)
     let .Some(h) = move opened else { return n.went(i, false) }
     let context = n.context(i)
     name(h, context)
-    let _ = harness.winhttp.WinHttp.listen(h, harness.winhttp.WinHttp.on_http(), harness.winhttp.ALL, 0)
+    let _ = harness.windows.winhttp.WinHttp.listen(h, harness.windows.winhttp.WinHttp.on_http(), harness.windows.winhttp.ALL, 0)
     // Neither cookies nor redirects: a key is for the server it was given for.
     set(h, DISABLE, 3)
     if n.transfers[i].is_socket {
-        let _ = harness.winhttp.WinHttp.set(h, UPGRADE, .None, 0)
+        let _ = harness.windows.winhttp.WinHttp.set(h, UPGRADE, .None, 0)
         set(h, PROTOCOLS, 0)
     } else {
         set(h, DECOMPRESS, 3)
@@ -238,40 +236,35 @@ priv fn Net.ask(mut n: Net, i: u64) needs { Calls } {
 
 priv fn Transfer.send(t: Transfer, context: u64) -> bool needs { Calls } {
     let .Some(h) = t.handle else { return true }
-    let headers = harness.windows.wide(harness.http.lines(t.request, t.packed is .Some(_)))
+    let headers = harness.windows.wide(harness.os.http.lines(t.request, t.packed is .Some(_)))
     let count = (headers.len() - 1).to_u32()
-    let ok = if t.packed is .Some(b) {
-        harness.winhttp.WinHttp.send(h, headers, count, .Some(b), b.len().to_u32(), b.len().to_u32(), context)
-    } else if t.request.body is .Some(b) {
-        harness.winhttp.WinHttp.send(h, headers, count, .Some(b), b.len().to_u32(), b.len().to_u32(), context)
-    } else {
-        harness.winhttp.WinHttp.send(h, headers, count, .None, 0, 0, context)
-    }
-    ok != 0
+    let body: Option<[u8]> = if t.packed is .Some(b) { .Some(b) } else if t.request.body is .Some(b) { .Some(b) } else { .None }
+    let size = if body is .Some(b) { b.len().to_u32() } else { 0 }
+    harness.windows.winhttp.WinHttp.send(h, headers, count, body, size, size, context) != 0
 }
 
 /// Puts `h` in place of the one it had, which says nothing more.
-priv fn Transfer.replace(mut t: Transfer, move h: harness.winhttp.Handle) needs { harness.winhttp.WinHttp } {
+priv fn Transfer.replace(mut t: Transfer, move h: harness.windows.winhttp.Handle) needs { harness.windows.winhttp.WinHttp } {
     let old = std.mem.replace(mut t.handle, .Some(move h))
     if old is .Some(o) { name(o, 0) }
     shut(move old)
 }
 
 priv fn Net.receive(mut n: Net, i: u64) needs { Calls } {
-    if n.transfers[i].handle is .Some(h) { n.went(i, harness.winhttp.WinHttp.receive(h, 0) != 0) }
+    if n.transfers[i].handle is .Some(h) { n.went(i, harness.windows.winhttp.WinHttp.receive(h, 0) != 0) }
 }
 
 /// What the head says; a socket is one from here on.
-priv fn Net.head(mut n: Net, i: u64) -> harness.http.Heard needs { Calls } {
+priv fn Net.head(mut n: Net, i: u64) -> harness.os.http.Heard needs { Calls } {
     let context = n.context(i)
     let is_socket = n.transfers[i].is_socket
     let status: u64 = 0
     let wait_ms: u64 = 0
-    let socket: Option<harness.winhttp.Handle> = match n.transfers[i].handle {
+    let socket: Option<harness.windows.winhttp.Handle> = match n.transfers[i].handle {
         .Some(h) => {
             status = number(h, STATUS_CODE, .None)
-            wait_ms = number(h, CUSTOM, .Some(harness.winhttp.RETRY_AFTER)) * 1000
-            if is_socket && status == 101 { harness.winhttp.WinHttp.upgrade(h, context) } else { .None }
+            wait_ms = number(h, CUSTOM, .Some(harness.windows.winhttp.RETRY_AFTER)) * 1000
+            if is_socket && status == 101 { harness.windows.winhttp.WinHttp.upgrade(h, context) } else { .None }
         },
         .None => .None,
     }
@@ -279,7 +272,7 @@ priv fn Net.head(mut n: Net, i: u64) -> harness.http.Heard needs { Calls } {
     n.transfers[i].wait_ms = wait_ms
     match move socket {
         .Some(s) => {
-            let _ = harness.winhttp.WinHttp.listen(s, harness.winhttp.WinHttp.on_socket(), harness.winhttp.ALL, 0)
+            let _ = harness.windows.winhttp.WinHttp.listen(s, harness.windows.winhttp.WinHttp.on_socket(), harness.windows.winhttp.ALL, 0)
             // An idle one is not to wake the machine.
             set(s, KEEPALIVE_MS, 0xFFFF_FFFF)
             n.transfers[i].replace(move s)
@@ -287,7 +280,7 @@ priv fn Net.head(mut n: Net, i: u64) -> harness.http.Heard needs { Calls } {
         },
         .None => if is_socket { return .Bad },
     }
-    let heard = harness.http.Heard.head(status, n.transfers[i].packed is .Some(_))
+    let heard = harness.os.http.Heard.head(status, n.transfers[i].packed is .Some(_))
     if heard is .Unreadable { return heard }
     // It got through, whole: it is not needed any more.
     n.transfers[i].packed = .None
@@ -300,16 +293,16 @@ const STATUS_CODE: u32 = 19
 const CUSTOM: u32 = 0xFFFF
 
 /// A number from the head.
-priv fn number(h: harness.winhttp.Handle, which: u32, name: Option<[u16]>) -> u64 needs { harness.winhttp.WinHttp } {
+priv fn number(h: harness.windows.winhttp.Handle, which: u32, name: Option<[u16]>) -> u64 needs { harness.windows.winhttp.WinHttp } {
     let v: [u32; 1] = [0]
     let len: [u32; 1] = [4]
-    if harness.winhttp.WinHttp.header(h, which | 0x2000_0000, name, mut v, mut len, 0) != 0 { v[0].to_u64() } else { 0 }
+    if harness.windows.winhttp.WinHttp.header(h, which | 0x2000_0000, name, mut v, mut len, 0) != 0 { v[0].to_u64() } else { 0 }
 }
 
 /// Asks for more. HTTP first says how much there is, so that nothing waits for a block to be full.
 priv fn Net.read(mut n: Net, i: u64) needs { Calls } {
     if n.transfers[i].is_socket { return n.fetch(i, BLOCK) }
-    if n.transfers[i].handle is .Some(h) { n.went(i, harness.winhttp.WinHttp.ask(h, 0) != 0) }
+    if n.transfers[i].handle is .Some(h) { n.went(i, harness.windows.winhttp.WinHttp.ask(h, 0) != 0) }
 }
 
 /// Gets at most `count` bytes.
@@ -324,18 +317,18 @@ priv fn Transfer.fetch(mut t: Transfer, count: u64) -> u32 needs { Calls } {
     t.body.resize(had + count, 0)
     let .Some(h) = t.handle else { return 0 }
     let room = t.body.slice_mut(had, had + count)
-    if t.is_socket { return harness.winhttp.WinHttp.hear(h, mut room, count.to_u32(), 0, 0) }
-    if harness.winhttp.WinHttp.read(h, mut room, count.to_u32(), 0) == 0 { harness.windows.Kernel.last_error() } else { 0 }
+    if t.is_socket { return harness.windows.winhttp.WinHttp.hear(h, mut room, count.to_u32(), 0, 0) }
+    if harness.windows.winhttp.WinHttp.read(h, mut room, count.to_u32(), 0) == 0 { harness.windows.Kernel.last_error() } else { 0 }
 }
 
 /// `count` bytes came of those that were asked for.
-priv fn Transfer.got(mut t: Transfer, kind: u64, count: u64) -> harness.http.Heard {
+priv fn Transfer.got(mut t: Transfer, kind: u64, count: u64) -> harness.os.http.Heard {
     let len = t.body.len() - t.reading + count
     t.body.truncate(len)
-    if !t.is_socket { return if count == 0 || (t.life is .Refused && len > harness.http.MOST_REFUSAL) { .End } else { .Piece } }
+    if !t.is_socket { return if count == 0 || (t.life is .Refused && len > harness.os.http.MOST_REFUSAL) { .End } else { .Piece } }
     // `WINHTTP_WEB_SOCKET_BUFFER_TYPE`
     match kind {
-        1 | 3 => if len > harness.http.MOST_MESSAGE { .Broken } else { .Part },
+        1 | 3 => if len > harness.os.http.MOST_MESSAGE { .Broken } else { .Part },
         4 => .End,
         _ => .Piece,
     }
@@ -347,20 +340,20 @@ priv fn Net.flush(mut n: Net, i: u64) needs { Calls } {
     n.fails(i, code)
 }
 
-priv fn Transfer.flush(mut t: Transfer) -> u32 needs { harness.winhttp.WinHttp } {
+priv fn Transfer.flush(mut t: Transfer) -> u32 needs { harness.windows.winhttp.WinHttp } {
     if !t.is_socket || t.saying || !(t.life is .Reading | .Resting) { return 0 }
     let .Some(h) = t.handle else { return 0 }
-    let .Some(text) = t.out.front() else { return 0 }
+    if t.out.is_empty() { return 0 }
     t.saying = true
-    harness.winhttp.WinHttp.say(h, 2, text.view_of(), text.len().to_u32())
+    harness.windows.winhttp.WinHttp.say(h, 2, t.out[0], t.out[0].len().to_u32())
 }
 
 /// Its place in `hosts`.
-priv fn Net.host(mut n: Net, url: harness.http.Url) -> Option<u64> needs { Calls } {
+priv fn Net.host(mut n: Net, url: harness.os.http.Url) -> Option<u64> needs { Calls } {
     let name = "${url.host}:${url.port}"
     for i in 0..n.hosts.len() { if n.hosts[i].name == name { return .Some(i) } }
     let .Some(session) = n.session else { return .None }
-    match move harness.winhttp.WinHttp.connect(session, harness.windows.wide(url.host), url.port, 0) {
+    match move harness.windows.winhttp.WinHttp.connect(session, harness.windows.wide(url.host), url.port, 0) {
         .Some(h) => {
             n.hosts.push_linear(Host { name, handle: move h })
             .Some(n.hosts.len() - 1)
@@ -369,16 +362,16 @@ priv fn Net.host(mut n: Net, url: harness.http.Url) -> Option<u64> needs { Calls
     }
 }
 
-const CONNECT: i32 = harness.http.CONNECT_MS.to_i32()
-const SILENCE: i32 = harness.http.SILENCE_MS.to_i32()
+const CONNECT: i32 = harness.os.http.CONNECT_MS.to_i32()
+const SILENCE: i32 = harness.os.http.SILENCE_MS.to_i32()
 
-priv fn open_session() -> Option<harness.winhttp.Handle> needs { harness.winhttp.WinHttp } {
+priv fn open_session() -> Option<harness.windows.winhttp.Handle> needs { harness.windows.winhttp.WinHttp } {
     // The system's proxy; callbacks in place of waiting.
-    let session = harness.winhttp.WinHttp.open(.Some(harness.winhttp.AGENT), 4, .None, .None, 0x1000_0000)
+    let session = harness.windows.winhttp.WinHttp.open(.Some(harness.windows.winhttp.AGENT), 4, .None, .None, 0x1000_0000)
     if session is .Some(s) {
-        let _ = harness.winhttp.WinHttp.timeouts(s, CONNECT, CONNECT, SILENCE, SILENCE)
+        let _ = harness.windows.winhttp.WinHttp.timeouts(s, CONNECT, CONNECT, SILENCE, SILENCE)
         for o in [
-            (RESPONSE_TIMEOUT, harness.http.SILENCE_MS), (PROTOCOLS, HTTP2), (HAPPY_EYEBALLS, 1), (FALSE_START, 1),
+            (RESPONSE_TIMEOUT, harness.os.http.SILENCE_MS), (PROTOCOLS, HTTP2), (HAPPY_EYEBALLS, 1), (FALSE_START, 1),
             // Ours only pass on what they are told.
             (CALLBACKS_ARE_QUICK, 1),
         ] { set(s, o.0, o.1) }
@@ -401,19 +394,19 @@ const FALSE_START: u32 = 154
 /// for each connection, and was no faster with Anthropic and OpenAI.)
 const HTTP2: u32 = 1
 
-priv fn set(h: harness.winhttp.Handle, option: u32, value: u32) needs { harness.winhttp.WinHttp } {
+priv fn set(h: harness.windows.winhttp.Handle, option: u32, value: u32) needs { harness.windows.winhttp.WinHttp } {
     let v: [u32; 1] = [value]
-    let _ = harness.winhttp.WinHttp.set(h, option, .Some(v), 4)
+    let _ = harness.windows.winhttp.WinHttp.set(h, option, .Some(v), 4)
 }
 
 /// Which transfer the callbacks of `h` are about; 0: none, they are not wanted any more.
-priv fn name(h: harness.winhttp.Handle, context: u64) needs { harness.winhttp.WinHttp } {
+priv fn name(h: harness.windows.winhttp.Handle, context: u64) needs { harness.windows.winhttp.WinHttp } {
     let v: [u32; 2] = [(context & 0xFFFF_FFFF).to_u32(), (context >> 32).to_u32()]
-    let _ = harness.winhttp.WinHttp.set(h, CONTEXT, .Some(v), 8)
+    let _ = harness.windows.winhttp.WinHttp.set(h, CONTEXT, .Some(v), 8)
 }
 
 /// What WinHTTP's error means. `why`: the flags of a certificate that was refused.
-priv fn failure(code: u32, why: u32) -> harness.http.Failure {
+priv fn failure(code: u32, why: u32) -> harness.os.http.Failure {
     match code {
         12157 | 12175 => if why & 0x20 != 0 { .Expired } else if why & 0x10 != 0 { .OtherName } else if why & 0x08 != 0 { .Distrusted } else if why & 0x04 != 0 { .Revoked } else if why & 0x7F != 0 { .Invalid } else { .NoSecurity },
         12002 => .Silent,

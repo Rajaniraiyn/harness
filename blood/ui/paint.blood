@@ -273,7 +273,7 @@ priv fn window(was: u64, cur: u64, total: u64, room: u64) -> (u64, u64) requires
 }
 
 pub fn page(size: Size) -> u64 {
-    let (n, _, _) = budget(fit(size).rows, MAX_ROWS, 0, 0)
+    let (n, _, _) = budget(size.rows, MAX_ROWS, 0, 0)
     std.num.max(n - 1, 1)
 }
 
@@ -378,7 +378,7 @@ impl harness.edit.Layout for Rows {
 
 /// By rows of the screen, keeping to the column it started from.
 pub fn Painter.vertical(mut p: Painter, b: harness.edit.Buf, prompt: str, size: Size, n: u64, up: bool) -> Option<u64> {
-    let w = fit(size).cols
+    let w = size.cols
     let (ends, row, pos) = measure(b, prompt, w)
     let col = pos.col
     if p.goal is .Some((at, c)) && at == b.at { col = c }
@@ -462,9 +462,7 @@ priv fn without_escapes(s: str) -> str {
 }
 
 priv fn mix(h: u64, s: str) -> u64 {
-    let x = h
-    for i in 0..s.len() { x = (x ^ s.byte(i).to_u64()).wrapping_mul(0x100_0000_01b3) }
-    (x ^ s.len()).wrapping_mul(0x100_0000_01b3)
+    (harness.llm.fnv(h, s) ^ s.len()).wrapping_mul(0x100_0000_01b3)
 }
 
 /// Tells whether anything but the cursor is different.
@@ -482,10 +480,10 @@ priv fn Painter.fingerprint(p: Painter, e: harness.edit.Editor, v: View) -> u64 
 }
 
 /// The region, as it is now.
-pub fn Painter.frame(mut p: Painter, e: harness.edit.Editor, v: View, size: Size, mut out: str) { p.paint(e, v, fit(size), mut out, false) }
+pub fn Painter.frame(mut p: Painter, e: harness.edit.Editor, v: View, size: Size, mut out: str) { p.paint(e, v, size, mut out, false) }
 
 /// For the last time: all of the input, and the cursor on a new line under it.
-pub fn Painter.finish(mut p: Painter, e: harness.edit.Editor, v: View, size: Size, mut out: str) { p.paint(e, v, fit(size), mut out, true) }
+pub fn Painter.finish(mut p: Painter, e: harness.edit.Editor, v: View, size: Size, mut out: str) { p.paint(e, v, size, mut out, true) }
 
 priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, mut out: str, finish: bool) {
     if p.alive && d != p.dim { p.resized(d) }

@@ -1,4 +1,4 @@
-namespace harness.console
+namespace harness.windows.console
 
 /// What comes of what a console says, in pieces of `most` characters.
 fn read(said: str, most: u64) -> str {

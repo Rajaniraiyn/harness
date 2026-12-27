@@ -41,7 +41,7 @@ priv fn System.work(mut s: System, move d: harness.os.Do) needs { Needs } {
     match move d {
         .Fetch { id, request } => s.net.send(id, move request)
         .Open { id, request } => s.net.open(id, move request)
-        .Say { id, text } => s.net.say(id, text)
+        .Say { id, text } => s.net.say(id, move text)
         .Drop(id) => s.net.drop(id)
         .Run { id, command, cwd, env } => s.programs.start(id, command, cwd, env, mut s.out)
         .Kill(id) => s.programs.kill(id)
@@ -72,7 +72,7 @@ pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> 
         s.link.waits(mut s.all)
         let links = s.all.len()
         let first = if s.out.is_empty() { std.num.min(until, std.num.min(s.programs.deadline(), s.net.deadline())) } else { 0 }
-        s.net.wait(mut s.all, patience(first))
+        s.net.wait(mut s.all, if harness.os.patience(first) is .Some(ms) { ms.to_i32() } else { -1 })
         // From the last part on: what one of them does changes the number of its own only.
         s.link.took(s.all[programs..links], mut s.out)
         s.programs.took(s.all[2..programs], mut s.out)
@@ -99,11 +99,4 @@ priv fn System.told(mut s: System) needs { Needs } {
         s.console = .Some(mine)
     }
     if s.signals.ends_by is .Some(_) && !all.is_empty() { s.out.push(.Unwanted) }
-}
-
-/// In milliseconds, and not too short. -1: for ever.
-priv fn patience(until: u64) -> i32 needs { std.sys.Clock } {
-    if until == harness.os.NEVER { return -1 }
-    let ms = (until.saturating_sub(std.sys.Clock.now()) + 999_999) / 1_000_000
-    std.num.min(ms, 0x7FFF_FFFF).to_i32()
 }

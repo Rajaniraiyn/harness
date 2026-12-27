@@ -104,12 +104,11 @@ pub struct Keys {
     priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The last of them came then, and nothing can be said about them until `due`.
     priv came: u64 = 0
-    priv due: u64 = NEVER
+    priv due: u64 = harness.os.NEVER
     /// In a paste: up to there its end is not in `bytes`.
     priv pasted: Option<u64> = .None
 }
 
-const NEVER: u64 = 0xffff_ffff_ffff_ffff
 
 pub fn Keys.new() -> Keys { Keys {} }
 
@@ -124,7 +123,7 @@ pub fn Keys.push(mut k: Keys, bytes: [u8], now: u64) {
 pub fn Keys.deadline(k: Keys) -> u64 { k.due }
 
 pub fn Keys.next(mut k: Keys, now: u64) -> Option<harness.edit.Action> {
-    k.due = NEVER
+    k.due = harness.os.NEVER
     let at: u64 = 0
     let what: Option<harness.edit.Action> = loop {
         if k.pasted is .Some(from) { break k.paste(from) }

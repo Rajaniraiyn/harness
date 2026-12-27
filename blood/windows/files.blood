@@ -48,7 +48,7 @@ pub layer harness.os.Files.Windows: harness.os.Files needs { Kernel } {
     }
 
     fn append(path: str, at: u64, bytes: [u8]) fails { harness.os.Trouble } {
-        if at == 0 { folders(harness.windows.above(path))? }
+        if at == 0 { folders(harness.os.path.above(path) ?? "")? }
         // To add to it, and to see how long it is.
         let h = open(path, 0x84, if at == 0 { 4 } else { 3 }, 0)?
         if length(h) != at {
@@ -110,7 +110,7 @@ priv fn length(h: u64) -> u64 needs { Kernel } {
     n[0]
 }
 
-priv fn write_all(h: u64, bytes: [u8]) -> bool needs { Kernel } {
+pub fn write_all(h: u64, bytes: [u8]) -> bool needs { Kernel } {
     let at = 0u64
     while at < bytes.len() {
         let some = bytes[at..at + std.num.min(bytes.len() - at, MOST)]
@@ -129,21 +129,14 @@ priv fn real(path: str) -> str needs { Kernel } {
     name ?? path.clone()
 }
 
-/// The folder it is in.
-priv fn above(path: str) -> str {
-    let i = path.len()
-    while i > 0 && path.byte(i - 1) != '\\' && path.byte(i - 1) != '/' { i -= 1 }
-    path[..i.saturating_sub(1)].clone()
-}
-
 /// Makes the folder, and those it is in.
 priv fn folders(dir: str) needs { Kernel } fails { harness.os.Trouble } {
     if dir.is_empty() || Kernel.folder(whole(dir), 0) != 0 { return }
     let code = Kernel.last_error()
     // It is there. (A drive says that it may not be made.)
     if code == 183 || code == 5 { return }
-    let up = above(dir)
-    if code != 3 || up.len() >= dir.len() { fail trouble(code) }
+    let .Some(up) = harness.os.path.above(dir) else { fail trouble(code) }
+    if code != 3 { fail trouble(code) }
     folders(up)?
     if Kernel.folder(whole(dir), 0) == 0 && Kernel.last_error() != 183 { fail trouble(Kernel.last_error()) }
 }

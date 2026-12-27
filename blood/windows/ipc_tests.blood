@@ -1,5 +1,5 @@
 /// Both ends of the pipe in one process. (Hubs that race for the name are in `finding_tests`.)
-namespace harness.ipc
+namespace harness.windows.ipc
 
 linear struct End { port: harness.windows.Port, link: Link, out: Vec<harness.os.Event> = [] }
 
@@ -44,12 +44,12 @@ priv fn pair(nth: u64) -> (End, End) needs { harness.windows.Kernel, std.test.As
     let pipe = good(try harness.windows.Pipe.open(d.name))
     assert pipe.is_of(harness.windows.user())
     let hub = End { port: harness.windows.Port.new(), link: Link { all: Vec.new_linear(), door: .Some(move d) } }
-    harness.ipc.Link.add(mut hub.link, hub.port, move first, .Listens, mut hub.out)
+    harness.windows.ipc.Link.add(mut hub.link, hub.port, move first, .Listens, mut hub.out)
     assert hub.out[0] is .Joined { conn: 1 }
     hub.out.clear()
     assert pipe.first(1000) == .Some(true)
     let front = End { port: harness.windows.Port.new(), link: Link { all: Vec.new_linear(), door: .None } }
-    harness.ipc.Link.add(mut front.link, front.port, move pipe, .Waits, mut front.out)
+    harness.windows.ipc.Link.add(mut front.link, front.port, move pipe, .Waits, mut front.out)
     (move hub, move front)
 }
 

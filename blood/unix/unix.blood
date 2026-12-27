@@ -264,7 +264,7 @@ pub fn machine() -> harness.os.Machine needs { C, std.os.Libc, std.sys.Env } {
     harness.os.Machine {
         name: "${if std.os.target() is .MacOs { "macos" } else { "linux" }} $processor",
         shell: if harness.unix.shell.find().ends_with("bash") { "bash" } else { "sh" },
-        state, scratch, cwd: cwd(), env: environment(),
+        state, scratch, cwd: cwd(), env: harness.os.environment(),
         // (The first program of a terminal has no shell that would let it go on again.)
         jobs: C.getpgrp() != C.getsid(0),
     }
@@ -295,10 +295,4 @@ priv fn text(b: [u8]) -> str {
 pub fn folder(name: str) -> Option<str> needs { std.sys.Env } {
     let v = std.sys.Env.var(name)?
     if v.starts_with("/") { .Some(v) } else { .None }
-}
-
-priv fn environment() -> Vec<str> needs { std.sys.Env } {
-    let all: Vec<str> = []
-    for e in std.sys.Env.vars_bytes() { all.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
-    all
 }

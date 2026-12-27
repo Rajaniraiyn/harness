@@ -32,7 +32,6 @@ const WORTH: u64 = 10_000
 /// and for how long. (To read a prompt from the cache costs from a tenth to a fortieth of writing
 /// it anew; at Anthropic it takes six times.)
 const WARM: u64 = 1800 * SECOND
-pub const NEVER: u64 = std.u64.MAX
 
 /// Behind the task of an agent that works for another.
 const REPORT: str = "Nobody can answer questions. Whoever asked reads your last reply and nothing else: report what you found or did, and what did not work."
@@ -80,8 +79,7 @@ fn Io.id(mut io: Io) -> u64 {
 }
 
 fn Io.at(io: Io, conn: u64) -> Option<u64> {
-    for i in 0..io.conns.len() { if io.conns[i].id == conn && !io.conns[i].closing { return .Some(i) } }
-    .None
+    io.conns.find_index { c => c.id == conn && !c.closing }
 }
 
 fn Io.tell(mut io: Io, conn: u64, t: harness.proto.Tell) {
@@ -104,9 +102,7 @@ fn Io.tell_all(mut io: Io, session: u64, t: harness.proto.Tell) {
 fn Io.is_behind(io: Io, session: u64) -> bool { io.conns.any { c => c.session == session && c.out.len() > BEHIND } }
 
 fn Io.viewers(io: Io, session: u64) -> u64 {
-    let n: u64 = 0
-    for c in io.conns { if c.session == session && !c.closing { n += 1 } }
-    n
+    io.conns.count { c => c.session == session && !c.closing }
 }
 
 pub struct Hub {
@@ -195,7 +191,7 @@ pub fn Hub.tick(mut h: Hub, now: u64) needs { Disk } {
 
 /// When to call that.
 pub fn Hub.deadline(h: Hub) -> u64 {
-    let at = if h.idle is .Some(since) { since + IDLE } else { NEVER }
+    let at = if h.idle is .Some(since) { since + IDLE } else { harness.os.NEVER }
     for s in h.sessions { at = std.num.min(at, s.deadline(h.io)) }
     for c in h.io.conns { if c.session == 0 && !c.closing { at = std.num.min(at, c.since + GREETING) } }
     at
@@ -229,20 +225,20 @@ fn Hub.settle(mut h: Hub) needs { Disk } {
         h.sessions[i].save(mut h.io)
         let s = h.sessions[i].id
         let keep = h.background && !h.sessions[i].quit && (h.sessions[i].is_busy() || !h.sessions[i].log.events.is_empty())
-        if h.io.viewers(s) == 0 && !keep { h.end(s) }
+        if h.io.viewers(s) == 0 && !keep { h.end(s, true) }
     }
     let busy = !h.io.conns.is_empty()
     for s in h.sessions { busy = busy || s.is_busy() || !s.runs.is_empty() }
     if busy { h.idle = .None } else if h.idle is .None { h.idle = .Some(h.io.now) }
 }
 
-/// A session is over, with those who work for it.
-fn Hub.end(mut h: Hub, session: u64) needs { Disk } {
+/// Those who work for a session are over, and it too if `itself`.
+fn Hub.end(mut h: Hub, session: u64, itself: bool) needs { Disk } {
     let i = h.sessions.len()
     while i > 0 {
         i -= 1
         let is_its = h.sessions[i].works_for is .Some((by, _)) && by == session
-        if h.sessions[i].id != session && !is_its { continue }
+        if !is_its && !(itself && h.sessions[i].id == session) { continue }
         h.sessions[i].stop(mut h.io)
         let _ = h.sessions.try_remove(i)
     }
@@ -263,20 +259,14 @@ fn Hub.pass_on(mut h: Hub, move n: News) needs { Disk } {
         .Report { from, to, nth, answer } => {
             let .Some(f) = h.find(from) else { return }
             let took = h.sessions[f].agent.total
-            h.end(from)
+            h.end(from, true)
             let .Some(i) = h.find(to) else { return }
             h.sessions[i].hired -= 1
             h.sessions[i].agent.turn.add(took)
             h.sessions[i].agent.total.add(took)
             h.sessions[i].answer(nth, move answer, mut h.io)
         }
-        .Dismiss { by } => {
-            let i = h.sessions.len()
-            while i > 0 {
-                i -= 1
-                if i < h.sessions.len() && h.sessions[i].works_for is .Some((of, _)) && of == by { h.end(h.sessions[i].id) }
-            }
-        }
+        .Dismiss { by } => h.end(by, false),
     }
 }
 
@@ -288,7 +278,6 @@ fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { Disk } {
     match ask {
         .Open(open) => {
             if at is .Some(_) { return h.io.tell(conn, .Answer("already open")) }
-            if open.version != harness.proto.VERSION { return h.refuse(conn, "another version of harness is running") }
             let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(open.env)
             match move config {
                 .Err(e) => h.refuse(conn, e.why),
@@ -335,8 +324,7 @@ fn Hub.refuse(mut h: Hub, conn: u64, why: str) {
 }
 
 fn Hub.find(h: Hub, session: u64) -> Option<u64> {
-    for i in 0..h.sessions.len() { if h.sessions[i].id == session { return .Some(i) } }
-    .None
+    h.sessions.find_index { s => s.id == session }
 }
 
 fn Hub.open(mut h: Hub, conn: u64, open: harness.proto.Open, config: harness.config.Config) needs { Disk } {
@@ -346,7 +334,7 @@ fn Hub.open(mut h: Hub, conn: u64, open: harness.proto.Open, config: harness.con
         id: h.next, cwd: open.cwd.clone(), env: open.env.clone(), providers: config.providers.clone(), compact: config.compact, scratch: h.machine.scratch.clone(),
         agent: harness.agent.Agent.new(move provider, h.prompt(open.cwd)), kept: harness.store.Log.new(h.machine.state, open.cwd),
     }
-    if !config.model.is_empty() { let _ = s.select(config.model, true, h.io) }
+    if !config.model.is_empty() { let _ = try s.select(config.model, true, h.io) }
     h.sessions.push(move s)
     h.join(h.sessions.len() - 1, conn)
 }
@@ -364,7 +352,7 @@ fn Hub.resume(mut h: Hub, from: u64, name: str) -> Option<u64> needs { Disk } {
     s.cwd = old.log.cwd.clone()
     s.title = old.about.title.clone()
     s.load(move old)
-    if !s.has_model() && h.sessions[from].has_model() { let _ = s.select(h.sessions[from].model().name, true, h.io) }
+    if !s.has_model() && h.sessions[from].has_model() { let _ = try s.select(h.sessions[from].model().name, true, h.io) }
     h.sessions.push(move s);
     .Some(h.sessions.len() - 1)
 }
@@ -379,7 +367,7 @@ fn Hub.join(mut h: Hub, i: u64, conn: u64) {
     h.io.conns[c].viewer = h.sessions[i].next
     let left: u64 = 0
     for s in h.sessions { if s.id != session && s.works_for is .None && s.cwd == h.sessions[i].cwd && h.io.viewers(s.id) == 0 { left += 1 } }
-    h.io.tell(conn, .Opened { session, viewer: h.sessions[i].next, background: h.background, left })
+    h.io.tell(conn, .Opened { viewer: h.sessions[i].next, background: h.background, left })
     h.io.tell(conn, .Model(h.sessions[i].model()))
     for e in h.sessions[i].log.events { h.io.tell(conn, .Event(e.clone())) }
 }
@@ -410,9 +398,9 @@ pub fn Hub.is_sound(h: Hub) -> bool {
         // A turn waits for something: a response, its commands, the time.
         let waited = s.hired > 0 || s.runs.any({ r => r.nth is .Some(_) })
         let waits = match s.agent.state { 
-            .Idle => s.fetch == 0 && !waited && s.retry == NEVER && s.summing is .None,
+            .Idle => s.fetch == 0 && !waited && s.retry == harness.os.NEVER && s.summing is .None,
             .Calling(_) => s.fetch != 0,
-            .Waiting(_) => s.retry != NEVER,
+            .Waiting(_) => s.retry != harness.os.NEVER,
             .Running => waited,
         }
         if !waits { return false }

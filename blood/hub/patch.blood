@@ -105,7 +105,7 @@ priv fn place(text: str, change: Change, mut found: Vec<Found>) fails { Refused 
 }
 
 /// `text` with `\n` for line endings.
-priv fn flat(text: str) -> str { if harness.text.has(text, "\r\n") { text.replace("\r\n", "\n") } else { text.clone() } }
+priv fn flat(text: str) -> str { harness.text.swap(text, "\r\n", "\n") }
 
 priv fn line(text: str, at: u64) -> u64 { 1 + count(text[..at], '\n') }
 
@@ -139,7 +139,7 @@ fn made(text: str, changes: Vec<Found>) -> Vec<u8> {
             if is_start { out.push_bytes(b[done..at]) }
         }
         done = at
-        if returns { out.push_str(c.new.replace("\n", "\r\n")) } else { out.push_str(c.new) }
+        if returns { out.push_str(harness.text.swap(c.new, "\n", "\r\n")) } else { out.push_str(c.new) }
     }
     out.push_bytes(b[done..])
     out.into_vec()
@@ -150,8 +150,7 @@ priv fn common(a: str, b: str) -> (u64, u64) {
     let x: [u8] = a
     let y: [u8] = b
     let most = std.num.min(x.len(), y.len())
-    let start: u64 = 0
-    while start < most && x[start] == y[start] { start += 1 }
+    let start = std.bytes.common_prefix_len(x, y)
     let end: u64 = 0
     while end < most - start && x[x.len() - 1 - end] == y[y.len() - 1 - end] { end += 1 };
     (start, end)
@@ -202,12 +201,7 @@ priv fn closest(text: str, old: str) -> str {
 
 priv fn short(line: str) -> str { line[..line.floor_char_boundary(std.num.min(line.len(), LINE))].clone() }
 
-/// Where the line starts that `at` is in, and where it ends, with what ends it.
-priv fn begins(text: str, at: u64) -> u64 {
-    let i = at
-    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
-    i
-}
+/// Where the line ends that `at` is in, with what ends it.
 priv fn ends(text: str, at: u64) -> u64 { std.num.min(std.text.find_byte_in(text, at, text.len(), '\n') + 1, text.len()) }
 
 /// The changes as a unified diff, as much of it as is worth showing.
@@ -218,7 +212,7 @@ fn diff(text: str, changes: Vec<Found>) -> str {
     let i: u64 = 0
     while i < changes.len() {
         // The lines it is in, and what else changes in those.
-        let from = begins(text, changes[i].from)
+        let from = harness.text.line_start(text, changes[i].from)
         let at = from
         let to = from
         let new = ""
@@ -236,9 +230,9 @@ fn diff(text: str, changes: Vec<Found>) -> str {
         let old = text[from..to].clone()
         if old == new { continue }
         let (same, tail) = common(old, new)
-        let head = begins(old, same)
+        let head = harness.text.line_start(old, same)
         let (a, b) = (old.len() - tail, new.len() - tail)
-        if begins(old, a) != a || begins(new, b) != b {
+        if harness.text.line_start(old, a) != a || harness.text.line_start(new, b) != b {
             let more = ends(old, a) - a
             a += more
             b += more
@@ -246,10 +240,10 @@ fn diff(text: str, changes: Vec<Found>) -> str {
         let (gone, come) = (lines(old[head..a], std.u64.MAX), lines(new[head..b], std.u64.MAX))
         let (start, end) = (from + head, from + a)
 
-        let next = if i < changes.len() { begins(text, changes[i].from) } else { text.len() }
+        let next = if i < changes.len() { harness.text.line_start(text, changes[i].from) } else { text.len() }
         let (before, after) = (start, end)
         for _ in 0..AROUND {
-            if before > done { before = std.num.max(begins(text, before - 1), done) }
+            if before > done { before = std.num.max(harness.text.line_start(text, before - 1), done) }
             if after < next { after = ends(text, after) }
         }
         let passed = lines(text[done..before], std.u64.MAX).len()

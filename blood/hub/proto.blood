@@ -4,8 +4,8 @@
 /// to it, so all who watch a session see the same.
 namespace harness.proto
 
-/// Both sides have to have the same.
-pub const VERSION: u64 = 3
+/// Both sides have to have the same: it is part of where the hub is found.
+pub const VERSION: u64 = 4
 
 /// Who says that a command in the background ended, and who said what is on disk.
 pub const NOBODY: u64 = 0
@@ -14,7 +14,6 @@ pub const SOMEBODY: u64 = std.u64.MAX
 /// Where and as what a session runs. Always the first thing said.
 @derive(Eq, harness.wire.Wire)
 pub struct Open {
-    pub version: u64 = VERSION
     pub cwd: str = ""
     /// `NAME=value`: what the tools run with, keys included, so not to be shown.
     pub env: Vec<str> = []
@@ -80,15 +79,10 @@ pub enum Which { Running(u64), Saved(str) }
 @derive(Eq, harness.wire.Wire)
 pub struct Info { pub which: Which, pub cwd: str, pub title: str, pub busy: bool, pub viewers: u64, pub ago: u64 }
 
-/// A message somebody said.
-@derive(Eq, harness.wire.Wire)
-pub struct Point { pub at: u64, pub text: str }
-
 @derive(Eq, harness.wire.Wire)
 pub enum Tell {
     /// You watch this session. Its model and its log follow.
     Opened {
-        session: u64,
         /// Your number in it (see `Event.Said`).
         viewer: u64,
         /// It can go on without anybody watching.
@@ -106,9 +100,9 @@ pub enum Tell {
     Offers { models: Vec<Offer>, errors: Vec<str> },
     Sessions(Vec<Info>),
     /// The oldest first.
-    Points(Vec<Point>),
-    /// Messages the model never hears of. They come after the first `kept` it did not hear yet.
-    Unsaid { kept: u64, texts: Vec<str> },
+    Points(Vec<str>),
+    /// Messages the model never hears of.
+    Unsaid(Vec<str>),
     /// How long the conversation is, and all it took.
     Usage { context: u64, usage: harness.llm.Usage },
     Event(Event),

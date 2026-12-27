@@ -6,23 +6,23 @@ pub linear struct System {
     port: Port
     /// What came and was not told yet.
     out: Vec<harness.os.Event> = []
-    programs: harness.shell.Programs
-    link: harness.ipc.Link
-    net: harness.net.Net
+    programs: harness.windows.shell.Programs
+    link: harness.windows.ipc.Link
+    net: harness.windows.net.Net
     /// Not for a hub: its input is the way to a front end.
-    console: Option<harness.console.Console> = .None
+    console: Option<harness.windows.console.Console> = .None
 }
 
-pub fn System.open(side: harness.os.Side) -> System needs { harness.net.Calls, std.os.Libc } fails { harness.os.Unreachable } {
+pub fn System.open(side: harness.os.Side) -> System needs { harness.windows.net.Calls, std.os.Libc } fails { harness.os.Unreachable } {
     let port = Port.new()
     errdefer port.close()
     let out: Vec<harness.os.Event> = []
-    let link = harness.ipc.Link.new(port, side, mut out)?
-    let console: Option<harness.console.Console> = if side is .Hub(_) { .None } else { .Some(harness.console.Console.new(port.raw())) }
-    System { net: harness.net.Net.new(port), port: move port, out: move out, programs: harness.shell.Programs.new(), link: move link, console }
+    let link = harness.windows.ipc.Link.new(port, side, mut out)?
+    let console: Option<harness.windows.console.Console> = if side is .Hub(_) { .None } else { .Some(harness.windows.console.Console.new(port.raw())) }
+    System { net: harness.windows.net.Net.new(port), port: move port, out: move out, programs: harness.windows.shell.Programs.new(), link: move link, console }
 }
 
-pub fn System.close(move s: System) needs { harness.net.Calls, std.os.Libc } {
+pub fn System.close(move s: System) needs { harness.windows.net.Calls, std.os.Libc } {
     let System { port, programs, link, net, console, .. } = move s
     if console is .Some(c) { c.close() }
     link.close()
@@ -33,11 +33,11 @@ pub fn System.close(move s: System) needs { harness.net.Calls, std.os.Libc } {
 
 pub fn System.size(s: System) -> (u64, u64) { if s.console is .Some(c) { c.size() } else { (0, 0) } }
 
-priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.net.Calls, std.os.Libc, std.sys.Env } {
+priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.windows.net.Calls, std.os.Libc, std.sys.Env } {
     match move d {
         .Fetch { id, request } => s.net.send(id, move request)
         .Open { id, request } => s.net.open(id, move request)
-        .Say { id, text } => s.net.say(id, text)
+        .Say { id, text } => s.net.say(id, move text)
         .Drop(id) => s.net.drop(id)
         .Run { id, command, cwd, env } => s.programs.start(s.port, id, command, cwd, env, mut s.out)
         .Kill(id) => s.programs.kill(id)
@@ -54,11 +54,11 @@ priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.net.Ca
 }
 
 /// Does all that, and waits until something has come: all of that. Nothing: it is that late.
-pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> Vec<harness.os.Event> needs { harness.net.Calls, std.os.Libc, std.sys.Clock, std.sys.Env } {
+pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> Vec<harness.os.Event> needs { harness.windows.net.Calls, std.os.Libc, std.sys.Clock, std.sys.Env } {
     for d in move todo { s.work(move d) }
     loop {
         let first = if s.out.is_empty() { std.num.min(until, s.programs.deadline()) } else { 0 }
-        if s.port.take(patience(first)) is .Some(packet) {
+        if s.port.take(harness.os.patience(first)) is .Some(packet) {
             s.took(packet)
             continue
         }
@@ -68,23 +68,16 @@ pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> 
     }
 }
 
-priv fn System.took(mut s: System, packet: Packet) needs { harness.net.Calls, std.sys.Clock } {
+priv fn System.took(mut s: System, packet: Packet) needs { harness.windows.net.Calls, std.sys.Clock } {
     match part(packet.key) {
-        harness.net.PART => s.net.took(packet, mut s.out)
-        harness.shell.PART => s.programs.took(packet, mut s.out)
-        harness.ipc.PART => s.link.took(s.port, packet, mut s.out)
-        harness.console.PART => if std.mem.take(mut s.console) is .Some(c) {
+        harness.windows.net.PART => s.net.took(packet, mut s.out)
+        harness.windows.shell.PART => s.programs.took(packet, mut s.out)
+        harness.windows.ipc.PART => s.link.took(s.port, packet, mut s.out)
+        harness.windows.console.PART => if std.mem.take(mut s.console) is .Some(c) {
             let mine = move c
             mine.took(packet, mut s.out)
             s.console = .Some(move mine)
         }
         _ => {}
     }
-}
-
-/// In milliseconds, and not too short.
-priv fn patience(until: u64) -> Option<u32> needs { std.sys.Clock } {
-    if until == harness.os.NEVER { return .None }
-    let ms = (until.saturating_sub(std.sys.Clock.now()) + 999_999) / 1_000_000
-    .Some(std.num.min(ms, 0x7FFF_FFFF).to_u32())
 }

@@ -30,11 +30,7 @@ pub fn continues(s: str) -> bool {
     (s.len() - i) % 2 == 1
 }
 
-pub fn line_start(s: str, at: u64) -> u64 {
-    let i = at
-    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
-    i
-}
+pub fn line_start(s: str, at: u64) -> u64 { harness.text.line_start(s, at) }
 
 pub fn line_end(s: str, at: u64) -> u64 { std.text.find_byte_in(s, at, s.len(), '\n') }
 
@@ -57,8 +53,7 @@ priv fn on_over(s: str, from: u64, word: bool) -> u64 {
 
 /// The token that has `at` strictly inside.
 priv fn Buf.inside(b: Buf, at: u64) -> Option<u64> {
-    for i in 0..b.tokens.len() { if b.tokens[i].start < at && at < b.tokens[i].end { return .Some(i) } }
-    .None
+    b.tokens.find_index { t => t.start < at && at < t.end }
 }
 
 pub fn Buf.token_ends(b: Buf, at: u64) -> bool { b.tokens.any { t => t.end == at } }
@@ -256,7 +251,6 @@ priv fn Kills.add(mut k: Kills, text: str, left: bool, join: bool) {
 
 const ENTRIES: u64 = 1000
 const ENTRY_BYTES: u64 = 1_048_576
-pub const HISTORY_HEADER: str = "# harness history v1\n"
 
 pub struct History {
     /// Oldest first; none is empty or the same as the one before.
@@ -272,7 +266,7 @@ pub fn History.len(h: History) -> u64 { h.entries.len() }
 
 /// One entry of the file.
 pub fn encode(line: str) -> str {
-    let out = if line.starts_with("#") { "\\" } else { "" }
+    let out = ""
     let run: u64 = 0
     for i in 0..line.len() {
         let c = line.byte(i)
@@ -289,15 +283,14 @@ pub fn encode(line: str) -> str {
 
 priv fn decode(raw: str) -> str {
     let s = raw.strip_suffix("\r") ?? raw
-    if s.starts_with("#") { return "" }
     let out = std.text.with_capacity(s.len())
     let i: u64 = 0
     let run: u64 = 0
     while i + 1 < s.len() {
         let c = s.byte(i + 1)
-        if s.byte(i) == '\\' && (c == '\\' || c == 'n' || (c == '#' && i == 0)) {
+        if s.byte(i) == '\\' && (c == '\\' || c == 'n') {
             out.push(s[run..i])
-            out.push(if c == 'n' { "\n" } else if c == '#' { "#" } else { "\\" })
+            out.push(if c == 'n' { "\n" } else { "\\" })
             i += 2
             run = i
         } else { i += 1 }
@@ -311,8 +304,7 @@ pub fn History.read(file: [u8]) -> History {
     let h = History {}
     let end = file.len()
     loop {
-        let from = end
-        while from > 0 && file[from - 1] != '\n' { from -= 1 }
+        let from = harness.text.line_start(file, end)
         let line = decode(std.text.from_utf8_lossy(file[from..end]))
         let n = h.entries.len()
         if !line.is_empty() && !(n > 0 && h.entries[n - 1] == line) {
@@ -329,7 +321,7 @@ pub fn History.read(file: [u8]) -> History {
 }
 
 pub fn History.write(h: History) -> str {
-    let out = HISTORY_HEADER.clone()
+    let out = ""
     for e in h.entries { out.push(encode(e)) }
     out
 }

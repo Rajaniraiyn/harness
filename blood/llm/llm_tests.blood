@@ -64,7 +64,7 @@ priv fn read(api: Api, body: [u8], cut: u64) -> (Draft, str) fails { Error } {
         at = next
     }
     let text = ""
-    for s in show { match s { .Text(t) => text.push(t), .Thinking(t) => if !t.is_empty() { text.push("<$t>") }, .Calling(t) => text.push("[$t]") } }
+    for s in show { match s.kind { .Text => text.push(s.text), .Thinking => if !s.text.is_empty() { text.push("<${s.text}>") }, _ => text.push("[${s.text}]") } }
     (move d, move text)
 }
 
@@ -230,4 +230,21 @@ test "a line is told only what is new, if the server knows the rest" {
 test "a prompt that is too long is known as such" {
     assert refusal(400, r#"{"error":{"message":"Prompt is too long: 9 tokens"}}"#, 0).too_long && refusal(413, "input length exceeds", 0).too_long
     assert !refusal(400, r#"{"error":{"message":"no"}}"#, 0).too_long && !refusal(500, "context window", 0).too_long
+}
+
+test "a reply is read as it was written" {
+    let r = Reply {
+        api: .OpenAi, base: "https://x", model: "m", id: "r\"1", keeps: 5000, stop: .Unfinished, usage: Usage { input: 7, cost: 9, priced: false },
+        blocks: [Block { kind: .Thinking, native: "s\\g" }, Block { kind: .Call, text: "{\"a\":1", id: "c", name: "shell" }, Block { kind: .Raw, name: "text", native: "[]" }, Block { kind: .Text, text: "é\n\"0\"" }],
+    }
+    let w = std.bytes.Bytes.new()
+    harness.json.Write.write(r, mut w)
+    let back: Reply = harness.json.read(w)?
+    assert back.api == r.api && back.base == r.base && back.model == r.model && back.id == r.id && back.keeps == r.keeps
+    assert back.blocks == r.blocks && back.stop == r.stop && back.usage == r.usage
+    let all: Vec<Answer> = [Answer { text: "" }, Answer { text: "no", is_error: true }]
+    w.clear()
+    harness.json.Write.write(all, mut w)
+    let again: Vec<Answer> = harness.json.read(w)?
+    assert again == all && std.bytes.eq(w, "[{},{\"text\":\"no\",\"is_error\":true}]")
 }

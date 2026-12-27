@@ -1,6 +1,6 @@
 /// The life of a command, whatever the system: what is heard of it, and what is then to be done.
 /// `command_tests` takes it through everything that can happen.
-namespace harness.command
+namespace harness.os.command
 
 /// Its output is read by a model: no colors, no pagers, no editors.
 const VARS: [str; 5] = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true"]
@@ -15,7 +15,7 @@ pub fn variables(env: Vec<str>, any_case: bool) -> Vec<str> {
 
 /// Whether two `NAME=value` have one name.
 priv fn is_same_name(a: str, b: str, any_case: bool) -> bool {
-    let n = a.find("=") ?? a.len()
+    let n = harness.text.find(a, "=") ?? a.len()
     b.len() > n && b.byte(n) == '=' && (b[..n] == a[..n] || (any_case && b[..n].eq_ignore_ascii_case(a[..n])))
 }
 

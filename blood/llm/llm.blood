@@ -4,7 +4,7 @@
 /// `Api`; what each says is in `anthropic.blood` and `openai.blood`.
 namespace harness.llm
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, harness.json.Read, harness.json.Write)
 pub enum Api { Anthropic, OpenAi }
 
 /// A server and how to talk to it.
@@ -107,11 +107,11 @@ priv fn number(b: [u8], mut at: u64) -> u64 {
     n
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, harness.json.Read, harness.json.Write)
 pub enum Kind { Text, Thinking, Call, Raw }
 
 /// A piece of a reply.
-@derive(Eq)
+@derive(Eq, harness.json.Read, harness.json.Write)
 pub struct Block {
     pub kind: Kind
     /// What it says; of a call, its input (JSON).
@@ -126,8 +126,12 @@ pub struct Block {
 @derive(Eq)
 pub enum Stop { Unfinished, End, Tools, Length, Refused(str), Other(str) }
 
+// (Later on it only matters whether it was all.)
+impl harness.json.Write for Stop { fn write(s: Stop, mut w: std.bytes.Bytes) { harness.json.put_text(mut w, if s is .Unfinished { "unfinished" } else { "" }) } }
+impl harness.json.Read for Stop { fn read(at: Option<harness.json.Value>) -> Stop { if at is .Some(_) { .Unfinished } else { .End } } }
+
 /// Tokens. `cached` and `written` are part of `input`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, harness.json.Read, harness.json.Write)
 pub struct Usage {
     pub input: u64 = 0
     pub cached: u64 = 0
@@ -148,6 +152,7 @@ pub fn Usage.add(mut u: Usage, more: Usage) {
     u.priced = u.priced && more.priced
 }
 
+@derive(harness.json.Read, harness.json.Write)
 pub struct Reply {
     pub api: Api
     /// Whose it is: `native` parts mean nothing to another server.
@@ -194,7 +199,7 @@ pub fn Reply.text(r: Reply) -> str {
 }
 
 /// What a tool call came to.
-@derive(Eq)
+@derive(Eq, harness.json.Read, harness.json.Write)
 pub struct Answer {
     pub text: str
     pub is_error: bool = false
@@ -331,11 +336,7 @@ pub fn size(parts: [str]) -> u64 {
 }
 
 priv fn Provider.headers(to: Provider) -> Vec<str> {
-    let out: Vec<str> = []
-    if to.api is .Anthropic {
-        out.push("anthropic-version: 2026-10-21")
-        if to.is_first_party() { out.push("anthropic-beta: server-side-fallback-2026-07-01") }
-    }
+    let out = if to.api is .Anthropic { anthropic_headers(to) } else { Vec<str>.new() }
     if to.key.len() > 0 { out.push(if to.api is .OpenAi || to.bearer { "authorization: Bearer ${to.key}" } else { "x-api-key: ${to.key}" }) }
     out
 }
@@ -449,14 +450,10 @@ fn input(text: str) -> str {
 // ── what comes back ─────────────────────────────────────────────────────────
 
 /// What a piece of a stream adds, for the user to see.
+/// `text`: of thinking, empty where it begins (there may never be any to see); of a call that it
+/// begins to write, the tool.
 @derive(Eq)
-pub enum Delta {
-    Text(str),
-    /// Empty where it begins: there may never be any to see.
-    Thinking(str),
-    /// It begins to write a call to this tool.
-    Calling(str),
-}
+pub struct Delta { pub kind: Kind, pub text: str }
 
 /// A reply as it comes in.
 pub struct Draft {
@@ -502,42 +499,20 @@ fn Draft.slot(d: Draft, number: u64) -> u64 fails { Error } {
 }
 
 fn Draft.begin(mut d: Draft, number: u64, move b: Block, mut show: Vec<Delta>) {
-    match b.kind {
-        .Text => if b.text.len() > 0 { show.push(.Text(b.text.clone())) },
-        .Thinking => show.push(.Thinking(b.text.clone())),
-        .Call => show.push(.Calling(b.name.clone())),
-        .Raw => {}
-    }
+    if !(b.kind is .Raw) && !(b.kind is .Text && b.text.is_empty()) { show.push(Delta { kind: b.kind, text: if b.kind is .Call { b.name.clone() } else { b.text.clone() } }) }
     d.numbers.push(number)
     d.reply.blocks.push(move b)
 }
 
 fn Draft.grow(mut d: Draft, number: u64, more: str, mut show: Vec<Delta>) fails { Error } {
     let i = d.slot(number)?
-    if d.reply.blocks[i].kind is .Raw { return }
+    let kind = d.reply.blocks[i].kind
+    if kind is .Raw { return }
     d.reply.blocks[i].text.push(more)
-    match d.reply.blocks[i].kind {
-        // (Pieces of the same thing are shown as one.)
-        .Text => if show.len() > 0 && show[show.len() - 1] is .Text(_) { join(mut show, more) } else { show.push(.Text(more.clone())) },
-        .Thinking => if show.len() > 0 && show[show.len() - 1] is .Thinking(_) { join(mut show, more) } else { show.push(.Thinking(more.clone())) },
-        _ => {}
-    }
-}
-
-priv fn join(mut show: Vec<Delta>, more: str) {
-    match show.try_pop() {
-        .Some(.Text(t)) => {
-            let all = move t
-            all.push(more)
-            show.push(.Text(move all))
-        }
-        .Some(.Thinking(t)) => {
-            let all = move t
-            all.push(more)
-            show.push(.Thinking(move all))
-        }
-        _ => {}
-    }
+    if kind is .Call { return }
+    // (Pieces of the same thing are shown as one.)
+    let n = show.len()
+    if n > 0 && show[n - 1].kind == kind { show[n - 1].text.push(more) } else { show.push(Delta { kind, text: more.clone() }) }
 }
 
 /// What an error document says: `error.message`, a plain `error`, or `message`.
@@ -559,10 +534,7 @@ const LONG: [str; 9] = [
     "maximum prompt length", "input is too long", "input length", "too many tokens",
 ]
 
-fn is_too_long(error: str) -> bool {
-    let all = std.text.ascii_lower_str(error)
-    LONG.any { w => harness.text.has(all, w) }
-}
+fn is_too_long(error: str) -> bool { LONG.any { w => harness.text.place(error, w) is .Some(_) } }
 
 /// What a response other than a stream says went wrong.
 pub fn refusal(status: u64, body: [u8], wait_ms: u64) -> Error {

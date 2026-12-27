@@ -7,14 +7,13 @@ pub fn count(n: u64) -> str {
 }
 
 /// `s` with `to` in place of every `from`.
-pub fn swap(s: str, from: u8, to: str) -> str requires from < 128 {
+pub fn swap(s: str, from: str, to: str) -> str requires from.len() > 0 {
     let out = ""
     let start: u64 = 0
-    for i in 0..s.len() {
-        if s.byte(i) != from { continue }
-        out.push(s[start..i])
+    while find(s[start..], from) is .Some(i) {
+        out.push(s[start..start + i])
         out.push(to)
-        start = i + 1
+        start += i + from.len()
     }
     out.push(s[start..])
     out
@@ -25,10 +24,27 @@ pub fn find(s: str, what: str) -> Option<u64> requires what.len() > 0 {
     let b: [u8] = s
     let w: [u8] = what
     if w.len() > b.len() { return .None }
-    for i in 0..=b.len() - w.len() { if b[i] == w[0] && b[i..i + w.len()] == w { return .Some(i) } }
-    .None
+    let end = b.len() - w.len() + 1
+    let i: u64 = 0
+    loop {
+        i = std.bytes.find_byte(b, i, end, w[0])
+        if i >= end { return .None }
+        if b[i..i + w.len()] == w { return .Some(i) }
+        i += 1
+    }
 }
 pub fn has(s: str, what: str) -> bool requires what.len() > 0 { find(s, what) is .Some(_) }
+
+/// The same, capitals or not.
+pub fn place(s: str, what: str) -> Option<u64> {
+    if what.len() > s.len() { return .None }
+    for at in 0..s.len() - what.len() + 1 {
+        let k: u64 = 0
+        while k < what.len() && std.text.ascii_lower(s.byte(at + k)) == std.text.ascii_lower(what.byte(k)) { k += 1 }
+        if k == what.len() { return .Some(at) }
+    }
+    .None
+}
 
 pub fn join(parts: [str], with: str) -> str {
     let out = ""
@@ -180,4 +196,14 @@ pub fn padded(s: str, n: u64) -> str {
     let out = s.clone()
     for _ in cols(s)..n { out.push(" ") }
     out
+}
+
+/// Where the line starts that `at` is in.
+pub fn line_start(s: [u8], at: u64) -> u64 { if std.bytes.rfind_byte(s[..at], '\n') is .Some(i) { i + 1 } else { 0 } }
+
+/// It, and then `more`.
+pub fn with(move s: str, more: str) -> str {
+    let all = move s
+    all.push(more)
+    all
 }

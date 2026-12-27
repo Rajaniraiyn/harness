@@ -1,7 +1,7 @@
 /// The model's commands: a shell for each, whose output is told while it runs.
 ///
 /// The system tells the port of their output, their processes and their end.
-namespace harness.shell
+namespace harness.windows.shell
 
 /// All that run, and what they left running.
 pub linear struct Programs {
@@ -15,7 +15,7 @@ pub linear struct Programs {
 linear struct Program {
     id: u64
     key: u64
-    life: harness.command.Life = harness.command.Life.new()
+    life: harness.os.command.Life = harness.os.command.Life.new()
     pipe: harness.windows.Pipe
     job: harness.windows.Handle<harness.windows.Job>
     process: harness.windows.Handle<harness.windows.Process>
@@ -71,7 +71,7 @@ pub fn Programs.start(mut ps: Programs, port: harness.windows.Port, id: u64, com
         .Ok(_) => return ps.wait(ps.all.len() - 1, mut out),
         .Err(harness.windows.Refused { code }) => match code { 267 => "there is no directory $cwd", 2 | 3 => "there is no shell", _ => "error $code" },
     }
-    harness.command.did_not_start(id, why, mut out)
+    harness.os.command.did_not_start(id, why, mut out)
 }
 
 /// It ends, with all it started, and that is told as any end.
@@ -132,7 +132,7 @@ pub fn Programs.late(mut ps: Programs, now: u64, mut out: Vec<harness.os.Event>)
     }
 }
 
-priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.command.Heard, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
+priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.os.command.Heard, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
     let id = ps.all[i].id
     let piece = if heard is .Output { ps.all[i].pipe.read() } else { std.bytes.Bytes.new() }
     // (Who writes nothing is heard too.)
@@ -157,7 +157,7 @@ priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.command.Heard, m
 
 /// Waits for output, or goes on at once with what there is of it.
 priv fn Programs.wait(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
-    let heard = match ps.all[i].pipe.wait() { .Done => harness.command.Heard.Output, .Pending => harness.command.Heard.Empty, .Broken => harness.command.Heard.End }
+    let heard = match ps.all[i].pipe.wait() { .Done => harness.os.command.Heard.Output, .Pending => harness.os.command.Heard.Empty, .Broken => harness.os.command.Heard.End }
     ps.hears(i, heard, mut out)
 }
 
@@ -187,7 +187,7 @@ priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, co
 /// As the system takes them: a zero after each and one after all.
 priv fn variables(env: Vec<str>) -> Vec<u16> needs { harness.windows.Kernel } {
     let block: Vec<u16> = []
-    for v in harness.command.variables(env, true) {
+    for v in harness.os.command.variables(env, true) {
         block.append_move(harness.windows.wide(v))
     }
     block.push(0)

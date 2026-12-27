@@ -73,7 +73,7 @@ pub fn Shell.limit(s: Shell) -> u64 { if s.background ?? false { START } else { 
 /// What a call is about, for the user.
 pub fn title(name: str, input: str) -> str {
     match read(name, input) {
-        .Some(.Shell(s)) => "$$ ${harness.text.swap(s.command.trim(), '\n', " ⏎ ")}",
+        .Some(.Shell(s)) => "$$ ${harness.text.swap(s.command.trim(), "\n", " ⏎ ")}",
         .Some(.Edit(e)) => "edit ${e.path}",
         .Some(.Agent(a)) => "agent: ${harness.text.line(a.task, 200)}",
         .None => "$name $input",
@@ -95,16 +95,15 @@ pub fn guide(cwd: str) -> str needs { harness.os.Files } {
     let found = ""
     loop {
         for name in ["AGENTS.md", "CLAUDE.md"] {
-            let path = std.path.join(dir, name)
+            let path = harness.os.path.join(dir, name)
             if found.is_empty() && is_file(path) { found = path }
         }
         // In no repository, only here.
-        if (try harness.os.Files.look(std.path.join(dir, ".git"))) is .Ok(_) { return found }
-        let up = std.path.parent(dir) ?? break
-        if up == dir { break }
+        if (try harness.os.Files.look(harness.os.path.join(dir, ".git"))) is .Ok(_) { return found }
+        let up = harness.os.path.above(dir) ?? break
         dir = up
     }
-    if (std.path.parent(found) ?? "") == cwd { found } else { "" }
+    if (harness.os.path.above(found) ?? "") == cwd { found } else { "" }
 }
 
 priv fn is_file(path: str) -> bool needs { harness.os.Files } {

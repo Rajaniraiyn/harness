@@ -1,8 +1,8 @@
 /// The way between the hub and its front ends: a pipe that only this user can use, named after them.
 ///
 /// The program is its own daemon: a front end that finds no hub starts this program again as one
-/// (see `harness.finding`).
-namespace harness.ipc
+/// (see `harness.os.finding`).
+namespace harness.windows.ipc
 
 /// A process is called what its file is. Not `harness`: whoever ends the programs of that name (an
 /// agent that works on this one, say) does not mean the hub, and every session in it.
@@ -167,7 +167,7 @@ priv fn Link.listen(mut l: Link, port: harness.windows.Port, mut out: Vec<harnes
 priv fn find(place: harness.os.Place) -> harness.windows.Pipe needs { harness.windows.Kernel } fails { harness.os.Unreachable } {
     let name = harness.windows.wide(place.name)
     let user = harness.windows.user()
-    loop (step: harness.finding.Step = harness.finding.Step.new()) {
+    loop (step: harness.os.finding.Step = harness.os.finding.Step.new()) {
         let met = match step {
             .Look { .. } => match move (try harness.windows.Pipe.open(name)) {
                 .Ok(pipe) => {
@@ -181,10 +181,10 @@ priv fn find(place: harness.os.Place) -> harness.windows.Pipe needs { harness.wi
                     if greeted is .None { fail .Silent }
                     continue(step.meets(.Yes).meets(.Nobody))
                 }
-                .Err(harness.windows.Refused { code }) => match code { 2 => harness.finding.Met.Nobody, 231 => harness.finding.Met.Busy, _ => fail .Refused(code) }
+                .Err(harness.windows.Refused { code }) => match code { 2 => harness.os.finding.Met.Nobody, 231 => harness.os.finding.Met.Busy, _ => fail .Refused(code) }
             }
-            .Wait { .. } => if harness.windows.wait_free(name, PATIENCE_MS) { harness.finding.Met.Yes } else { fail .Silent }
-            .Make { .. } => if make(place, name, user)? { harness.finding.Met.Yes } else { harness.finding.Met.Busy }
+            .Wait { .. } => if harness.windows.wait_free(name, PATIENCE_MS) { harness.os.finding.Met.Yes } else { fail .Silent }
+            .Make { .. } => if make(place, name, user)? { harness.os.finding.Met.Yes } else { harness.os.finding.Met.Busy }
             _ => fail .Dead
         }
         continue(step.meets(met))

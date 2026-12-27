@@ -4,5 +4,4 @@ test "what is ours is below our folder, and not beside it" {
     let own: Option<str> = .Some("/home/a/.local/state/harness")
     assert is_in("/home/a/.local/state/harness/history", own) && !is_in("/home/a/.local/state/harness", own)
     assert !is_in("/home/a/.local/state/harness2/x", own) && !is_in("/home/a/x", .None)
-    assert above("/a/b/c") == "/a/b" && above("/a") == "" && above("a") == ""
 }

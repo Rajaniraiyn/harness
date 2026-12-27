@@ -270,25 +270,21 @@ pub fn Agent.context(a: Agent) -> u64 {
     guess / 4
 }
 
-/// How many tokens of it the provider had in its cache after the last reply, as far as that said.
-pub fn Agent.cached(a: Agent) -> u64 {
+/// The last reply for which `is`.
+priv fn Agent.last(a: Agent, is: |harness.llm.Reply| -> bool) -> Option<view harness.llm.Reply> {
     let i = a.log.len()
     while i > 0 {
         i -= 1
-        if a.log[i] is .Assistant(r) { return r.usage.cached + r.usage.written }
+        if a.log[i] is .Assistant(r) && is(r) { return .Some(r) }
     }
-    0
+    .None
 }
 
+/// How many tokens of it the provider had in its cache after the last reply, as far as that said.
+pub fn Agent.cached(a: Agent) -> u64 { if a.last({ _ => true }) is .Some(r) { r.usage.cached + r.usage.written } else { 0 } }
+
 /// For how many milliseconds: as a reply said, else as is known.
-pub fn Agent.keeps(a: Agent) -> u64 {
-    let i = a.log.len()
-    while i > 0 {
-        i -= 1
-        if a.log[i] is .Assistant(r) { if r.keeps > 0 { return r.keeps } }
-    }
-    a.provider.keeps
-}
+pub fn Agent.keeps(a: Agent) -> u64 { if a.last({ r => r.keeps > 0 }) is .Some(r) { r.keeps } else { a.provider.keeps } }
 
 /// Whether it waits for its tools: another request will follow.
 pub fn Agent.is_running(a: Agent) -> bool { a.state is .Running }
@@ -360,14 +356,7 @@ priv fn Agent.too_long(mut a: Agent, retries: Retry) -> Option<Step> {
 }
 
 /// What the last reply that says so took, with all before it.
-priv fn Agent.last_tokens(a: Agent) -> u64 {
-    let i = a.log.len()
-    while i > 0 {
-        i -= 1
-        if a.log[i] is .Assistant(r) { if r.usage.input > 0 { return r.usage.input + r.usage.output } }
-    }
-    0
-}
+priv fn Agent.last_tokens(a: Agent) -> u64 { if a.last({ r => r.usage.input > 0 }) is .Some(r) { r.usage.input + r.usage.output } else { 0 } }
 
 /// Cut the answers the model did not see yet to `most` bytes. (Those it did see are part of what
 /// its reasoning is bound to.) Whether that changed any.

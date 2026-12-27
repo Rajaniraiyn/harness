@@ -1,6 +1,6 @@
 /// Sessions on disk: a file of JSON lines for each, only ever added to, and read from its end.
 ///
-///   <state>/sessions/<folder of the working directory>/<when it began>-<chance>.jsonl
+///   <state>/log/<folder of the working directory>/<when it began>-<chance>.jsonl
 ///
 /// The first line says where the session runs and, if it is a fork, which entry of which file it
 /// goes on from. Every other line is an entry with a number and that of its parent, the entry
@@ -43,18 +43,16 @@ pub struct Log {
     entries: Vec<u64> = []
     /// and which summary that log begins with.
     summary: u64 = 0
-    title: str = ""
-    model: str = ""
-    effort: str = ""
+    said: About = About {}
     /// Why nothing is written any more.
     pub broken: str = ""
 }
 
 /// An entry of another file.
-@derive(Eq, harness.json.Read)
+@derive(Eq, harness.json.Read, harness.json.Write)
 pub struct From { pub session: str, pub entry: u64 }
 
-pub fn Log.new(state: Option<str>, cwd: str) -> Log { Log { dir: match state { .Some(s) => "$s/sessions", .None => "" }, cwd: cwd.clone() } }
+pub fn Log.new(state: Option<str>, cwd: str) -> Log { Log { dir: match state { .Some(s) => "$s/log", .None => "" }, cwd: cwd.clone() } }
 
 pub fn Log.path(l: Log) -> str { if l.name.is_empty() { "" } else { file(l.dir, l.name) } }
 priv fn file(dir: str, name: str) -> str { "$dir/$name.jsonl" }
@@ -69,7 +67,7 @@ pub fn Log.fork(l: Log) -> Log {
 // ── writing ─────────────────────────────────────────────────────────────────
 
 /// Who answers, and what the session is called.
-pub struct About { pub title: str, pub model: str, pub effort: str }
+pub struct About { pub title: str = "", pub model: str = "", pub effort: str = "" }
 
 /// Writes what is new in `a`.
 pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Disk } {
@@ -86,13 +84,11 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
         l.entries.truncate(from)
         l.head = if from == 0 { 0 } else { l.entries[from - 1] }
     }
-    if about.model != l.model || about.effort != l.effort {
+    if about.model != l.said.model || about.effort != l.said.effort {
         l.open(mut w, "model")
-        harness.json.put(mut w, "model", about.model)
-        if !about.effort.is_empty() { harness.json.put(mut w, "effort", about.effort) }
+        harness.json.field(mut w, "model", about.model)
+        harness.json.field(mut w, "effort", about.effort)
         w.push_str("}\n")
-        l.model = about.model.clone()
-        l.effort = about.effort.clone()
     }
     for i in from..to {
         if i == a.began {
@@ -100,26 +96,29 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
             w.push_str("}\n")
         }
         l.open(mut w, if i == 0 && a.summaries > 0 { "summary" } else { "message" })
-        harness.json.put_key(mut w, "message")
-        put_message(mut w, a.log[i])
+        match a.log[i] {
+            .User(parts) => harness.json.field(mut w, "user", parts),
+            .Assistant(reply) => harness.json.field(mut w, "reply", reply),
+            .Tools(answers) => harness.json.field(mut w, "tools", answers),
+        }
         w.push_str("}\n")
         l.entries.push(l.head)
     }
-    if l.title != about.title || l.len + w.len() >= l.titled + TITLED {
-        l.title = about.title.clone()
+    if l.said.title != about.title || l.len + w.len() >= l.titled + TITLED {
         l.titled = l.len + w.len()
         // (Beside the way: it follows nothing, and nothing follows it.)
         let head = l.head
         l.open(mut w, "title")
-        harness.json.put(mut w, "title", l.title)
+        harness.json.field(mut w, "title", about.title)
         w.push_str("}\n")
         l.head = head
     }
+    l.said = about.clone()
     l.append(w)
 }
 
 /// Where its sessions are kept.
-pub fn Log.state(l: Log) -> Option<str> { if l.dir.is_empty() { .None } else { .Some(l.dir[..l.dir.len() - "/sessions".len()].clone()) } }
+pub fn Log.state(l: Log) -> Option<str> { if l.dir.is_empty() { .None } else { .Some(l.dir[..l.dir.len() - "/log".len()].clone()) } }
 
 /// Starts a line.
 priv fn Log.open(mut l: Log, mut w: std.bytes.Bytes, kind: str) needs { Disk } {
@@ -136,15 +135,8 @@ priv fn Log.begin(mut l: Log, mut w: std.bytes.Bytes) needs { Disk } {
     id.push_byte('-')
     id.push_hex(harness.llm.fnv(now.saturating_add(if l.from is .Some(f) { f.entry } else { 0 }), l.cwd) & 0xffff_ffff, 8, .Lower)
     l.name = "${folder(l.cwd)}/${id.to_str() ?? ""}"
-    w.push_str("{\"type\":\"session\"")
-    harness.json.put(mut w, "cwd", l.cwd)
-    if l.from is .Some(f) {
-        w.push_str(",\"from\":{\"session\":")
-        harness.json.put_text(mut w, f.session)
-        harness.json.put_u64(mut w, "entry", f.entry)
-        w.push_byte('}')
-    }
-    w.push_str("}\n")
+    harness.json.Write.write(First { cwd: l.cwd.clone(), from: l.from.clone() }, mut w)
+    w.push_byte('\n')
 }
 
 priv fn wall() -> u64 needs { Disk } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
@@ -187,137 +179,25 @@ priv fn folder(cwd: str) -> str {
     out.to_str() ?? ""
 }
 
-// ── messages ────────────────────────────────────────────────────────────────
-//
-// What a provider wrote (a call's input, signatures) is a string, not JSON in JSON: so every byte
-// of it comes back, mistakes included.
-
-priv fn put_texts(mut w: std.bytes.Bytes, parts: [str]) {
-    for t in parts {
-        harness.json.comma(mut w)
-        w.push_str("{\"type\":\"text\"")
-        harness.json.put(mut w, "text", t)
-        w.push_byte('}')
-    }
-}
-
-fn put_message(mut w: std.bytes.Bytes, m: harness.llm.Message) {
-    match m {
-        .User(parts) => {
-            w.push_str("{\"role\":\"user\",\"content\":[")
-            put_texts(mut w, parts)
-            w.push_byte(']')
-        }
-        .Tools(all) => {
-            w.push_str("{\"role\":\"tools\",\"results\":[")
-            for x in all {
-                harness.json.comma(mut w)
-                w.push_str("{\"content\":[")
-                put_texts(mut w, [x.text.clone()])
-                w.push_str(if x.is_error { "],\"is_error\":true}" } else { "]}" })
-            }
-            w.push_byte(']')
-        }
-        .Assistant(r) => {
-            w.push_str("{\"role\":\"assistant\"")
-            harness.json.put(mut w, "protocol", match r.api { .Anthropic => "anthropic", .OpenAi => "openai" })
-            harness.json.put(mut w, "server", r.base)
-            harness.json.put(mut w, "id", r.id)
-            harness.json.put(mut w, "model", r.model)
-            w.push_str(",\"content\":[")
-            for b in r.blocks {
-                harness.json.comma(mut w)
-                w.push_str(match b.kind { .Text => "{\"type\":\"text\"", .Thinking => "{\"type\":\"thinking\"", .Call => "{\"type\":\"tool_call\"", .Raw => "{\"type\":\"raw\"" })
-                match b.kind {
-                    .Text | .Thinking => harness.json.put(mut w, "text", b.text),
-                    .Call => {
-                        harness.json.put(mut w, "id", b.id)
-                        harness.json.put(mut w, "name", b.name)
-                        harness.json.put(mut w, "input", b.text)
-                    }
-                    .Raw => {
-                        harness.json.put(mut w, "kind", b.name)
-                        harness.json.put(mut w, "json", b.native)
-                    }
-                }
-                if !(b.kind is .Raw) && !b.native.is_empty() { harness.json.put(mut w, "native", b.native) }
-                w.push_byte('}')
-            }
-            let u = r.usage
-            w.push_str("],\"usage\":{\"input\":${u.input}")
-            for (name, n) in [("cached", u.cached), ("written", u.written), ("output", u.output)] { harness.json.put_u64(mut w, name, n) }
-            if u.priced { harness.json.put_u64(mut w, "cost", u.cost) }
-            if r.keeps > 0 { harness.json.put_u64(mut w, "keeps", r.keeps / 1000) }
-            w.push_byte('}')
-            let (stop, why) = match r.stop {
-                .Unfinished => ("unfinished", ""), .End => ("end", ""), .Tools => ("tools", ""), .Length => ("length", ""),
-                .Refused(why) => ("refused", why.clone()), .Other(why) => ("other", why.clone()),
-            }
-            harness.json.put(mut w, "stop", stop)
-            if !why.is_empty() { harness.json.put(mut w, "why", why) }
-        }
-    }
-    w.push_byte('}')
-}
-
-@derive(harness.json.Read)
-priv struct Part { text: str }
-@derive(harness.json.Read)
-priv struct Result { content: Vec<Part>, is_error: bool }
-@derive(harness.json.Read)
-priv struct Piece { @harness.json.Read(name: "type") kind: str, text: str, native: str, id: str, name: str, input: str, @harness.json.Read(name: "kind") of: str, json: str }
-@derive(harness.json.Read)
-priv struct Used { input: u64, cached: u64, written: u64, output: u64, cost: Option<u64>, keeps: u64 }
-@derive(harness.json.Read)
-priv struct Said {
-    role: str
-    /// Of the user or of the model.
-    content: Vec<Piece>
-    results: Vec<Result>
-    protocol: str
-    server: str
-    id: str
-    model: str
-    usage: Used
-    stop: str
-    why: str
-}
-
-/// `.None`: another version's.
-fn message(said: Said) -> Option<harness.llm.Message> {
-    match said.role {
-        // (A picture, from the version that takes them.)
-        "user" => .Some(.User([if p.kind == "text" { p.text.clone() } else { "[picture]" } for p in said.content])),
-        "tools" => .Some(.Tools([harness.llm.Answer { text: harness.text.join([p.text.clone() for p in r.content], "\n"), is_error: r.is_error } for r in said.results])),
-        "assistant" => {
-            let u = said.usage
-            let r = harness.llm.Reply {
-                api: if said.protocol == "openai" { .OpenAi } else { .Anthropic }, base: said.server.clone(), model: said.model.clone(), id: said.id.clone(), keeps: u.keeps * 1000,
-                usage: harness.llm.Usage { input: u.input, cached: u.cached, written: u.written, output: u.output, cost: u.cost ?? 0, priced: u.cost is .Some(_) },
-                stop: match said.stop { "end" => .End, "tools" => .Tools, "length" => .Length, "refused" => .Refused(said.why.clone()), "other" => .Other(said.why.clone()), _ => .Unfinished },
-            }
-            for p in said.content {
-                let kind: harness.llm.Kind = match p.kind { "text" => .Text, "thinking" => .Thinking, "tool_call" => .Call, _ => .Raw }
-                r.blocks.push(match kind {
-                    .Raw => harness.llm.Block { kind, name: p.of.clone(), native: p.json.clone() },
-                    .Call => harness.llm.Block { kind, id: p.id.clone(), name: p.name.clone(), text: p.input.clone(), native: p.native.clone() },
-                    _ => harness.llm.Block { kind, text: p.text.clone(), native: p.native.clone() },
-                })
-            }
-            .Some(.Assistant(move r))
-        }
-        _ => .None,
-    }
-}
-
 // ── reading ─────────────────────────────────────────────────────────────────
 
-@derive(harness.json.Read)
+@derive(harness.json.Read, harness.json.Write)
 priv struct First { cwd: str, from: Option<From> }
 
 /// A line but the first.
 @derive(harness.json.Read)
-priv struct Line { id: u64, parent: Option<u64>, @harness.json.Read(name: "type") kind: str, message: harness.json.Raw, title: str, model: str, effort: str }
+priv struct Line {
+    @harness.json.Read(name: "type") kind: str
+    id: u64
+    parent: u64
+    title: str
+    model: str
+    effort: str
+    /// A message: what the user said, or else a reply, or else what tools answered.
+    user: Vec<str>
+    reply: Option<harness.llm.Reply>
+    tools: Vec<harness.llm.Answer>
+}
 
 /// Gives `each` the lines of the file, the last first, without what was torn at the end, until it
 /// has enough; whether it had.
@@ -370,8 +250,8 @@ priv fn first(path: str) -> First needs { harness.os.Files } fails { harness.os.
 pub struct Place { pub file: str, pub entry: u64 }
 
 /// Gives `each` the entries from the last (or `from`) back to the first, over the files it goes on
-/// from, and the titles, until it has enough. With each comes the place it is at, and the one before.
-priv fn walk(dir: str, from: Place, each: |Line, str| -> bool from { each }) needs { harness.os.Files } fails { harness.os.Trouble } {
+/// from, and the titles, until it has enough. With each comes the file it is in, and how long it is.
+priv fn walk(dir: str, from: Place, each: |Line, str, u64| -> bool from { each }) needs { harness.os.Files } fails { harness.os.Trouble } {
     let name = from.file.clone()
     // 0: whatever comes last; it is one more than the number.
     let want = if from.entry == 0 { 0 } else { from.entry + 1 }
@@ -385,8 +265,8 @@ priv fn walk(dir: str, from: Place, each: |Line, str| -> bool from { each }) nee
             let is_next = id + 1 == want || (want == 0 && !is_title)
             if !is_title && !is_next { return false }
             let l: Line = harness.json.read(line) ?? return false
-            if is_next { want = (l.parent ?? 0) + 1 }
-            each(l, name) || want == 1
+            if is_next { want = l.parent + 1 }
+            each(l, name, line.len()) || want == 1
         })?
         if want != 1 && done { return }
         let .Some(f) = first(path)?.from else { return }
@@ -418,22 +298,21 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
     // How many of them the model gets to see, once a summary was there.
     let seen: Option<u64> = .None
     let bytes: u64 = 0
-    let (name, model, effort) = ("", "", "")
+    let about = About {}
     let head: u64 = 0
-    walk(l.dir, from, { line, at =>
+    walk(l.dir, from, { line, at, size =>
         if head == 0 && line.kind != "title" { head = line.id }
         match line.kind {
-            "title" => if name.is_empty() { name = line.title.clone() },
-            "model" => if model.is_empty() {
-                model = line.model.clone()
-                effort = line.effort.clone()
+            "title" => if about.title.is_empty() { about.title = line.title.clone() },
+            "model" => if about.model.is_empty() {
+                about.model = line.model.clone()
+                about.effort = line.effort.clone()
             },
             "turn" => if old.len() > 0 { old[old.len() - 1].begins = true },
             "message" | "summary" => {
-                let said: Said = harness.json.read(line.message.text) ?? return false
-                let .Some(m) = message(said) else { return false }
-                old.push(Old { message: move m, entry: if at == own { line.id } else { 0 }, is_summary: line.kind == "summary" })
-                bytes += line.message.text.len()
+                let message: harness.llm.Message = if line.reply is .Some(r) { .Assistant(r.clone()) } else if line.tools.is_empty() { .User(line.user.clone()) } else { .Tools(line.tools.clone()) }
+                old.push(Old { message: move message, entry: if at == own { line.id } else { 0 }, is_summary: line.kind == "summary" })
+                bytes += size
                 if seen is .None && line.kind == "summary" {
                     seen = .Some(old.len())
                     bytes = 0
@@ -457,14 +336,12 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
         l.is_torn = end.len() == 1 && end.byte(0) != '\n'
         // (Numbers only have to be new.)
         l.last = l.len
-        l.title = name.clone()
-        l.model = model.clone()
-        l.effort = effort.clone()
+        l.said = about.clone()
         l.head = if from.entry != 0 { from.entry } else { head }
     } else {
         l.from = .Some(From { session: from.file.clone(), entry: if from.entry != 0 { from.entry } else { head } })
     }
-    let out = Loaded { events: events(old), messages: [], about: About { title: name, model, effort }, log: move l }
+    let out = Loaded { events: events(old), messages: [], about, log: move l }
     let skip = old.len() - (seen ?? old.len())
     for o in move old {
         if skip > 0 {
@@ -533,11 +410,10 @@ pub fn Log.points(l: Log) -> Vec<(Place, str)> needs { Disk } {
     // (Nothing said yet: where it goes on from.)
     let end = if !l.name.is_empty() { Place { file: l.name.clone(), entry: l.head } } else if l.from is .Some(f) { Place { file: f.session.clone(), entry: f.entry } } else { return out }
     let said = ""
-    let _ = try walk(l.dir, end, { line, at =>
+    let _ = try walk(l.dir, end, { line, at, _ =>
         if line.kind == "message" {
-            let m: Said = harness.json.read(line.message.text) ?? return false
-            if m.role == "user" { said = harness.text.join([p.text.clone() for p in m.content], "\n") }
-        } else if line.kind == "turn" { out.push((Place { file: at.clone(), entry: line.parent ?? 0 }, said.clone())) }
+            if !line.user.is_empty() { said = harness.text.join(line.user, "\n") }
+        } else if line.kind == "turn" { out.push((Place { file: at.clone(), entry: line.parent }, said.clone())) }
         out.len() == 100
     })
     out.reverse()

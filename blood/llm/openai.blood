@@ -50,18 +50,12 @@ fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) 
             .User(parts) => {
                 harness.json.comma(mut w)
                 w.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
-                for part in parts {
-                    harness.json.comma(mut w)
-                    w.push_str("{\"type\":\"input_text\"")
-                    harness.json.put(mut w, "text", part)
-                    w.push_byte('}')
-                }
+                harness.json.texts(mut w, "input_text", parts)
                 w.push_str("]}")
             }
             .Tools(answers) => {
                 for n in 0..answers.len() {
-                    harness.json.comma(mut w)
-                    w.push_str("{\"type\":\"function_call_output\"")
+                    harness.json.begin(mut w, "function_call_output")
                     harness.json.put(mut w, "call_id", answered_id(log, i, n, to))
                     harness.json.put(mut w, "output", answers[n].text)
                     w.push_byte('}')
@@ -85,8 +79,7 @@ fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) 
 }
 
 priv fn openai_message(mut w: std.bytes.Bytes, role: str, text: str) {
-    harness.json.comma(mut w)
-    w.push_str("{\"type\":\"message\"")
+    harness.json.begin(mut w, "message")
     harness.json.put(mut w, "role", role)
     harness.json.put(mut w, "content", text)
     w.push_byte('}')
@@ -104,8 +97,7 @@ priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id
     match b.kind {
         .Text => openai_message(mut w, "assistant", b.text),
         .Call => {
-            harness.json.comma(mut w)
-            w.push_str("{\"type\":\"function_call\"")
+            harness.json.begin(mut w, "function_call")
             harness.json.put(mut w, "call_id", id)
             harness.json.put(mut w, "name", b.name)
             harness.json.put(mut w, "arguments", input(b.text))

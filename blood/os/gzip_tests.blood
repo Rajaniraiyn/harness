@@ -1,5 +1,5 @@
 /// std reads what ours writes.
-namespace harness.gzip
+namespace harness.os.gzip
 
 priv fn comes_back(from: [u8]) -> bool {
     let back = std.compress.gzip.decompress(pack(from), 1 << 20) catch { _ => return false }

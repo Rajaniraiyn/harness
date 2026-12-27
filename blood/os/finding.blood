@@ -1,6 +1,6 @@
 /// Finding or starting the hub, whatever the system. `finding_tests` takes it through everything
 /// that can happen.
-namespace harness.finding
+namespace harness.os.finding
 
 /// How a front end comes to its hub.
 ///

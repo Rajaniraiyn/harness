@@ -8,7 +8,7 @@ priv fn desk(cols: u64, rows: u64) -> Desk needs { harness.os.Files } {
     let term = vt.Terminal.new(rows, cols)
     term.feed_str("\x1b[?2027h")
     let d = Desk { f: Front.new(harness.paint.Caps {}, harness.paint.Size { cols, rows }, "/none", harness.edit.History.new()), term: move term }
-    d.f.told(.Opened { session: 1, viewer: 1, background: true, left: 0 })
+    d.f.told(.Opened { viewer: 1, background: true, left: 0 })
     d.f.told(.Model(harness.proto.Model { name: "anthropic/m-1", efforts: ["low", "high"], effort: "" }))
     d.f.start("")
     d.look()
@@ -85,7 +85,7 @@ test "what is said meanwhile waits above the input, and Up takes it back" {
         d.keys("four")
         d.keys("\x1b[A")
         assert d.asked() == [.Unsay]
-        d.tell([.Unsaid { kept: 0, texts: ["two"] }])
+        d.tell([.Unsaid(["two"])])
         assert d.f.editor.buf.text == "two\n/usage\nthree\nfour" && d.f.queue.is_empty() && d.f.core.unheard.is_empty()
     }
 }
@@ -179,7 +179,7 @@ test "whatever happens, the screen is what it would be painted anew" {
                     12 => d.event(.Finished { nth, error: "" }),
                     13 => d.event(.Done { error: if t.bool() { "no" } else { "" }, usage: took(5) }),
                     14 => d.tell([.Answer("")]),
-                    15 => d.tell([.Unsaid { kept: 0, texts: d.f.core.unheard.clone() }]),
+                    15 => d.tell([.Unsaid(d.f.core.unheard.clone())]),
                     16 => d.event(.Cancelled(took(1))),
                     _ => d.event(.Compacting { idle: t.bool() }),
                 }
@@ -228,13 +228,13 @@ test "a message can be stopped right away, and one gone back to" {
         assert d.asked() == [.Say("go"), .Cancel]
         d.tell([.Event(.Said { by: 1, text: "go" }), .Event(.Cancelled(took(0)))])
         d.keys("/rewind\r")
-        d.tell([.Points([harness.proto.Point { at: 0, text: "first" }, harness.proto.Point { at: 1, text: "second" }])])
+        d.tell([.Points(["first", "second"])])
         assert d.last(3) == "back to before: type to search|                › second|                  first"
         d.keys("\r")
         assert d.asked() == [.Points, .Rewind(1)]
         d.keys("/rewind 0\r")
         assert d.f.queue == ["/rewind 0"]
-        d.tell([.Event(.Cleared), .Unsaid { kept: 0, texts: ["second"] }])
+        d.tell([.Event(.Cleared), .Unsaid(["second"])])
         assert d.all().contains("no message 0") && d.f.editor.buf.text == "second"
     }
 }

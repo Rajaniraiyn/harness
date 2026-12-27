@@ -11,7 +11,7 @@ fn to(mut t: std.Tape) -> Change { if t.pick(2) == 0 { .Model(word(mut t)) } els
 
 fn an_ask(mut t: std.Tape) -> Ask {
     match t.pick(15) {
-        0 => .Open(Open { version: number(mut t), cwd: word(mut t), env: words(mut t) }),
+        0 => .Open(Open { cwd: word(mut t), env: words(mut t) }),
         1 => .Attach(a_which(mut t)), 2 => .Say(word(mut t)), 3 => .Unsay, 4 => .Cancel, 5 => .Clear, 6 => .Compact(word(mut t)),
         7 => .Change { to: to(mut t), sure: t.pick(2) == 0 }, 8 => .Discover, 9 => .Sessions, 10 => .Usage, 11 => .Fork, 12 => .Points, 13 => .Rewind(number(mut t)), _ => .Quit,
     }
@@ -19,15 +19,15 @@ fn an_ask(mut t: std.Tape) -> Ask {
 
 fn a_tell(mut t: std.Tape) -> Tell {
     match t.pick(26) {
-        0 => .Opened { session: number(mut t), viewer: number(mut t), background: t.pick(2) == 0, left: number(mut t) },
+        0 => .Opened { viewer: number(mut t), background: t.pick(2) == 0, left: number(mut t) },
         1 => .Model(Model { name: word(mut t), efforts: words(mut t), effort: word(mut t) }),
         2 => .Answer(word(mut t)),
         3 => .Sure { to: to(mut t), cached: number(mut t), cost: number(mut t) },
         4 => .Offers { models: [Offer { id: word(mut t), name: word(mut t) } for _ in 0..t.pick(3)], errors: words(mut t) },
         5 => .Sessions([Info { which: a_which(mut t), ago: number(mut t), cwd: word(mut t), title: word(mut t), busy: t.pick(2) == 0, viewers: number(mut t) } for _ in 0..t.pick(3)]),
-        6 => .Unsaid { kept: number(mut t), texts: words(mut t) },
+        6 => .Unsaid(words(mut t)),
         7 => .Usage { context: number(mut t), usage: used(mut t) },
-        25 => .Event(.Unsaved(word(mut t))), 23 => .Event(.Note(word(mut t))), 24 => .Points([Point { at: number(mut t), text: word(mut t) } for _ in 0..t.pick(3)]),
+        25 => .Event(.Unsaved(word(mut t))), 23 => .Event(.Note(word(mut t))), 24 => .Points(words(mut t)),
         8 => .Event(.Said { by: number(mut t), text: word(mut t) }),
         9 => .Event(.Text(word(mut t))), 10 => .Event(.Thinking(word(mut t))), 11 => .Event(.Calling(word(mut t))),
         12 => .Event(.Started { nth: number(mut t), title: word(mut t) }),

@@ -108,7 +108,7 @@ fn Desk.shown(mut d: Desk) -> str {
             .Event(.Unsaved(t)) => out.push("!! $t"),
             .Event(.Cleared) => out.push("cleared"),
             .Answer(t) => out.push("? $t"),
-            .Unsaid { texts, .. } => out.push("< ${harness.text.join(texts, "|")}"),
+            .Unsaid(texts) => out.push("< ${harness.text.join(texts, "|")}"),
             _ => {}
         }
     }
@@ -144,13 +144,13 @@ test "a session is saved as it goes, and comes back; its past can be gone back t
 
         // Back to before the second message, and on from there.
         e.ask(.Points)
-        assert e.tells[e.tells.len() - 1] == .Points([harness.proto.Point { at: 0, text: "one" }, harness.proto.Point { at: 1, text: "two" }])
+        assert e.tells[e.tells.len() - 1] == .Points(["one", "two"])
         e.ask(.Rewind(1))
         assert e.shown() == "cleared > one 1 . < two"
         e.ask(.Say("three"))
         e.reply("3", [])
         e.ask(.Points)
-        assert e.tells[e.tells.len() - 1] == .Points([harness.proto.Point { at: 0, text: "one" }, harness.proto.Point { at: 1, text: "three" }])
+        assert e.tells[e.tells.len() - 1] == .Points(["one", "three"])
         let _ = e.shown()
 
         // A copy goes its own way; what it began with is in the other file.

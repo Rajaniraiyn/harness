@@ -1,0 +1,33 @@
+/// Paths as this system writes them. (`std.path` knows only those of POSIX.)
+namespace harness.os.path
+
+const DRIVES: bool = std.os.target() is .Windows
+
+priv fn is_slash(c: u8) -> bool { c == '/' || (DRIVES && c == '\\') }
+
+/// How much of it is no name: `/`, `C:\`, `C:`; nothing of one that starts from a folder.
+priv fn root(path: str) -> u64 {
+    let drive: u64 = if DRIVES && path.len() > 1 && path.byte(1) == ':' { 2 } else { 0 }
+    if path.len() > drive && is_slash(path.byte(drive)) { drive + 1 } else { drive }
+}
+
+/// What `path` is, said in `dir`.
+pub fn join(dir: str, path: str) -> str {
+    if root(path) > 0 { path.clone() } else if dir.is_empty() || is_slash(dir.byte(dir.len() - 1)) { "$dir$path" } else { "$dir/$path" }
+}
+
+/// The folder it is in. None: it is a root, or no more than a name.
+pub fn above(path: str) -> Option<str> {
+    let top = root(path)
+    let i = path.len()
+    while i > top && !is_slash(path.byte(i - 1)) { i -= 1 }
+    if i > top { return .Some(path[..i - 1].clone()) }
+    if top == 0 || path.len() == top { .None } else { .Some(path[..top].clone()) }
+}
+
+/// Without the folder it is in.
+pub fn name(path: str) -> str {
+    let i = path.len()
+    while i > root(path) && !is_slash(path.byte(i - 1)) { i -= 1 }
+    path[i..].clone()
+}

@@ -12,9 +12,9 @@ fn hears(mut p: Piped, tells: [harness.proto.Tell]) needs { std.test.Asserts } {
 test "a line in, its answer out" {
     let p = Piped.new()
     p.bytes("  \nhi the")
-    assert p.is_hungry() && p.core.asks.is_empty()
+    assert p.core.asks.is_empty()
     p.bytes("re\n/usage\nlast")
-    assert p.core.asks == [.Say("hi there")] && !p.is_hungry()
+    assert p.core.asks == [.Say("hi there")]
     let u = harness.llm.Usage {}
     // (An idle conversation was summed up before.)
     hears(mut p, [.Event(.Done { error: "no", usage: u }), .Event(.Said { by: 1, text: "hi there" }), .Event(.Thinking("hm")), .Event(.Text("a\u{1b}\u{9b}\tb"))])

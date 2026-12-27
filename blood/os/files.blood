@@ -78,7 +78,7 @@ pub layer Files.Std: Files needs { std.sys.Fs } {
     fn append(path: str, at: u64, bytes: [u8]) fails { Trouble } {
         let is_same = true
         try {
-            if at == 0 { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")? }
+            if at == 0 { std.sys.Fs.make_dir_all(harness.os.path.above(path) ?? "")? }
             let f = std.sys.Fs.open(path, .Append)?
             defer std.sys.Fs.close_quiet(move f)
             is_same = std.sys.Fs.size(f)? == at

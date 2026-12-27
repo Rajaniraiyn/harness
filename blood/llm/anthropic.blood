@@ -9,6 +9,10 @@ priv fn falls_back(model: str) -> bool {
     false
 }
 
+fn anthropic_headers(to: Provider) -> Vec<str> {
+    if to.is_first_party() { ["anthropic-version: 2026-10-21", "anthropic-beta: server-side-fallback-2026-07-01"] } else { ["anthropic-version: 2026-10-21"] }
+}
+
 fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) {
     let own = to.is_first_party()
     // (Without output there is nothing to stream, nor to fall back for.)
@@ -45,18 +49,12 @@ fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message
         match log[i] {
             .User(parts) => {
                 w.push_str("{\"role\":\"user\",\"content\":[")
-                for part in parts {
-                    harness.json.comma(mut w)
-                    w.push_str("{\"type\":\"text\"")
-                    harness.json.put(mut w, "text", part)
-                    w.push_byte('}')
-                }
+                harness.json.texts(mut w, "text", parts)
             }
             .Tools(answers) => {
                 w.push_str("{\"role\":\"user\",\"content\":[")
                 for n in 0..answers.len() {
-                    harness.json.comma(mut w)
-                    w.push_str("{\"type\":\"tool_result\"")
+                    harness.json.begin(mut w, "tool_result")
                     harness.json.put(mut w, "tool_use_id", answered_id(log, i, n, to))
                     harness.json.put(mut w, "content", answers[n].text)
                     if answers[n].is_error { w.push_str(",\"is_error\":true") }
@@ -87,22 +85,19 @@ fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message
 priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
     match b.kind {
         .Text => {
-            harness.json.comma(mut w)
-            w.push_str("{\"type\":\"text\"")
+            harness.json.begin(mut w, "text")
             harness.json.put(mut w, "text", b.text)
         }
         .Thinking => {
             // Another server cannot read it; without its signature the first refuses it, while others
             // want it back.
             if !known || (own && b.native.len() == 0) { return }
-            harness.json.comma(mut w)
-            w.push_str("{\"type\":\"thinking\"")
+            harness.json.begin(mut w, "thinking")
             harness.json.put(mut w, "thinking", b.text)
             harness.json.put(mut w, "signature", b.native)
         }
         .Call => {
-            harness.json.comma(mut w)
-            w.push_str("{\"type\":\"tool_use\"")
+            harness.json.begin(mut w, "tool_use")
             harness.json.put(mut w, "id", id)
             harness.json.put(mut w, "name", b.name)
             w.push_str(",\"input\":")

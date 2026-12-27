@@ -1,6 +1,6 @@
 /// Every way a transfer can go: the real `Life`, with a model of the system on one side and of the
 /// loop on the other.
-namespace harness.http
+namespace harness.os.http
 
 /// The handle a transfer has. `busy`: the system was asked for something and has yet to answer; of a
 /// closed one, the answer may still be on its way.

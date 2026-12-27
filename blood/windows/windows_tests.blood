@@ -2,7 +2,7 @@
 namespace harness.windows
 
 /// The bundle a test here needs.
-pub bundle Real = { std.sys.Clock.Live, std.sys.SystemEnv, harness.winhttp.WinHttp, Kernel, std.os.Libc }
+pub bundle Real = { std.sys.Clock.Live, std.sys.SystemEnv, harness.windows.winhttp.WinHttp, Kernel, std.os.Libc }
 
 /// The system without a loop: one thing asked, one event at a time.
 pub linear struct Bench { system: System, came: std.VecDeque<harness.os.Event> }
@@ -12,8 +12,8 @@ pub fn Bench.new() -> Bench needs { Real } fails { harness.os.Unreachable } {
     let port = Port.new()
     errdefer port.close()
     let out: Vec<harness.os.Event> = []
-    let link = harness.ipc.Link.new(port, .Alone, mut out)?
-    let system = System { net: harness.net.Net.new(port), port: move port, programs: harness.shell.Programs.new(), link: move link }
+    let link = harness.windows.ipc.Link.new(port, .Alone, mut out)?
+    let system = System { net: harness.windows.net.Net.new(port), port: move port, programs: harness.windows.shell.Programs.new(), link: move link }
     Bench { system: move system, came: std.VecDeque.new() }
 }
 pub fn Bench.close(move b: Bench) needs { Real } {

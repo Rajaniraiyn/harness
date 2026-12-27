@@ -23,7 +23,8 @@ conversations. The logic is pure and is told what happens; the system does what 
   has to follow, with their models. It has no capabilities and no FFI, so no call can slip in.
 - **A system's package has all of it and nothing else**: FFI is allowed there only, by name;
   `@target` marks its foreign calls. Neither `llm`, `hub` nor `ui` may name a system, assume `/` or
-  a drive letter, or look for a shell or a home: they are told.
+  a drive letter, or look for a shell or a home: they are told, and take paths apart with
+  `harness.os.path`.
 - **A part is written per system only if Blood's `std` has none that is as good**, in size and in
   speed. The clock, arguments and the environment are `std`'s. Files are ours on Windows: `std`'s
   are 79 KB of the program there, ours a few; `Files.Std` puts the same service on `std`.
@@ -69,5 +70,5 @@ supply is a service. There is no registry and no dynamic plugin at run time.
 
 ## Built by the compiler
 
-Readers and writers of JSON and of the protocol, tool schemas, and the tables of models, keys and
+Readers and writers of JSON (what providers say, what is kept of a session) and of the protocol, tool schemas, and the tables of models, keys and
 commands. Nothing of the kind is parsed or looked up in a generic form at run time.

@@ -33,7 +33,7 @@ priv fn at_desk(cols: u64, rows: u64) -> Desk needs { harness.os.Files } {
     d.f = Front.new(harness.paint.Caps {}, harness.paint.Size { cols, rows }, "/none", harness.edit.History.new())
     d.term = vt.Terminal.new(rows, cols)
     d.term.feed_str("\x1b[?2027h")
-    d.f.told(.Opened { session: 1, viewer: 1, background: false, left: 0 })
+    d.f.told(.Opened { viewer: 1, background: false, left: 0 })
     d.f.told(.Model(harness.proto.Model { name: "anthropic/claude-opus-5-6" }))
     d.f.start("")
     d.look()

@@ -164,7 +164,7 @@ test "a long body goes compressed, and once more plain to a server that cannot r
         defer d.close()
         let r = d.get("/")
         r.gzip = true
-        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(harness.http.PACK, 'a')))
+        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(harness.os.http.PACK, 'a')))
         d.net.send(1, move r)
         let (c, first) = d.hear("\r\n\r\n")?
         assert first.starts_with("POST ") && first.contains("content-encoding: gzip\r\n") && !first.contains("Expect")
@@ -199,7 +199,7 @@ test "a socket says and hears whole messages, one at a time, and tells its end" 
         // (A ping, which is curl's to answer, and a message in two parts.)
         assert d.next(5 * SECOND) is .Some(.Piece { bytes, .. }) && bytes.view_of().eq(b"two")
         assert heard(c)? == "p"
-        d.net.say(1, b"more")
+        d.net.say(1, std.bytes.Bytes.from_vec(std.bytes.of_str("more")))
         d.net.seen(1)
         assert d.next(SECOND / 10) is .None
         assert heard(c)? == "more"

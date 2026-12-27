@@ -1,0 +1,18 @@
+namespace harness.os.path
+
+test "a path is taken apart and put together" {
+    assert join("/w", "a/b") == "/w/a/b" && join("/", "a") == "/a" && join("/w", "/x") == "/x" && join("", "a") == "a"
+    assert above("/a/b") == .Some("/a") && above("/a") == .Some("/") && above("/") is .None && above("a") is .None && above("a/b") == .Some("a")
+    assert name("/a/b") == "b" && name("/a") == "a" && name("a") == "a" && name("/") == ""
+}
+
+test "drives are roots, and only Windows has them" {
+    let windows = std.os.target() is .Windows
+    assert (join("D:\\w", "D:\\x\\f") == "D:\\x\\f") == windows
+    assert (join("D:\\w", "D:/x/f") == "D:/x/f") == windows
+    assert (join("D:\\", "f") == "D:\\f") == windows
+    assert (above("D:\\a\\b") == .Some("D:\\a")) == windows
+    assert (above("D:\\a") == .Some("D:\\")) == windows
+    assert (name("D:\\a") == "a") == windows
+    assert above("D:\\") is .None
+}

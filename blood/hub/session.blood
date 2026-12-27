@@ -16,9 +16,9 @@ struct Listing { fetch: u64, provider: u64, pages: u64 = 0, body: std.bytes.Byte
 @derive(Copy, Eq)
 enum Idle { Warm, Compact }
 
-/// Why the model stays what it is: there is none; so many tokens are in the provider's cache, and
-/// to read them again costs this.
-enum Kept { None, Cached(u64, u64) }
+/// Why the model stays what it is: so many tokens are in the provider's cache, and to read them
+/// again costs this.
+struct Cached { tokens: u64, cost: u64 }
 
 /// A command.
 struct Run {
@@ -81,7 +81,7 @@ pub struct Session {
     scratch: str
     /// Long outputs.
     files: Vec<str> = []
-    retry: u64 = NEVER
+    retry: u64 = harness.os.NEVER
     /// It sums up so many tokens, for a user or because nothing else happens.
     summing: Option<u64> = Option.None
     /// When it ended.
@@ -100,7 +100,7 @@ pub struct Session {
     // The models on offer, each with its provider; and the lists that are to say so.
     offers: Vec<(u64, harness.llm.Model)> = []
     lists: Vec<Listing> = []
-    listed: u64 = NEVER
+    listed: u64 = harness.os.NEVER
     errors: Vec<str> = []
 }
 
@@ -167,7 +167,7 @@ fn Session.load(mut s: Session, move old: harness.store.Loaded) {
         s.agent.prompt.effort = old.about.effort.clone()
         let (at, m) = s.resolve(old.about.model)
         let provider = s.providers[at].clone()
-        let _ = s.set_model(provider, m, old.about.effort, true, Io { now: 0 })
+        let _ = try s.set_model(provider, m, old.about.effort, true, Io { now: 0 })
     }
 }
 
@@ -186,7 +186,7 @@ fn Session.rewind(mut s: Session, conn: u64, at: u64, mut io: Io) needs { Disk }
     s.sent = 0
     io.tell_all(s.id, .Event(.Cleared))
     for e in s.log.events { io.tell_all(s.id, .Event(e.clone())) }
-    io.tell(conn, .Unsaid { kept: 0, texts: [text] })
+    io.tell(conn, .Unsaid([text]))
 }
 
 fn Session.asked(mut s: Session, conn: u64, ask: harness.proto.Ask, mut io: Io) needs { Disk } {
@@ -221,22 +221,19 @@ fn Session.asked(mut s: Session, conn: u64, ask: harness.proto.Ask, mut io: Io) 
             if !why.is_empty() { io.tell(conn, .Answer(why.clone())) }
         }
         .Change { to, sure } => {
-            let kept = match to {
-                .Model(name) => s.select(name, sure, io),
-                .Effort(level) => {
-                    let provider = s.agent.provider.clone()
-                    if s.has_model() { s.set_model(provider, harness.llm.Model { id: s.agent.prompt.model.clone(), max_output: s.agent.prompt.max_output, window: s.agent.window }, level, sure, io) } else { Option<Kept>.Some(.None) }
+            try {
+                match to {
+                    .Model(name) => s.select(name, sure, io)?,
+                    .Effort(level) => {
+                        if !s.has_model() { return io.tell(conn, .Answer(NO_MODEL.clone())) }
+                        let provider = s.agent.provider.clone()
+                        s.set_model(provider, harness.llm.Model { id: s.agent.prompt.model.clone(), max_output: s.agent.prompt.max_output, window: s.agent.window }, level, sure, io)?
+                    }
                 }
-            }
-            match kept {
                 // Everybody hears of it, then this one that it was its doing.
-                .None => {
-                    io.tell_all(s.id, .Model(s.model()))
-                    io.tell(conn, .Answer(""))
-                }
-                .Some(.None) => io.tell(conn, .Answer(NO_MODEL.clone())),
-                .Some(.Cached(cached, cost)) => io.tell(conn, .Sure { to: to.clone(), cached, cost }),
-            }
+                io.tell_all(s.id, .Model(s.model()))
+                io.tell(conn, .Answer(""))
+            } catch { Cached { tokens, cost } => io.tell(conn, .Sure { to: to.clone(), cached: tokens, cost }) }
         }
         .Discover => {
             io.conns[c].wants = true
@@ -244,7 +241,7 @@ fn Session.asked(mut s: Session, conn: u64, ask: harness.proto.Ask, mut io: Io) 
         }
         .Points => {
             s.points = s.kept.points()
-            io.tell(conn, .Points([harness.proto.Point { at: i, text: harness.text.line(s.points[i].1, TITLE) } for i in 0..s.points.len()]))
+            io.tell(conn, .Points([harness.text.line(text, TITLE) for (_, text) in s.points]))
         }
         .Rewind(at) => s.rewind(conn, at, mut io),
         .Usage => io.tell(conn, .Usage { context: s.agent.context(), usage: s.agent.total }),
@@ -265,13 +262,12 @@ const NO_MODEL: str = "no model (choose one with /model)"
 
 /// Takes back what `viewer` said and no request has yet.
 fn Session.unsay(mut s: Session, conn: u64, viewer: u64, mut io: Io) {
-    let kept: u64 = 0
     let texts: Vec<str> = []
     let rest: Vec<(u64, str)> = []
     for (by, text) in std.mem.take(mut s.queue) { if by == viewer { texts.push(text.clone()) } else { rest.push((by, text.clone())) } }
     s.queue = move rest
     s.agent.said = [text.clone() for (_, text) in s.queue]
-    io.tell(conn, .Unsaid { kept, texts })
+    io.tell(conn, .Unsaid(texts))
 }
 
 // ── the turn ────────────────────────────────────────────────────────────────
@@ -288,27 +284,21 @@ fn Session.begin(mut s: Session, mut io: Io) needs { Disk } {
         }
         s.forget_warming(mut io)
         let step = s.agent.start(move texts)
-        if s.agent.is_compacting() { s.tell(.Shortening, mut io) }
-        s.step(move step, mut io)
+        s.follow(move step, false, mut io)
     }
 }
 
 /// The model has heard all that was said but the last `waiting`.
 fn Session.heard(mut s: Session, waiting: u64, mut io: Io) {
-    let left = std.mem.take(mut s.queue)
-    let n = left.len().saturating_sub(waiting)
-    let i: u64 = 0
-    for (by, text) in move left {
-        if i < n { s.tell(.Said { by, text: move text }, mut io) } else { s.queue.push((by, move text)) }
-        i += 1
+    while s.queue.len() > waiting {
+        let .Some((by, text)) = s.queue.try_remove(0) else { return }
+        s.tell(.Said { by, text: move text }, mut io)
     }
 }
 
 fn Session.sum_up(mut s: Session, focus: str, idle: bool, mut io: Io) -> bool needs { Disk } {
     // (Only what the model said can be summed up.)
-    let replied = false
-    for m in s.agent.log { replied = replied || m is .Assistant(_) }
-    if !replied { return false }
+    if !s.agent.log.any({ m => m is .Assistant(_) }) { return false }
     s.forget_warming(mut io)
     s.summing = .Some(s.agent.context())
     let step = s.agent.compact(focus)
@@ -327,7 +317,7 @@ fn Session.halt(mut s: Session, mut io: Io) {
     s.runs.retain { r => r.nth is .None }
     if s.hired > 0 { io.news.push(.Dismiss { by: s.id }) }
     s.hired = 0
-    s.retry = NEVER
+    s.retry = harness.os.NEVER
     if std.mem.take(mut s.summing) is .Some(_) { s.sent = 0 }
 }
 
@@ -395,7 +385,7 @@ fn Session.run(mut s: Session, nth: u64, name: str, input: str, mut io: Io) -> O
             // (Else there would be a folder of that name, and somebody who removes it with a shell.)
             if e.path.starts_with("~") { return bad("`~` is for the shell only: give the whole path") }
             try {
-                let (said, diff) = harness.patch.edit(std.path.join(s.cwd, e.path), e.edits)?
+                let (said, diff) = harness.patch.edit(harness.os.path.join(s.cwd, e.path), e.edits)?
                 if !diff.is_empty() { s.tell(.Output { nth, text: diff }, mut io) };
                 .Some(harness.llm.Answer { text: said })
             } catch { harness.patch.Refused { why } => bad(why) }
@@ -425,7 +415,7 @@ fn Session.output(mut s: Session, id: u64, bytes: [u8], mut io: Io) -> bool need
     true
 }
 
-fn Session.file(s: Session, id: u64) -> str { std.path.join(s.scratch, "${s.id}-$id-${s.said % 1_000_000_007}.txt") }
+fn Session.file(s: Session, id: u64) -> str { harness.os.path.join(s.scratch, "${s.id}-$id-${s.said % 1_000_000_007}.txt") }
 
 fn Session.finished(mut s: Session, id: u64, code: i64, mut io: Io) -> bool needs { Disk } {
     let .Some(n) = s.run_of(id) else { return false }
@@ -452,10 +442,8 @@ fn Session.finished(mut s: Session, id: u64, code: i64, mut io: Io) -> bool need
 fn Session.leave(mut s: Session, n: u64, mut io: Io) needs { Disk } {
     let .Some(nth) = s.runs[n].nth else { return }
     let id = s.runs[n].id
-    s.runs[n].until = NEVER
-    let left: u64 = 0
-    for r in s.runs { if r.nth is .None { left += 1 } }
-    if left >= MOST {
+    s.runs[n].until = harness.os.NEVER
+    if s.runs.count({ r => r.nth is .None }) >= MOST {
         s.runs[n].is_late = true
         io.todo.push(.Kill(id))
         return
@@ -522,9 +510,9 @@ fn framed(bytes: [u8]) -> std.bytes.Bytes {
 }
 
 /// The same, where the agent may have taken what waited, or have begun or ended a summary.
-fn Session.follow(mut s: Session, move step: harness.agent.Step, waiting: u64, compacting: bool, mut io: Io) needs { Disk } {
+fn Session.follow(mut s: Session, move step: harness.agent.Step, compacting: bool, mut io: Io) needs { Disk } {
     if step is .Send {
-        if s.agent.said.len() < waiting { s.heard(s.agent.said.len(), mut io) }
+        s.heard(s.agent.said.len(), mut io)
         if !compacting && s.agent.is_compacting() { s.tell(.Shortening, mut io) }
         if compacting && !s.agent.is_compacting() { s.tell(.Shortened { from: s.agent.summed, to: s.agent.context() }, mut io) }
     }
@@ -533,9 +521,9 @@ fn Session.follow(mut s: Session, move step: harness.agent.Step, waiting: u64, c
 
 fn Session.answer(mut s: Session, nth: u64, move answer: harness.llm.Answer, mut io: Io) needs { Disk } {
     s.tell(.Finished { nth, error: if answer.is_error { harness.text.line(answer.text, 1000) } else { "" } }, mut io)
-    let (waiting, compacting) = (s.agent.said.len(), s.agent.is_compacting())
+    let compacting = s.agent.is_compacting()
     let step = s.agent.answer(nth, move answer)
-    s.follow(move step, waiting, compacting, mut io)
+    s.follow(move step, compacting, mut io)
 }
 
 fn Session.done(mut s: Session, outcome: harness.agent.Outcome, mut io: Io) {
@@ -570,16 +558,17 @@ fn Session.piece(mut s: Session, id: u64, bytes: [u8], mut io: Io) -> bool needs
 fn Session.reply(mut s: Session, id: u64, bytes: [u8], mut io: Io) -> bool needs { Disk } {
     if id == s.fetch {
         let show: Vec<harness.llm.Delta> = []
-        let (waiting, compacting) = (s.agent.said.len(), s.agent.is_compacting())
+        let compacting = s.agent.is_compacting()
         let step = s.agent.bytes(bytes, mut show)
         for d in move show {
-            s.tell(match move d { .Text(t) => .Text(move t), .Thinking(t) => .Thinking(move t), .Calling(t) => .Calling(move t) }, mut io)
+            let text = d.text
+            s.tell(match d.kind { .Text => .Text(move text), .Thinking => .Thinking(move text), _ => .Calling(move text) }, mut io)
         }
         if step is .Go { return true }
         // (The rest of a complete response is read, so that the connection can be used again.)
         if id == s.line.id { if s.line.knows.is_empty() { s.hang_up(mut io) } } else if step is .Pause { .. } | .Done(.Failed(_)) { io.todo.push(.Drop(id)) }
         s.fetch = 0
-        s.follow(move step, waiting, compacting, mut io)
+        s.follow(move step, compacting, mut io)
         return true
     }
     if id == s.warming {
@@ -601,9 +590,9 @@ fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut 
     }
     if id == s.fetch {
         s.fetch = 0
-        let (waiting, compacting) = (s.agent.said.len(), s.agent.is_compacting())
+        let compacting = s.agent.is_compacting()
         let step = s.agent.ended(error.clone())
-        s.follow(move step, waiting, compacting, mut io)
+        s.follow(move step, compacting, mut io)
         return true
     }
     if id == s.warming {
@@ -654,7 +643,7 @@ fn Session.idle(s: Session, io: Io) -> Option<(u64, Idle)> {
 }
 
 fn Session.deadline(s: Session, io: Io) -> u64 {
-    let at = std.num.min(std.num.min(s.retry, s.listed), if s.line.id != 0 && !s.agent.is_busy() { s.over + LINGER } else { NEVER })
+    let at = std.num.min(std.num.min(s.retry, s.listed), if s.line.id != 0 && !s.agent.is_busy() { s.over + LINGER } else { harness.os.NEVER })
     if s.on_line() { at = std.num.min(at, s.line.at + SILENCE) }
     for r in s.runs { at = std.num.min(at, r.until) }
     if s.idle(io) is .Some((when, _)) { std.num.min(at, when) } else { at }
@@ -662,10 +651,10 @@ fn Session.deadline(s: Session, io: Io) -> u64 {
 
 fn Session.tick(mut s: Session, mut io: Io) needs { Disk } {
     if io.now >= s.retry {
-        s.retry = NEVER
-        let (waiting, compacting) = (s.agent.said.len(), s.agent.is_compacting())
+        s.retry = harness.os.NEVER
+        let compacting = s.agent.is_compacting()
         let step = s.agent.retry()
-        s.follow(move step, waiting, compacting, mut io)
+        s.follow(move step, compacting, mut io)
     }
     let n: u64 = 0
     while n < s.runs.len() {
@@ -743,19 +732,19 @@ fn Session.resolve(s: Session, name: str) -> (u64, harness.llm.Model) {
 }
 
 /// Lets `name` (`id` or `provider/id`) answer. It keeps the effort if it is known to take it.
-fn Session.select(mut s: Session, name: str, sure: bool, io: Io) -> Option<Kept> {
+fn Session.select(mut s: Session, name: str, sure: bool, io: Io) fails { Cached } {
     let (at, m) = s.resolve(name)
     let p = s.providers[at].clone()
     let effort = ""
     for e in p.efforts(m.id) { if e == s.agent.prompt.effort { effort = e.clone() } }
-    s.set_model(p, m, effort, sure, io)
+    s.set_model(p, m, effort, sure, io)?
 }
 
 /// From the next request on. If it makes a cache useless, only when `sure`.
-fn Session.set_model(mut s: Session, p: harness.llm.Provider, m: harness.llm.Model, effort: str, sure: bool, io: Io) -> Option<Kept> {
+fn Session.set_model(mut s: Session, p: harness.llm.Provider, m: harness.llm.Model, effort: str, sure: bool, io: Io) fails { Cached } {
     if p != s.agent.provider || m.id != s.agent.prompt.model || effort != s.agent.prompt.effort {
         let cached = s.cached(io)
-        if cached > 0 && !sure { return .Some(.Cached(cached, p.reading(m.id, cached))) }
+        if cached > 0 && !sure { fail Cached { tokens: cached, cost: p.reading(m.id, cached) } }
         s.sent = 0
         s.line.never = s.line.never && p == s.agent.provider
         // (What it takes is not told any more.)
@@ -767,8 +756,7 @@ fn Session.set_model(mut s: Session, p: harness.llm.Provider, m: harness.llm.Mod
     s.agent.prompt.max_output = if m.max_output > 0 { m.max_output } else if known.output > 0 { known.output } else { harness.llm.MAX_OUTPUT }
     s.agent.prompt.model = m.id.clone()
     s.agent.prompt.effort = effort.clone()
-    s.agent.provider = p.clone();
-    .None
+    s.agent.provider = p.clone()
 }
 
 /// Asks every provider for its models, at once, unless that is known or under way.
@@ -805,7 +793,7 @@ fn Session.listed_page(mut s: Session, n: u64, error: Option<harness.llm.Error>,
 
 /// The models are known, or some are not: tells who asked.
 fn Session.offer(mut s: Session, mut io: Io) {
-    s.listed = NEVER
+    s.listed = harness.os.NEVER
     let models: Vec<harness.proto.Offer> = []
     for n in 0..s.providers.len() {
         for (of, m) in s.offers { if of == n { models.push(harness.proto.Offer { id: "${s.providers[n].name}/${m.id}", name: m.name.clone() }) } }

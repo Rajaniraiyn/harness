@@ -479,9 +479,8 @@ pub fn Front.told(mut f: Front, move tell: harness.proto.Tell) {
             f.rows.painter.done(.Some(0))
             f.next_line()
         },
-        .Unsaid { kept, texts } => {
-            let from = std.num.min(kept, f.core.unheard.len())
-            for _ in 0..texts.len() { if f.core.unheard.len() > from { let _ = f.core.unheard.try_remove(from) } }
+        .Unsaid(texts) => {
+            for _ in texts { let _ = f.core.unheard.try_remove(0) }
             f.edit_queue(texts)
         },
         // Another session: its model follows, then all that was said.

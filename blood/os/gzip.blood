@@ -1,7 +1,7 @@
 /// gzip, only as much as a conversation needs: what was there before within 32 KB is written as a
 /// reference, all with deflate's fixed codes. 3 times smaller in 2 KB of program; std's makes it 3.6
 /// times smaller in 54.
-namespace harness.gzip
+namespace harness.os.gzip
 
 const CRC: [u32; 16] = crcs()
 
@@ -73,7 +73,7 @@ pub fn pack(from: [u8]) -> Vec<u8> {
     let done: u64 = 0
     while i < from.len() {
         if i + 4 <= from.len() {
-            let four = from[i].to_u64() | from[i + 1].to_u64() << 8 | from[i + 2].to_u64() << 16 | from[i + 3].to_u64() << 24
+            let four = std.bytes.load_u32_le(from, i).to_u64()
             let slot = four * 0x9E37_79B1 >> 18 & 0x3FFF
             let at = last[slot].to_u64()
             before[i & 32767] = last[slot]

@@ -51,15 +51,12 @@ pub fn Piped.bytes(mut p: Piped, bytes: [u8]) {
     loop {
         let end = std.bytes.find_byte(p.typed, from, p.typed.len(), '\n')
         if end == p.typed.len() { break }
-        p.lines.push(std.text.from_utf8_lossy(piece(p.typed, from, end)))
+        p.lines.push(std.text.from_utf8_lossy(p.typed.view_of()[from..end]))
         from = end + 1
     }
     p.typed.consume(from)
     p.next()
 }
-
-/// Wants more lines.
-pub fn Piped.is_hungry(p: Piped) -> bool { !p.closed && p.lines.is_empty() }
 
 priv fn Piped.print(mut p: Piped, line: str) {
     plain(line, mut p.out)
@@ -176,5 +173,3 @@ priv fn plain(s: str, mut out: str) {
     }
     out.push(s[start..])
 }
-
-priv fn piece(all: [u8], from: u64, to: u64) -> [u8] from { all } { all[from..to] }

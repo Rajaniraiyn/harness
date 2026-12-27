@@ -1,7 +1,7 @@
 /// The way between the hub and its front ends: a socket in a folder that only this user can open.
 ///
 /// The program is its own daemon: a front end that finds no hub starts this program again as one
-/// (see `harness.finding`). The name of a socket outlives whoever made it, so it is not the socket
+/// (see `harness.os.finding`). The name of a socket outlives whoever made it, so it is not the socket
 /// that says who the hub is but a lock beside it, which the system takes from a process that is gone.
 /// The front end that gets the lock makes the socket, and hands both to the hub.
 namespace harness.unix.ipc
@@ -167,9 +167,9 @@ priv fn Link.accept(mut l: Link, mut out: Vec<harness.os.Event>) needs { std.os.
 
 priv fn find(place: harness.os.Place) -> std.os.Fd needs { Calls } fails { harness.os.Unreachable } {
     harness.unix.make_folders(place.dir, 0o700)
-    if !harness.unix.private(std.path.parent(place.name) ?? "/") { fail .Foreign }
+    if !harness.unix.private(harness.os.path.above(place.name) ?? "/") { fail .Foreign }
     let end = std.sys.Clock.now() + PATIENCE
-    loop (step: harness.finding.Step = harness.finding.Step.new()) {
+    loop (step: harness.os.finding.Step = harness.os.finding.Step.new()) {
         if std.sys.Clock.now() >= end { fail .Silent }
         let met = match step {
             .Look { .. } => match move (try std.os.unix_connect_nonblocking(place.name)) {
@@ -180,17 +180,17 @@ priv fn find(place: harness.os.Place) -> std.os.Fd needs { Calls } fails { harne
                     if greeted is .None { fail .Silent }
                     continue(step.meets(.Yes).meets(.Nobody))
                 }
-                .Err(std.os.Errno { code }) => if code == std.os.ENOENT || code == std.os.ECONNREFUSED { harness.finding.Met.Nobody } else if code == std.os.EAGAIN { harness.finding.Met.Busy } else { fail .Refused(code.to_u32()) }
+                .Err(std.os.Errno { code }) => if code == std.os.ENOENT || code == std.os.ECONNREFUSED { harness.os.finding.Met.Nobody } else if code == std.os.EAGAIN { harness.os.finding.Met.Busy } else { fail .Refused(code.to_u32()) }
             }
             // (No system tells when it can.)
             .Wait { .. } => {
                 pause()
-                harness.finding.Met.Yes
+                harness.os.finding.Met.Yes
             }
-            .Make { .. } => if make(place)? { harness.finding.Met.Yes } else {
+            .Make { .. } => if make(place)? { harness.os.finding.Met.Yes } else {
                 // Its hub is about to come, or to go.
                 pause()
-                harness.finding.Met.Busy
+                harness.os.finding.Met.Busy
             }
             _ => fail .Dead
         }

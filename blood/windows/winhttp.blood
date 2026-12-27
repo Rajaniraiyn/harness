@@ -1,5 +1,5 @@
 /// WinHTTP. Its callbacks speak to a completion port.
-namespace harness.winhttp
+namespace harness.windows.winhttp
 
 /// Closed exactly once: by whoever `move`s it into `close`.
 @repr(transparent)
@@ -67,7 +67,7 @@ priv fn tell_of(context: u64, what: u32, info: Option<std.ffi.Ptr<u32>>) needs {
 
 /// `context` is that port and the transfer's key, half a word each. (Handles fit in that.)
 pub fn tell(context: u64, what: u32, value: u32, detail: u32) needs { harness.windows.Kernel } {
-    if context != 0 { let _ = harness.windows.Kernel.post(context >> 32, value, harness.windows.key(harness.net.PART, context & 0xFFFF_FFFF), what.to_u64() | detail.to_u64() << 32) }
+    if context != 0 { let _ = harness.windows.Kernel.post(context >> 32, value, harness.windows.key(harness.windows.net.PART, context & 0xFFFF_FFFF), what.to_u64() | detail.to_u64() << 32) }
 }
 
 pub const GET: [u16; 16] = units(b"GET")

@@ -198,7 +198,7 @@ pub fn Easy.new(l: Library, headers: Vec<str>) -> Easy needs { Calls } {
     // (Its timeouts are not to be made of signals.)
     let _ = l.set(e.handle, NOSIGNAL, 1)
     let _ = l.set(e.handle, TCP_KEEPALIVE, 1)
-    let _ = l.set(e.handle, CONNECTTIMEOUT_MS, harness.http.CONNECT_MS.to_u64())
+    let _ = l.set(e.handle, CONNECTTIMEOUT_MS, harness.os.http.CONNECT_MS.to_u64())
     e
 }
 

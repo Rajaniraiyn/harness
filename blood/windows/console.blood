@@ -1,7 +1,7 @@
 /// The terminal on Windows, or a pipe in its place. No thread of ours waits for it: the system tells
 /// the port when there is input. A crash, a control event and the closing of the window give the
 /// terminal back too.
-namespace harness.console
+namespace harness.windows.console
 
 const IN: u32 = 0xffff_fff6
 const OUT: u32 = 0xffff_fff5
@@ -58,7 +58,7 @@ pub fn Console.new(port: u64) -> Console needs { harness.windows.Kernel, std.os.
             let _ = harness.windows.Kernel.set_console_page(UTF8)
             let _ = std.os.term_win_exit_end_op()
             let _ = std.os.term_win_exit_set_undo(LEAVE)
-            let _ = put(output, ENTER)
+            let _ = harness.windows.write_all(output, ENTER)
             let _ = std.os.term_win_exit_end_op()
             .Terminal { modes: (i, o), page }
         }
@@ -73,7 +73,7 @@ pub fn Console.close(c: Console) needs { harness.windows.Kernel, std.os.Libc } {
     let Console { input, output, place, wait, .. } = c
     // (A read of a pipe ends with the program.)
     let .Terminal { modes, page } = place else { return }
-    let _ = harness.windows.Kernel.untell(wait, NONE)
+    let _ = harness.windows.Kernel.untell(wait, harness.windows.NONE)
     // (Unless something else ends the program just now, and did it.)
     if std.os.term_win_exit_disarm() != 1 { return }
     let _ = std.os.term_win_exit_write_bounded(output, LEAVE, 1000)
@@ -89,22 +89,11 @@ pub fn Console.size(c: Console) -> (u64, u64) { c.size }
 
 /// `false`: nobody is there to see it.
 pub fn Console.write(c: Console, bytes: [u8]) -> bool needs { harness.windows.Kernel, std.os.Libc } {
-    if c.place is .Pipe { .. } { return put(c.output, bytes) }
+    if c.place is .Pipe { .. } { return harness.windows.write_all(c.output, bytes) }
     // (So that nothing follows what an exit writes.)
     if std.os.term_win_exit_begin_op() != 0 { return false }
-    let done = put(c.output, bytes)
+    let done = harness.windows.write_all(c.output, bytes)
     std.os.term_win_exit_end_op() == 0 && done
-}
-
-priv fn put(h: u64, bytes: [u8]) -> bool needs { harness.windows.Kernel } {
-    let at: u64 = 0
-    while at < bytes.len() {
-        let n: [u32; 1] = [0]
-        let piece = std.num.min(bytes.len() - at, 1 << 30).to_u32()
-        if harness.windows.Kernel.write_now(h, bytes[at..], piece, mut n, 0) == 0 { return false }
-        at += n[0].to_u64()
-    }
-    true
 }
 
 /// (As wide as its lines, as high as its window.)
@@ -116,8 +105,6 @@ priv fn size_of(output: u64) -> (u64, u64) needs { harness.windows.Kernel } {
 
 // ── input ───────────────────────────────────────────────────────────────────
 
-const NONE: u64 = 0xffff_ffff_ffff_ffff
-const FOREVER: u32 = 0xffff_ffff
 /// `WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD`, and `WT_EXECUTELONGFUNCTION`.
 const ONCE: u32 = 0xc
 const LONG: u32 = 0x10
@@ -133,7 +120,7 @@ priv fn Console.listen(mut c: Console) needs { harness.windows.Kernel } {
     match c.place {
         .Terminal { .. } => {
             let made: [u64; 1] = [0]
-            let _ = harness.windows.Kernel.tell_once(mut made, c.input, harness.windows.Kernel.on_input(), c.port, FOREVER, ONCE)
+            let _ = harness.windows.Kernel.tell_once(mut made, c.input, harness.windows.Kernel.on_input(), c.port, harness.windows.FOREVER, ONCE)
             c.wait = made[0]
         }
         .Pipe { at, text } => {

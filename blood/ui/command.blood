@@ -112,21 +112,10 @@ pub fn suggest(text: str, at: u64, m: harness.proto.Model, offers: Vec<harness.p
     let items: Vec<harness.edit.Suggestion> = []
     for (value, about) in values(id, m, offers) {
         if value == typed || value.ends_with("/$typed") { return .None }
-        let .Some(k) = place(value, typed) else { continue }
+        let .Some(k) = harness.text.place(value, typed) else { continue }
         if items.len() < MAX_VALUES { items.push(choice(value, value, about, k, typed.len())) }
     }
     if items.is_empty() { .None } else { .Some((end + 1, move items)) }
-}
-
-/// Where `typed` is in `text`, capitals or not.
-priv fn place(text: str, typed: str) -> Option<u64> {
-    if typed.len() > text.len() { return .None }
-    for at in 0..text.len() - typed.len() + 1 {
-        let k: u64 = 0
-        while k < typed.len() && std.text.ascii_lower(text.byte(at + k)) == std.text.ascii_lower(typed.byte(k)) { k += 1 }
-        if k == typed.len() { return .Some(at) }
-    }
-    .None
 }
 
 priv fn choice(insert: str, label: str, detail: str, mark: u64, marks: u64) -> harness.edit.Suggestion {
@@ -155,7 +144,7 @@ pub struct Question {
 }
 
 /// What the hub has to list first.
-pub enum Listed { Sessions(Vec<harness.proto.Info>), Points(Vec<harness.proto.Point>) }
+pub enum Listed { Sessions(Vec<harness.proto.Info>), Points(Vec<str>) }
 
 /// `.None`: as `/resume` takes it.
 pub fn which_of(argument: str) -> Option<harness.proto.Which> {
@@ -197,10 +186,7 @@ pub fn question(id: Id, m: harness.proto.Model, offers: Vec<harness.proto.Offer>
             if listed is .Some(.Points(all)) {
                 q.hint = if all.is_empty() { "nothing was said yet" } else { "type to search" }
                 // The last one on top.
-                for i in 0..all.len() {
-                    let p = all[all.len() - 1 - i]
-                    q.choices.push(("${p.at + 1}", p.text.clone(), ""))
-                }
+                for i in 0..all.len() { q.choices.push(("${all.len() - i}", all[all.len() - 1 - i].clone(), "")) }
             }
             q
         },
@@ -267,8 +253,8 @@ priv fn Picker.narrow(mut p: Picker) {
     let typed = p.editor.buf.text.trim()
     let hits: Vec<harness.edit.Suggestion> = []
     for (value, label, detail) in p.question.choices {
-        let at = place(label, typed)
-        if at is .None && place(detail, typed) is .None { continue }
+        let at = harness.text.place(label, typed)
+        if at is .None && harness.text.place(detail, typed) is .None { continue }
         hits.push(choice(value, label, detail, at ?? 0, if at is .None { 0 } else { typed.len() }))
     }
     p.editor.suggest(0, move hits)
@@ -278,7 +264,7 @@ pub fn Picker.apply<L: harness.edit.Layout>(mut p: Picker, a: harness.edit.Actio
     if a is .Dismiss | .Interrupt | .Eof { return .Closed }
     // One line, and no past.
     if a is .Newline | .HistorySearch { return .No }
-    let todo: harness.edit.Action = if a is .Paste(t) { .Paste(harness.text.swap(t, '\n', " ")) } else { a.clone() }
+    let todo: harness.edit.Action = if a is .Paste(t) { .Paste(harness.text.swap(t, "\n", " ")) } else { a.clone() }
     let sel = p.editor.menu.sel
     let pick = if todo is .Accept | .Complete && p.editor.menu.is_open() { p.editor.menu.items[sel].insert.clone() } else { "" }
     match p.editor.apply(todo, mut rows, 1) {
