@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use llm::{Anthropic, OpenAi, Protocol, Provider};
+use llm::{Provider, VENDORS};
 
 pub(crate) const VERSION: &str = concat!("harness ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -77,93 +77,6 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
 
 /// See `HARNESS_COMPACT`.
 const COMPACT: u64 = 100_000;
-
-/// Whom a key is for. (There are no variables without a name.)
-struct Vendor {
-    name: &'static str,
-    /// The variable that holds the key.
-    key: &'static str,
-    /// The one that holds a bearer token instead. (`OpenAi`'s keys are sent
-    /// as such anyway.)
-    token: &'static str,
-    /// The one that holds another base URL.
-    base_var: &'static str,
-    protocol: &'static dyn Protocol,
-    base: &'static str,
-    /// What to start with; empty: the user has to say.
-    model: &'static str,
-}
-
-const fn vendor(
-    name: &'static str,
-    key: &'static str,
-    protocol: &'static dyn Protocol,
-    base: &'static str,
-) -> Vendor {
-    Vendor {
-        name,
-        key,
-        token: "",
-        base_var: "",
-        protocol,
-        base,
-        model: "",
-    }
-}
-
-/// The first one with a key answers first.
-const VENDORS: &[Vendor] = &[
-    Vendor {
-        token: "ANTHROPIC_AUTH_TOKEN",
-        base_var: "ANTHROPIC_BASE_URL",
-        model: "claude-opus-5-6",
-        ..vendor(
-            "anthropic",
-            "ANTHROPIC_API_KEY",
-            &Anthropic,
-            Anthropic::BASE,
-        )
-    },
-    Vendor {
-        base_var: "OPENAI_BASE_URL",
-        ..vendor("openai", "OPENAI_API_KEY", &OpenAi, OpenAi::BASE)
-    },
-    Vendor {
-        model: "deepseek-v4-pro",
-        ..vendor(
-            "deepseek",
-            "DEEPSEEK_API_KEY",
-            &Anthropic,
-            "https://api.deepseek.com/anthropic",
-        )
-    },
-    vendor(
-        "minimax",
-        "MINIMAX_API_KEY",
-        &Anthropic,
-        "https://api.minimax.io/anthropic",
-    ),
-    vendor(
-        "moonshot",
-        "MOONSHOT_API_KEY",
-        &OpenAi,
-        "https://api.moonshot.ai/v1",
-    ),
-    vendor(
-        "openrouter",
-        "OPENROUTER_API_KEY",
-        &OpenAi,
-        "https://openrouter.ai/api/v1",
-    ),
-    Vendor {
-        model: "grok-4.7",
-        ..vendor("xai", "XAI_API_KEY", &OpenAi, "https://api.grok.com/v1")
-    },
-    Vendor {
-        token: "ZAI_API_KEY",
-        ..vendor("zai", "", &Anthropic, "https://api.z.ai/api/anthropic")
-    },
-];
 
 /// Who answers, as the environment asks for; `var` looks a variable up.
 pub(crate) fn config(
@@ -244,6 +157,7 @@ mod tests {
 
     #[test]
     fn every_vendor_has_a_key_and_a_place() {
+        use llm::Vendor;
         let key = |v: &Vendor| if v.key.is_empty() { v.token } else { v.key };
         let all: Vec<_> = VENDORS.iter().map(|v| (key(v), "k")).collect();
         let all = with(&all).unwrap();

@@ -48,6 +48,7 @@ pub mod socket;
 mod stream;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod vendor;
 
 #[cfg(test)]
 mod verify;
@@ -58,3 +59,4 @@ pub use message::{Block, Call, Image, Message, Part, Reply, Stop, Tool, ToolResu
 pub use openai::OpenAi;
 pub use provider::{About, Error, Model, ModelPage, Prompt, Protocol, Provider, Request};
 pub use stream::{Delta, Draft, Stream};
+pub use vendor::{VENDORS, Vendor};

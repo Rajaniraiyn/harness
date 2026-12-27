@@ -66,12 +66,12 @@ target without an OS, where no dependency could bring them back.
 | To add | Write | Nothing else changes |
 |---|---|---|
 | a provider with a known protocol | a `llm::Provider` value (URL, key) | |
-| a vendor users have a key for | a row in `VENDORS` (`src/config.rs`), and its name in `fnox.toml` | |
+| a vendor users have a key for | a row in `VENDORS` (`crates/llm/src/vendor.rs`), and its name in `fnox.toml` | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
 | a tool, an MCP server | an `agent::Tool` in `hub::Setup::tools`: a type for its input, which derives its schema, and a function (`agent::begin`) | it shows output while it runs, and with its answer; the model gets the answer, and later what else it has to hear (`poll_news`) |
 | a `/` command | a row in `hub::command::COMMANDS` and its arm in `session::command` | every front end has it, in its menu and its help |
 | a new model | `mise run models` | window, efforts and prices follow; the provider's own list needs nothing |
-| a server with prices of its own | its host in `llm`'s `catalog::HOSTS`, its name in `compile::SERVERS`, then the same | |
+| a server with prices of its own | its number in `VENDORS`, then the same | |
 | a question to the user | a `proto::Question`: what is asked, and choices | every front end shows it in its way |
 | another front end (a GUI, an editor) | a program that sends lines and shows what comes: `proto` | commands, `@` search, history and questions are the hub's; sessions are shared with the terminals |
 | a program with the core inside | `hub::Hub` with your own `Prepare`, `attach`ed over `proto::pipe` | |

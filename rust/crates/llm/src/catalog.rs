@@ -12,6 +12,7 @@ mod table;
 
 use core::fmt;
 
+use crate::vendor::server;
 use table::{MODELS, NUMBERS};
 
 /// What is known of a model at a server; `None`: nothing.
@@ -81,18 +82,6 @@ pub struct Rates {
     pub written: u64,
     /// An output token.
     pub output: u64,
-}
-
-/// The servers with facts, and prices, of their own: number 1 and up.
-const HOSTS: &str = "api.anthropic.com api.openai.com api.grok.com api.deepseek.com \
-                     api.minimax.io api.moonshot.ai api.z.ai";
-
-/// The number of the server at the URL `base`; 0: any other.
-fn server(base: &str) -> u8 {
-    let host = base.strip_prefix("https://").unwrap_or_default();
-    let host = host.split('/').next().unwrap_or_default();
-    let at = HOSTS.split(' ').position(|h| h.eq_ignore_ascii_case(host));
-    at.map_or(0, |at| at as u8 + 1)
 }
 
 /// What is known of `model` at the server at `base`.
@@ -240,7 +229,7 @@ fn is_date(rest: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Model, Provider};
+    use crate::{Model, Provider, VENDORS};
 
     /// The ids in the table, and whose they are.
     fn ids() -> Vec<(String, u8)> {
@@ -263,20 +252,19 @@ mod tests {
         assert!(ids.is_sorted() && ids.len() > 100, "{}", ids.len());
         let step = if cfg!(miri) { 97 } else { 1 };
         for (id, at) in ids.into_iter().step_by(step) {
-            let host = usize::from(at).checked_sub(1);
-            let host = host.map_or("gateway.test", |at| HOSTS.split(' ').nth(at).unwrap());
-            let base = format!("https://{host}/v1");
-            let known = facts(&base, &id);
+            let base = VENDORS.iter().find(|v| at > 0 && v.nth == at);
+            let base = base.map_or("https://gateway.test/v1", |v| v.base);
+            let known = facts(base, &id);
             let window = known.window.unwrap();
             assert!(known.input.is_none_or(|n| n < window), "{id}");
             assert!(known.max_output.is_some_and(|n| n <= window), "{id}");
             assert!(at != 0 || known.price.is_none(), "{id}");
-            assert_eq!(facts(&base, &format!("vendor/{id}")), known);
-            assert_eq!(facts(&base, &id.to_uppercase()), known);
-            assert_eq!(facts(&base, &format!("{id}-20260105")), known);
-            assert_eq!(facts(&base, &format!("{id}-2026-01-05")), known);
+            assert_eq!(facts(base, &format!("vendor/{id}")), known);
+            assert_eq!(facts(base, &id.to_uppercase()), known);
+            assert_eq!(facts(base, &format!("{id}-20260105")), known);
+            assert_eq!(facts(base, &format!("{id}-2026-01-05")), known);
             for other in ["-20b", "-2026-new", "-20260105-x", "~"] {
-                assert_eq!(facts(&base, &format!("{id}{other}")), Facts::default());
+                assert_eq!(facts(base, &format!("{id}{other}")), Facts::default());
             }
         }
     }
@@ -344,10 +332,10 @@ mod tests {
         bolero::check!()
             .with_type::<(String, Vec<u8>, Vec<u32>, u8)>()
             .for_each(|(id, models, numbers, at)| {
-                let base = HOSTS.split(' ').nth(usize::from(*at % 8));
-                let base = base.map_or_else(|| id.clone(), |h| format!("https://{h}"));
-                facts(&base, id);
-                Table { models, numbers }.facts(&base, id);
+                let base = VENDORS.get(usize::from(*at) % (VENDORS.len() + 1));
+                let base = base.map_or(id.as_str(), |v| v.base);
+                facts(base, id);
+                Table { models, numbers }.facts(base, id);
             });
     }
 }

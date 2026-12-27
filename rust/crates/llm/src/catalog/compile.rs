@@ -19,18 +19,28 @@ use core::fmt::Write as _;
 use json::{Decode, Raw, Reader};
 
 use super::{BLIND, Efforts, Facts, LEVELS, LONG, Long, PRICED, Price, Rates, SEES, Table};
-use super::{is_date, plain, server};
+use super::{is_date, plain};
+use crate::vendor::{MOONSHOT, VENDORS, server};
 
-/// Our servers: what models.dev calls them, and the URL they are at.
-const SERVERS: [(&str, &str); 7] = [
-    ("anthropic", crate::Anthropic::BASE),
-    ("openai", crate::OpenAi::BASE),
-    ("xai", "https://api.grok.com/v1"),
-    ("deepseek", "https://api.deepseek.com/anthropic"),
-    ("minimax", "https://api.minimax.io/anthropic"),
-    ("moonshotai", "https://api.moonshot.ai/v1"),
-    ("zai", "https://api.z.ai/api/anthropic"),
-];
+/// Our servers, by their numbers from 1 on: what models.dev calls them, and
+/// the URL they are at.
+const SERVERS: [(&str, &str); 7] = {
+    let mut all = [("", ""); 7];
+    let mut i = 0;
+    while i < VENDORS.len() {
+        let v = &VENDORS[i];
+        if v.nth > 0 {
+            let name = if v.nth == MOONSHOT {
+                "moonshotai"
+            } else {
+                v.name
+            };
+            all[v.nth as usize - 1] = (name, v.base);
+        }
+        i += 1;
+    }
+    all
+};
 
 /// Models it does not have, and those they are like in every respect
 /// (platform.claude.com/docs/en/about-claude/pricing, 2026-12-23).
