@@ -53,6 +53,25 @@ test "output, both kinds, and the exit code" {
     }
 }
 
+test "a shell that got ready takes the command, or goes without one" {
+    provide { harness.windows.Real } {
+        let b = harness.windows.Bench.new()?
+        defer b.close()
+        let env = harness.windows.machine().env
+        for id in 1..=2 { b.ask(.Ready { id, cwd: "C:\\", env: env.clone() }) }
+        b.ask(.Kill(2))
+        // Not even a folder: the command says so.
+        b.ask(.Ready { id: 3, cwd: "C:\\no such place", env: env.clone() })
+        std.sys.Clock.sleep(std.time.seconds(1))
+        start(mut b, 1, "\"in $$(Get-Location)\"", "C:\\", env)
+        start(mut b, 3, "'x'", "C:\\no such place", env)
+        let all = hear(mut b, 3)
+        assert all.remove(1) is .Some(t) && t.text == "in C:\\\r\n" && t.code == 0
+        assert all.remove(2) is .Some(t) && t.text.is_empty()
+        assert all.remove(3) is .Some(t) && t.text.contains("there is no directory")
+    }
+}
+
 test "a directory that is not there, and quotes, and a script longer than a command line may be" {
     provide { harness.windows.Real } {
         let b = harness.windows.Bench.new()?

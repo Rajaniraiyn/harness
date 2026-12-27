@@ -39,6 +39,7 @@ priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.window
         .Open { id, request } => s.net.open(id, move request)
         .Say { id, text } => s.net.say(id, move text)
         .Drop(id) => s.net.drop(id)
+        .Ready { id, cwd, env } => { let _ = try s.programs.begin(s.port, id, cwd, env, mut s.out) }
         .Run { id, command, cwd, env } => s.programs.start(s.port, id, command, cwd, env, mut s.out)
         .Kill(id) => s.programs.kill(id)
         .Seen(id) => {

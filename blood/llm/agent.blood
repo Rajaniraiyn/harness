@@ -439,6 +439,8 @@ priv fn Agent.replace(mut a: Agent, move parts: Vec<str>) {
 /// The reply as far as it got; what it took is counted.
 priv fn Agent.take_draft(mut a: Agent) -> harness.llm.Reply {
     let reply = std.mem.replace(mut a.draft, harness.llm.Draft.new(a.provider)).reply
+    // (What grew piece by piece has room for as much again.)
+    for i in 0..reply.blocks.len() { reply.blocks[i].text = harness.text.of(reply.blocks[i].text) }
     if reply.usage.input + reply.usage.output > 0 || reply.blocks.len() > 0 {
         reply.charge()
         // (Nobody told all that one cut off took.)

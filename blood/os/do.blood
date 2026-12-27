@@ -14,6 +14,8 @@ pub enum Do {
     Say { id: u64, text: std.bytes.Bytes }
     /// Nobody waits for the request any more: no event of it follows.
     Drop(u64)
+    /// Command `id` will follow, or a `Kill`: its shell can start already, where that takes a while.
+    Ready { id: u64, cwd: str, env: Vec<str> }
     /// Start a command: `Printed`s, then one `Exited`.
     Run { id: u64, command: str, cwd: str, env: Vec<str> }
     /// It ends, with all it started; `Exited` still follows.

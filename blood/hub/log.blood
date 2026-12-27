@@ -4,7 +4,7 @@ namespace harness.log
 
 /// Bytes kept.
 const MAX: u64 = 4 << 20
-/// Pieces are joined up to this size.
+/// Pieces are joined up to this size: room for text is made in powers of two.
 const PIECE: u64 = 16 << 10
 /// What an entry takes besides its text.
 const ENTRY: u64 = 64
@@ -28,7 +28,7 @@ priv fn size(e: harness.proto.Event) -> u64 {
 
 pub fn Log.push(mut l: Log, move e: harness.proto.Event) {
     let new = move e
-    if l.events.len() > 0 && size(l.events[l.events.len() - 1]) < PIECE {
+    if l.events.len() > 0 && size(l.events[l.events.len() - 1]) + size(new) - 2 * ENTRY <= PIECE {
         match (l.events[l.events.len() - 1], new) {
             (.Text(_), .Text(_)) | (.Thinking(_), .Thinking(_)) => return l.join(move new),
             (.Output { nth: a, .. }, .Output { nth: b, .. }) => if a == b { return l.join(move new) },

@@ -333,17 +333,19 @@ pub fn output(nth: u64) -> (Pipe, Handle<End>) needs { Kernel } fails { Refused 
     (Pipe.of(raw), Handle { raw: end })
 }
 
-/// An input that says `bytes` and ends: as large as they are, so that all of them fit before
-/// anybody reads.
-pub fn input(bytes: [u8]) -> Handle<End> needs { Kernel } fails { Refused } {
+/// An input for a program, and the end to say it at. All that is said fits before anybody reads.
+pub fn input() -> (Handle<End>, Handle<End>) needs { Kernel } fails { Refused } {
     let read: [u64; 1] = [0]
     let write: [u64; 1] = [0]
-    let n = bytes.len().to_u32()
-    if Kernel.pipe(mut read, mut write, 0, n) == 0 { refuse()? }
+    if Kernel.pipe(mut read, mut write, 0, 4 << 20) == 0 { refuse()? }
+    (Handle { raw: read[0] }, Handle { raw: write[0] })
+}
+
+/// All there is to say: then it ends.
+pub fn Handle.say(move end: Handle<End>, bytes: [u8]) needs { Kernel } {
     let count: [u32; 1] = [0]
-    let _ = Kernel.write_now(write[0], bytes, n, mut count, 0)
-    let _ = Kernel.close(write[0])
-    Handle { raw: read[0] }
+    let _ = Kernel.write_now(end.raw, bytes, bytes.len().to_u32(), mut count, 0)
+    end.close()
 }
 
 // Jobs and processes

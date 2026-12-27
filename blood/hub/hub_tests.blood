@@ -201,6 +201,26 @@ test "a command that takes too long goes on, and its end is told" (seed: u64) {
     }
 }
 
+test "a shell gets ready while the command is written, and goes if none is" (seed: u64) {
+    provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Test } {
+        let d = desk()
+        d.ask(.Say("go"))
+        let id = d.request()
+        let call = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"sh\",\"input\":{}}}\n\n"
+        d.hub.piece(id, "$START$call", d.now)
+        d.see()
+        let shell: u64 = 0
+        for x in d.todo { if x is .Ready { id: n, cwd, .. } && cwd == HOME { shell = n } }
+        d.ask(.Cancel)
+        assert d.todo.any({ x => x is .Kill(n) && n == shell })
+        d.ask(.Say("again"))
+        d.reply("", [("sh", "{\"command\":\"ls\"}")])
+        let ready: u64 = 0
+        for x in d.todo { if x is .Ready { id, .. } { ready = id } }
+        assert d.command() == (ready, "ls") && ready != shell
+    }
+}
+
 test "agents work for a call, and report" (seed: u64) {
     provide { std.sys.MemFs, harness.os.Files.Std, std.sys.Clock.Test } {
         let d = desk()

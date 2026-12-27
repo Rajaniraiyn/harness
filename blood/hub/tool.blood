@@ -40,7 +40,7 @@ const AGENT: str = std.json.encode<std.json.Value>(Agent.json_schema())
 
 pub enum Call { Shell(Shell), Edit(Edit), Agent(Agent) }
 
-/// `shell`: what commands are written for, and so what the tool is called.
+/// `shell`: what commands are written for, and so what the tool is called: the first.
 pub fn specs(shell: str) -> Vec<harness.llm.Tool> {
     [
         harness.llm.Tool { name: shell.clone(), schema: SHELL.clone(), description: "Run a command and get its output (stdout and stderr) and exit status. Each call is a new shell in the working directory: `cd` and variables do not carry over. There is no terminal and no input. Long output is cut in the middle and kept whole in a file. What outlasts its timeout goes on in the background; you are told when it ends." },

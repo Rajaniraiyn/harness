@@ -78,6 +78,8 @@ pub struct Session {
     // The turn: its request, its commands, its wait.
     fetch: u64 = 0
     runs: Vec<Run> = []
+    /// Of the shells that get ready for the commands the model is writing.
+    ready: Vec<u64> = []
     scratch: str
     /// Long outputs.
     files: Vec<str> = []
@@ -271,6 +273,7 @@ fn Session.sum_up(mut s: Session, focus: str, idle: bool, mut io: Io) -> bool ne
 /// Stops the turn, and all it runs on.
 fn Session.halt(mut s: Session, mut io: Io) {
     s.agent.cancel()
+    s.unready(mut io)
     if s.fetch != 0 { io.todo.push(.Drop(s.fetch)) }
     if s.fetch != 0 && s.fetch == s.line.id { s.line.id = 0 }
     s.fetch = 0
@@ -341,7 +344,7 @@ fn Session.run(mut s: Session, nth: u64, name: str, move call: Option<harness.to
                 s.runs[n].is_late = true
                 if c.command.is_empty() { return .Some(harness.llm.Answer { text: "stopped" }) }
             }
-            let id = io.id()
+            let id = s.ready.try_remove(0) ?? io.id()
             s.runs.push(Run { id, nth: .Some(nth), title: harness.text.line(title, 200), seconds: c.limit(), until: io.now.saturating_add(c.limit().saturating_mul(SECOND)) })
             io.todo.push(.Run { id, command: c.command.clone(), cwd: s.cwd.clone(), env: s.env.clone() });
             .None
@@ -508,6 +511,11 @@ fn Session.piece(mut s: Session, id: u64, bytes: [u8], mut io: Io) -> bool needs
 fn Session.reply(mut s: Session, move step: harness.agent.Step, move show: Vec<harness.llm.Delta>, mut io: Io) needs { Disk } {
     for d in move show {
         let text = d.text
+        if d.kind is .Call && text == s.agent.prompt.tools[0].name {
+            let id = io.id()
+            s.ready.push(id)
+            io.todo.push(.Ready { id, cwd: s.cwd.clone(), env: s.env.clone() })
+        }
         s.tell(match d.kind { .Text => .Text(move text), .Thinking => .Thinking(move text), _ => .Calling(move text) }, mut io)
     }
     if step is .Go { return }
@@ -518,7 +526,11 @@ fn Session.reply(mut s: Session, move step: harness.agent.Step, move show: Vec<h
     }
     s.fetch = 0
     s.step(move step, mut io)
+    s.unready(mut io)
 }
+
+/// No command came of those.
+fn Session.unready(mut s: Session, mut io: Io) { for id in std.mem.take(mut s.ready) { io.todo.push(.Kill(id)) } }
 
 fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut io: Io) -> bool needs { Disk } {
     if id == s.line.id {
@@ -529,6 +541,7 @@ fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut 
         s.fetch = 0
         let step = s.agent.ended(error.clone())
         s.step(move step, mut io)
+        s.unready(mut io)
         return true
     }
     let .Some(n) = s.asides.find_index { a => a.id == id } else { return false }

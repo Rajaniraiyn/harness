@@ -1,4 +1,5 @@
-/// The model's commands: a shell for each, whose output is told while it runs.
+/// The model's commands: a shell for each, whose output is told while it runs. PowerShell takes most
+/// of a second to start, so it can do that before the command is known.
 ///
 /// The system tells the port of their output, their processes and their end.
 namespace harness.windows.shell
@@ -14,6 +15,8 @@ pub linear struct Programs {
 linear struct Program {
     id: u64
     life: harness.os.command.Life = harness.os.command.Life.new()
+    /// Where it waits for the command.
+    input: Option<harness.windows.Handle<harness.windows.End>>
     pipe: harness.windows.Pipe
     job: harness.windows.Handle<harness.windows.Job>
     process: harness.windows.Handle<harness.windows.Process>
@@ -53,20 +56,20 @@ pub fn Programs.close(move ps: Programs) needs { harness.windows.Kernel } {
 }
 
 priv fn Program.close(move p: Program) needs { harness.windows.Kernel } {
-    let Program { pipe, job, process, .. } = move p
+    let Program { input, pipe, job, process, .. } = move p
+    if move input is .Some(end) { end.close() }
     job.close()
     pipe.close()
     process.close()
 }
 
 pub fn Programs.start(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
-    if ps.program.is_empty() {
-        let program = find()
-        ps.program = harness.windows.wide(program)
-        ps.line = harness.windows.wide("\"$program\" $READ")
-    }
-    let why = match (try ps.begin(port, id, command, cwd, env)) {
-        .Ok(_) => return ps.wait(ps.all.len() - 1, mut out),
+    let begun: Result<(), harness.windows.Refused> = if ps.find(id) is .None { try ps.begin(port, id, cwd, env, mut out) } else { .Ok(()) }
+    let why = match begun {
+        .Ok(_) => {
+            if ps.find(id) is .Some(i) && std.mem.replace(mut ps.all[i].input, .None) is .Some(end) { end.say("$command\n$AFTER") }
+            return
+        }
         .Err(harness.windows.Refused { code }) => match code { 267 => "there is no directory $cwd", 2 | 3 => "there is no shell", _ => "error $code" },
     }
     harness.os.command.did_not_start(id, why, mut out)
@@ -167,9 +170,16 @@ priv fn Programs.tell(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) 
 
 priv fn Programs.forget(mut ps: Programs, i: u64) needs { harness.windows.Kernel } { if ps.all.try_remove(i) is .Some(p) { p.close() } }
 
-priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>) needs { harness.windows.Kernel } fails { harness.windows.Refused } {
-    let input = harness.windows.input("$command\n$AFTER")?
+/// Starts the shell, and listens to it.
+pub fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, cwd: str, env: Vec<str>, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } fails { harness.windows.Refused } {
+    if ps.program.is_empty() {
+        let program = find()
+        ps.program = harness.windows.wide(program)
+        ps.line = harness.windows.wide("\"$program\" $READ")
+    }
+    let (input, say) = harness.windows.input()?
     defer input.close()
+    errdefer say.close()
     let (pipe, output) = harness.windows.output(id)?
     defer output.close()
     errdefer pipe.close()
@@ -177,7 +187,8 @@ priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, co
     errdefer job.close()
     let (process, pid) = harness.windows.start_command(ps.program, ps.line, variables(env), harness.windows.wide(cwd), input, output, job)?
     pipe.tell(port, harness.windows.key(PART, id * 2))
-    ps.all.push_linear(Program { id, pipe: move pipe, job: move job, process: move process, pid })
+    ps.all.push_linear(Program { id, input: .Some(move say), pipe: move pipe, job: move job, process: move process, pid })
+    ps.wait(ps.all.len() - 1, mut out)
 }
 
 /// As the system takes them: a zero after each and one after all.
