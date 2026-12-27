@@ -70,14 +70,14 @@ pub fn Net.send(mut n: Net, id: u64, move request: harness.llm.Request) needs { 
 /// Opens a socket, and says the request's body on it. Every message that comes is a `Piece`.
 pub fn Net.open(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
     let t = Transfer { id, is_socket: true, request: move request }
-    if std.mem.take(mut t.request.body) is .Some(first) { t.out.push(move first) }
+    if std.mem.take(mut t.request.body) is .Some(first) { harness.once.push(mut t.out, move first) }
     n.transfers.push_linear(move t)
     n.ask(n.transfers.len() - 1)
 }
 
 pub fn Net.say(mut n: Net, id: u64, move text: std.bytes.Bytes) {
     let .Some(i) = n.find(id) else { return }
-    n.transfers[i].out.push(move text)
+    harness.once.push(mut n.transfers[i].out, move text)
     n.eager = true
 }
 
@@ -110,8 +110,8 @@ priv fn Net.ask(mut n: Net, i: u64) needs { Calls } {
 }
 
 priv fn Transfer.easy(t: Transfer, l: harness.unix.curl.Library) -> harness.unix.curl.Easy needs { Calls } {
-    let headers = t.request.headers.clone()
-    if t.packed is .Some(_) { headers.push("content-encoding: gzip") }
+    let headers = harness.once.clone(t.request.headers)
+    if t.packed is .Some(_) { harness.once.push(mut headers, "content-encoding: gzip") }
     let e = harness.unix.curl.Easy.new(l, headers)
     let url = t.request.url
     if t.is_socket {
@@ -145,7 +145,7 @@ pub fn Net.wait(mut n: Net, mut all: Vec<harness.unix.Wait>, ms: i32) needs { Ca
             continue
         }
         let events = (if t.life is .Reading { harness.unix.IN } else { 0 }) | (if t.out.is_empty() { 0 } else { harness.unix.OUT })
-        if events != 0 { all.push(harness.unix.Wait { fd: t.fd, events }) }
+        if events != 0 { harness.once.push(mut all, harness.unix.Wait { fd: t.fd, events }) }
     }
     let left = if n.eager { 0 } else { ms }
     n.eager = false
@@ -189,7 +189,7 @@ pub fn Net.work(mut n: Net, mut out: Vec<harness.os.Event>) needs { Calls } {
 /// Deals with the next that is there for transfer `i`. `false`: that was all, for now or for good.
 priv fn Net.goes_on(mut n: Net, i: u64, mut out: Vec<harness.os.Event>) -> bool needs { Calls } {
     let .Some(l) = n.curl else {
-        out.push(.Ended { id: n.transfers[i].id, error: .Some(harness.llm.Error { message: "this system has no libcurl (or one that is older than 7.66), which HTTP needs", transient: false }) })
+        harness.once.push(mut out, .Ended { id: n.transfers[i].id, error: .Some(harness.llm.Error { message: "this system has no libcurl (or one that is older than 7.66), which HTTP needs", transient: false }) })
         n.forget(i)
         return false
     }
@@ -234,7 +234,7 @@ priv fn Net.hears(mut n: Net, i: u64, heard: harness.os.http.Heard, code: i32, m
         .Nothing | .Receive => return false
         .Read => return true
         .Pass => {
-            out.push(.Piece { id, bytes: std.mem.take(mut n.transfers[i].body) })
+            harness.once.push(mut out, .Piece { id, bytes: std.mem.take(mut n.transfers[i].body) })
             return false
         }
         .Repeat => {
@@ -244,12 +244,12 @@ priv fn Net.hears(mut n: Net, i: u64, heard: harness.os.http.Heard, code: i32, m
             return false
         }
         .Close => {}
-        .Finish => out.push(.Ended { id, error: .None })
+        .Finish => harness.once.push(mut out, .Ended { id, error: .None })
         .Refuse => {
             let wait_ms = if n.curl is .Some(l) && n.transfers[i].easy is .Some(e) { e.ask(l, harness.unix.curl.RETRY_AFTER) * 1000 } else { 0 }
-            out.push(.Ended { id, error: .Some(harness.llm.refusal(n.transfers[i].status, n.transfers[i].body, wait_ms)) })
+            harness.once.push(mut out, .Ended { id, error: .Some(harness.llm.refusal(n.transfers[i].status, n.transfers[i].body, wait_ms)) })
         }
-        .Fail => out.push(.Ended { id, error: .Some(failure(code).error()) })
+        .Fail => harness.once.push(mut out, .Ended { id, error: .Some(failure(code).error()) })
     }
     n.forget(i)
     false

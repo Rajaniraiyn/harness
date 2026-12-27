@@ -13,7 +13,7 @@ priv fn root(path: str) -> u64 {
 
 /// What `path` is, said in `dir`.
 pub fn join(dir: str, path: str) -> str {
-    if root(path) > 0 { path.clone() } else if dir.is_empty() || is_slash(dir.byte(dir.len() - 1)) { "$dir$path" } else { "$dir/$path" }
+    if root(path) > 0 { harness.once.clone(path) } else if dir.is_empty() || is_slash(dir.byte(dir.len() - 1)) { "$dir$path" } else { "$dir/$path" }
 }
 
 /// The folder it is in. None: it is a root, or no more than a name.
@@ -21,13 +21,13 @@ pub fn above(path: str) -> Option<str> {
     let top = root(path)
     let i = path.len()
     while i > top && !is_slash(path.byte(i - 1)) { i -= 1 }
-    if i > top { return .Some(path[..i - 1].clone()) }
-    if top == 0 || path.len() == top { .None } else { .Some(path[..top].clone()) }
+    if i > top { return .Some(harness.once.clone(path[..i - 1])) }
+    if top == 0 || path.len() == top { .None } else { .Some(harness.once.clone(path[..top])) }
 }
 
 /// Without the folder it is in.
 pub fn name(path: str) -> str {
     let i = path.len()
     while i > root(path) && !is_slash(path.byte(i - 1)) { i -= 1 }
-    path[i..].clone()
+    harness.once.clone(path[i..])
 }

@@ -11,11 +11,11 @@ pub fn swap(s: str, from: str, to: str) -> str requires from.len() > 0 {
     let out = ""
     let start: u64 = 0
     while find(s[start..], from) is .Some(i) {
-        out.push(s[start..start + i])
-        out.push(to)
+        harness.once.append(mut out, s[start..start + i])
+        harness.once.append(mut out, to)
         start += i + from.len()
     }
-    out.push(s[start..])
+    harness.once.append(mut out, s[start..])
     out
 }
 
@@ -28,7 +28,7 @@ pub fn of(b: [u8]) -> str {
         // (Most is ASCII, and is copied.)
         let to = std.num.min(i + 64, b.len())
         if (try std.bytes.to_str_ascii(b[i..to])) is .Ok(plain) {
-            out.push(plain)
+            harness.once.append(mut out, plain)
             i = to
         }
         while i < to { out.push_char(std.text.Char(point(b, mut i))) }
@@ -51,6 +51,14 @@ priv fn point(b: [u8], mut at: u64) -> u32 requires at < b.len() {
     let c = b[from].to_u32() & (0x7Fu32 >> (at - from).to_u32())
     for x in b[from + 1..at] { c = c << 6 | (x & 0x3F).to_u32() }
     c
+}
+
+/// How many bytes both begin with.
+pub fn shared(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
 }
 
 /// Whether they are text.
@@ -109,8 +117,8 @@ pub fn number(s: str) -> Option<u64> {
 pub fn join(parts: [str], with: str) -> str {
     let out = ""
     for i in 0..parts.len() {
-        if i > 0 { out.push(with) }
-        out.push(parts[i])
+        if i > 0 { harness.once.append(mut out, with) }
+        harness.once.append(mut out, parts[i])
     }
     out
 }
@@ -123,7 +131,7 @@ pub fn line(s: str, most: u64) -> str {
 
 /// The start and the end of `s`, `most` bytes of it, and a line that says so.
 pub fn ends(s: str, most: u64) -> str {
-    if s.len() <= most { return s.clone() }
+    if s.len() <= most { return harness.once.clone(s) }
     let head = s.floor_char_boundary(most / 2)
     let tail = s.floor_char_boundary(s.len() - most / 2)
     "${s[..head]}\n[… ${tail - head} bytes left out: too long to read …]\n${s[tail..]}"
@@ -214,7 +222,7 @@ pub fn col_to_offset(s: str, room: u64) -> u64 {
 /// Adds `s` as it is safe to paint: tabs are spaces, and a control is a `?`.
 pub fn visible(s: str, mut out: str) {
     if is_plain(s) {
-        out.push(s)
+        harness.once.append(mut out, s)
         return
     }
     let run: u64 = 0
@@ -226,35 +234,35 @@ pub fn visible(s: str, mut out: str) {
             i += 1
             continue
         }
-        out.push(s[run..i])
-        out.push(if c == '\t' { "    " } else { "?" })
+        harness.once.append(mut out, s[run..i])
+        harness.once.append(mut out, if c == '\t' { "    " } else { "?" })
         i += if wide || (c == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n') { 2 } else { 1 }
         run = i
     }
-    out.push(s[run..])
+    harness.once.append(mut out, s[run..])
 }
 
 /// `\n` is the only end of a line.
 pub fn one_break(s: str) -> str {
     let b: [u8] = s
-    if at(s, 0, '\r') == s.len() { return s.clone() }
+    if at(s, 0, '\r') == s.len() { return harness.once.clone(s) }
     let out = std.text.with_capacity(s.len())
     let run: u64 = 0
     for i in 0..b.len() {
         if b[i] == '\r' {
-            out.push(s[run..i])
-            if i + 1 == b.len() || b[i + 1] != '\n' { out.push("\n") }
+            harness.once.append(mut out, s[run..i])
+            if i + 1 == b.len() || b[i + 1] != '\n' { harness.once.append(mut out, "\n") }
             run = i + 1
         }
     }
-    out.push(s[run..])
+    harness.once.append(mut out, s[run..])
     out
 }
 
 /// `s` and spaces, `n` columns together.
 pub fn padded(s: str, n: u64) -> str {
-    let out = s.clone()
-    for _ in cols(s)..n { out.push(" ") }
+    let out = harness.once.clone(s)
+    for _ in cols(s)..n { harness.once.append(mut out, " ") }
     out
 }
 
@@ -268,6 +276,6 @@ pub fn line_start(s: [u8], at: u64) -> u64 {
 /// It, and then `more`.
 pub fn with(move s: str, more: str) -> str {
     let all = move s
-    all.push(more)
+    harness.once.append(mut all, more)
     all
 }

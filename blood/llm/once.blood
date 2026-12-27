@@ -1,0 +1,12 @@
+/// What std puts into every caller, fifty to a hundred bytes each time, and is here once: for all
+/// places but the loops that have to be fast.
+namespace harness.once
+
+@inline(never)
+pub fn push<T>(mut to: Vec<T>, move x: T) { to.push(move x) }
+
+@inline(never)
+pub fn append(mut to: str, more: str) { to.push(more) }
+
+@inline(never)
+pub fn clone<T: std.Clone>(x: T) -> T { x.clone() }

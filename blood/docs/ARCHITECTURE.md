@@ -48,6 +48,11 @@ conversations. The logic is pure and is told what happens; the system does what 
   The loop owns all state: no locks, no channels, no thread per source. Idle, nothing wakes. Blood's
   own channels, mutexes and flags would bring its task scheduler along: 100 KB.
 
+## Size
+
+`push` and `clone` of Blood's `std` are put into every caller, also when it builds for size (blood#8924).
+Outside of loops that have to be fast they are called through `harness.once`: 35 KB less.
+
 ## What is open and what is closed
 
 | To add | Write |

@@ -163,22 +163,22 @@ pub fn Console.took(mut c: Console, packet: harness.windows.Packet, mut out: Vec
             let records = [std.sys.WinInputRecord { event_type: 0, pad: 0, d0: 0, d1: 0, d2: 0, d3: 0 }; 128]
             let n: [u32; 1] = [0]
             if harness.windows.Kernel.console_records(c.input, mut records, 128, mut n) == 0 {
-                out.push(.Closed)
+                harness.once.push(mut out, .Closed)
                 return
             }
             let bytes = std.bytes.Bytes.new()
             for r in records[..n[0].to_u64()] { if r.event_type == KEY_EVENT { c.keys.record(r, mut bytes) } }
             c.keys.pause(mut bytes)
-            if !bytes.is_empty() { out.push(.Typed { bytes: move bytes }) }
+            if !bytes.is_empty() { harness.once.push(mut out, .Typed { bytes: move bytes }) }
             let is = size_of(c.output)
             if is != c.size {
                 c.size = is
-                out.push(.Resized { cols: is.0, rows: is.1 })
+                harness.once.push(mut out, .Resized { cols: is.0, rows: is.1 })
             }
         }
         .Pipe { at, text } => {
             if packet.value == 0 {
-                out.push(.Closed)
+                harness.once.push(mut out, .Closed)
                 return
             }
             let v = Vec.filled<u8>(packet.value.to_u64(), 0)
@@ -188,7 +188,7 @@ pub fn Console.took(mut c: Console, packet: harness.windows.Packet, mut out: Vec
             if text {
                 for i in 0..v.len() / 2 { c.keys.text(v[2 * i].to_u32() | v[2 * i + 1].to_u32() << 8, mut bytes) }
             } else { bytes = std.bytes.Bytes.from_vec(move v) }
-            out.push(.Typed { bytes: move bytes })
+            harness.once.push(mut out, .Typed { bytes: move bytes })
         }
     }
     c.listen()

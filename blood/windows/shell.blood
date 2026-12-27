@@ -141,9 +141,9 @@ priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.os.command.Heard
     match ps.all[i].life.hears(heard) {
         .Nothing => {}
         .Wait | .Drop => ps.wait(i, mut out)
-        .Pass => out.push(.Printed { id, bytes: move piece })
+        .Pass => harness.once.push(mut out, .Printed { id, bytes: move piece })
         .PassAndTell => {
-            out.push(.Printed { id, bytes: move piece })
+            harness.once.push(mut out, .Printed { id, bytes: move piece })
             ps.tell(i, mut out)
             ps.wait(i, mut out)
         }
@@ -165,7 +165,7 @@ priv fn Programs.wait(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) 
 priv fn Programs.tell(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
     harness.windows.release(ps.all[i].job)
     ps.all[i].until = .None
-    out.push(.Exited { id: ps.all[i].id, code: ps.all[i].code })
+    harness.once.push(mut out, .Exited { id: ps.all[i].id, code: ps.all[i].code })
 }
 
 priv fn Programs.forget(mut ps: Programs, i: u64) needs { harness.windows.Kernel } { if ps.all.try_remove(i) is .Some(p) { p.close() } }
@@ -197,6 +197,6 @@ priv fn variables(env: Vec<str>) -> Vec<u16> needs { harness.windows.Kernel } {
     for v in harness.os.command.variables(env, true) {
         block.append_move(harness.windows.wide(v))
     }
-    block.push(0)
+    harness.once.push(mut block, 0)
     block
 }

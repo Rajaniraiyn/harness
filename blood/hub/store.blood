@@ -50,16 +50,16 @@ pub struct Log {
 @derive(Eq, harness.json.Read, harness.json.Write)
 pub struct From { pub session: str, pub entry: u64 }
 
-pub fn Log.new(state: Option<str>, cwd: str) -> Log { Log { dir: match state { .Some(s) => "$s/log", .None => "" }, cwd: cwd.clone() } }
+pub fn Log.new(state: Option<str>, cwd: str) -> Log { Log { dir: match state { .Some(s) => "$s/log", .None => "" }, cwd: harness.once.clone(cwd) } }
 
 pub fn Log.path(l: Log) -> str { if l.name.is_empty() { "" } else { file(l.dir, l.name) } }
 priv fn file(dir: str, name: str) -> str { "$dir/$name.jsonl" }
 
 /// The log of a session that goes on from where this one is. (Where nothing is kept, nor is that.)
 pub fn Log.fork(l: Log) -> Log {
-    let from = if l.head == 0 { l.from.clone() } else { Option<From>.Some(From { session: l.name.clone(), entry: l.head }) }
+    let from = if l.head == 0 { harness.once.clone(l.from) } else { Option<From>.Some(From { session: harness.once.clone(l.name), entry: l.head }) }
     // (Messages of another file are entry 0 here: what this one goes on from.)
-    Log { dir: l.dir.clone(), cwd: l.cwd.clone(), entries: [0 for _ in l.entries], from }
+    Log { dir: harness.once.clone(l.dir), cwd: harness.once.clone(l.cwd), entries: [0 for _ in l.entries], from }
 }
 
 // ── writing ─────────────────────────────────────────────────────────────────
@@ -85,7 +85,7 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
         l.open(mut w, "model")
         harness.json.field(mut w, "model", about.model)
         harness.json.field(mut w, "effort", about.effort)
-        w.push_str("}\n")
+        w.push_bytes("}\n")
     }
     for i in from..to {
         l.open(mut w, if i == 0 && is_summed { "summary" } else if i == a.began { "turn" } else { "message" })
@@ -94,8 +94,8 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
             .Assistant(reply) => harness.json.field(mut w, "reply", reply),
             .Tools(answers) => harness.json.field(mut w, "tools", answers),
         }
-        w.push_str("}\n")
-        l.entries.push(l.head)
+        w.push_bytes("}\n")
+        harness.once.push(mut l.entries, l.head)
     }
     if l.said.title != about.title || l.len + w.len() >= l.titled + TITLED {
         l.titled = l.len + w.len()
@@ -103,10 +103,10 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
         let head = l.head
         l.open(mut w, "title")
         harness.json.field(mut w, "title", about.title)
-        w.push_str("}\n")
+        w.push_bytes("}\n")
         l.head = head
     }
-    l.said = about.clone()
+    l.said = harness.once.clone(about)
     l.append(w)
 }
 
@@ -128,7 +128,7 @@ priv fn Log.begin(mut l: Log, mut w: std.bytes.Bytes) needs { Disk } {
     id.push_byte('-')
     id.push_hex(harness.llm.fnv(now.saturating_add(if l.from is .Some(f) { f.entry } else { 0 }), l.cwd) & 0xffff_ffff, 8, .Lower)
     l.name = "${folder(l.cwd)}/${harness.text.of(id)}"
-    harness.json.Write.write(First { cwd: l.cwd.clone(), from: l.from.clone() }, mut w)
+    harness.json.Write.write(First { cwd: harness.once.clone(l.cwd), from: harness.once.clone(l.from) }, mut w)
     w.push_byte('\n')
 }
 
@@ -245,13 +245,13 @@ pub struct Place { pub file: str, pub entry: u64 }
 /// Gives `each` the entries from the last (or `from`) back to the first, over the files it goes on
 /// from, and the titles, until it has enough. With each comes the file it is in, and how long it is.
 priv fn walk(dir: str, from: Place, each: |Line, str, u64| -> bool from { each }) needs { harness.os.Files } fails { harness.os.Trouble } {
-    let name = from.file.clone()
+    let name = harness.once.clone(from.file)
     // 0: whatever comes last; it is one more than the number.
     let want = if from.entry == 0 { 0 } else { from.entry + 1 }
     loop {
         let path = file(dir, name)
         let done = back(path, { line =>
-            let c = Option<harness.json.Value>.Some(harness.json.Value.known(line))
+            let c = harness.json.Value.known(line)
             let id: u64 = harness.json.Read.read(harness.json.member(c, "id"))
             let is_title = harness.json.kind(c) == "title"
             // (Most of what is not on the way is long: it is not read.)
@@ -263,7 +263,7 @@ priv fn walk(dir: str, from: Place, each: |Line, str, u64| -> bool from { each }
         })?
         if want != 1 && done { return }
         let .Some(f) = first(path)?.from else { return }
-        name = f.session.clone()
+        name = harness.once.clone(f.session)
         want = f.entry + 1
     }
 }
@@ -296,14 +296,14 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
     walk(l.dir, from, { line, at, size =>
         if head == 0 && line.kind != "title" { head = line.id }
         match line.kind {
-            "title" => if about.title.is_empty() { about.title = line.title.clone() },
+            "title" => if about.title.is_empty() { about.title = harness.once.clone(line.title) },
             "model" => if about.model.is_empty() {
-                about.model = line.model.clone()
-                about.effort = line.effort.clone()
+                about.model = harness.once.clone(line.model)
+                about.effort = harness.once.clone(line.effort)
             },
             "message" | "turn" | "summary" => {
-                let message: harness.llm.Message = if line.reply is .Some(r) { .Assistant(r.clone()) } else if line.tools.is_empty() { .User(line.user.clone()) } else { .Tools(line.tools.clone()) }
-                old.push(Old { message: move message, entry: if at == own { line.id } else { 0 }, begins: line.kind == "turn", is_summary: line.kind == "summary" })
+                let message: harness.llm.Message = if line.reply is .Some(r) { .Assistant(harness.once.clone(r)) } else if line.tools.is_empty() { .User(harness.once.clone(line.user)) } else { .Tools(harness.once.clone(line.tools)) }
+                harness.once.push(mut old, Old { message: move message, entry: if at == own { line.id } else { 0 }, begins: line.kind == "turn", is_summary: line.kind == "summary" })
                 bytes += size
                 if seen is .None && line.kind == "summary" {
                     seen = .Some(old.len())
@@ -319,18 +319,18 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
     let first = first(path)?
     l.cwd = first.cwd
     if from.file == own {
-        l.name = own.clone()
-        l.from = first.from.clone()
+        l.name = harness.once.clone(own)
+        l.from = harness.once.clone(first.from)
         l.len = harness.os.Files.look(path)?.len
         let end = std.bytes.Bytes.new()
         harness.os.Files.read(path, l.len.saturating_sub(1), 1, mut end)?
         l.is_torn = end.len() == 1 && end.byte(0) != '\n'
         // (Numbers only have to be new.)
         l.last = l.len
-        l.said = about.clone()
+        l.said = harness.once.clone(about)
         l.head = if from.entry != 0 { from.entry } else { head }
     } else {
-        l.from = .Some(From { session: from.file.clone(), entry: if from.entry != 0 { from.entry } else { head } })
+        l.from = .Some(From { session: harness.once.clone(from.file), entry: if from.entry != 0 { from.entry } else { head } })
     }
     let out = Loaded { events: events(old), messages: [], about, log: move l }
     let skip = old.len() - (seen ?? old.len())
@@ -344,8 +344,8 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
             let _ = out.messages.try_pop()
             let _ = out.log.entries.try_pop()
         }
-        out.log.entries.push(o.entry)
-        out.messages.push(move o.message)
+        harness.once.push(mut out.log.entries, o.entry)
+        harness.once.push(mut out.messages, move o.message)
     }
     out
 }
@@ -356,14 +356,14 @@ priv fn events(old: Vec<Old>) -> Vec<harness.proto.Event> {
     let turn: Option<harness.llm.Usage> = .None
     let ended = true
     for i in 0..old.len() {
-        if old[i].begins || (old[i].is_summary && ended) { if std.mem.take(mut turn) is .Some(usage) { out.push(.Done { error: if ended { "" } else { "interrupted" }, usage }) } }
+        if old[i].begins || (old[i].is_summary && ended) { if std.mem.take(mut turn) is .Some(usage) { harness.once.push(mut out, .Done { error: if ended { "" } else { "interrupted" }, usage }) } }
         match old[i].message {
             .User(parts) => {
                 ended = ended && old[i].is_summary && parts.len() == 1
-                if old[i].is_summary { out.push(.Note("the conversation was summed up here")) }
+                if old[i].is_summary { harness.once.push(mut out, .Note("the conversation was summed up here")) }
                 for n in (if old[i].is_summary { 1u64 } else { 0u64 })..parts.len() {
                     if harness.agent.is_note(parts[n]) { continue }
-                    out.push(.Said { by: harness.proto.SOMEBODY, text: parts[n].clone() })
+                    harness.once.push(mut out, .Said { by: harness.proto.SOMEBODY, text: harness.once.clone(parts[n]) })
                     if turn is .None { turn = .Some(harness.llm.Usage {}) }
                 }
             }
@@ -371,10 +371,10 @@ priv fn events(old: Vec<Old>) -> Vec<harness.proto.Event> {
                 let nth: u64 = 0
                 for b in r.blocks {
                     match b.kind {
-                        .Text => out.push(.Text(b.text.clone())),
-                        .Thinking => out.push(.Thinking(b.text.clone())),
+                        .Text => harness.once.push(mut out, .Text(harness.once.clone(b.text))),
+                        .Thinking => harness.once.push(mut out, .Thinking(harness.once.clone(b.text))),
                         .Call => {
-                            out.push(.Started { nth, title: harness.tool.title(harness.tool.read(b.name, b.text), b.name, b.text) })
+                            harness.once.push(mut out, .Started { nth, title: harness.tool.title(harness.tool.read(b.name, b.text), b.name, b.text) })
                             nth += 1
                         }
                         .Raw => {}
@@ -386,12 +386,12 @@ priv fn events(old: Vec<Old>) -> Vec<harness.proto.Event> {
                 ended = nth == 0 && !(r.stop is .Unfinished)
             }
             .Tools(all) => for nth in 0..all.len() {
-                out.push(.Output { nth, text: all[nth].text.clone() })
-                out.push(.Finished { nth, error: if all[nth].is_error { harness.text.line(all[nth].text, 200) } else { "" } })
+                harness.once.push(mut out, .Output { nth, text: harness.once.clone(all[nth].text) })
+                harness.once.push(mut out, .Finished { nth, error: if all[nth].is_error { harness.text.line(all[nth].text, 200) } else { "" } })
             },
         }
     }
-    if turn is .Some(usage) { out.push(.Done { error: if ended { "" } else { "interrupted" }, usage }) }
+    if turn is .Some(usage) { harness.once.push(mut out, .Done { error: if ended { "" } else { "interrupted" }, usage }) }
     out
 }
 
@@ -399,9 +399,9 @@ priv fn events(old: Vec<Old>) -> Vec<harness.proto.Event> {
 pub fn Log.points(l: Log) -> Vec<(Place, str)> needs { Disk } {
     let out: Vec<(Place, str)> = []
     // (Nothing said yet: where it goes on from.)
-    let end = if !l.name.is_empty() { Place { file: l.name.clone(), entry: l.head } } else if l.from is .Some(f) { Place { file: f.session.clone(), entry: f.entry } } else { return out }
+    let end = if !l.name.is_empty() { Place { file: harness.once.clone(l.name), entry: l.head } } else if l.from is .Some(f) { Place { file: harness.once.clone(f.session), entry: f.entry } } else { return out }
     let _ = try walk(l.dir, end, { line, at, _ =>
-        if line.kind == "turn" { out.push((Place { file: at.clone(), entry: line.parent }, harness.text.join(line.user, "\n"))) }
+        if line.kind == "turn" { harness.once.push(mut out, (Place { file: harness.once.clone(at), entry: line.parent }, harness.text.join(line.user, "\n"))) }
         out.len() == 100
     })
     out.reverse()
@@ -418,7 +418,7 @@ pub fn list(state: Option<str>, cwd: str, skip: [str]) -> Vec<Found> needs { Dis
     if dir.is_empty() { return out }
     let here = folder(cwd)
     let now = wall()
-    let there: Vec<str> = [d.name.clone() for d in harness.os.Files.list(dir) ?? [] if d.name != here]
+    let there: Vec<str> = [harness.once.clone(d.name) for d in harness.os.Files.list(dir) ?? [] if d.name != here]
     let folders: Vec<Vec<str>> = [[here], move there]
     for of in folders {
         // (When it was used, and what it is: those that were last, the last one first.)
@@ -438,13 +438,13 @@ pub fn list(state: Option<str>, cwd: str, skip: [str]) -> Vec<Found> needs { Dis
             let title = ""
             let path = file(dir, all[i].1)
             let _ = try back(path, { line =>
-                let c = Option<harness.json.Value>.Some(harness.json.Value.known(line))
+                let c = harness.json.Value.known(line)
                 if harness.json.kind(c) != "title" { return false }
                 title = harness.json.Read.read(harness.json.member(c, "title"))
                 true
             })
             let f = first(path) ?? continue
-            out.push(Found { name: all[i].1.clone(), cwd: f.cwd, title, ago: now.saturating_sub(all[i].0 / 1_000_000) / 1000 })
+            harness.once.push(mut out, Found { name: harness.once.clone(all[i].1), cwd: f.cwd, title, ago: now.saturating_sub(all[i].0 / 1_000_000) / 1000 })
         }
     }
     out

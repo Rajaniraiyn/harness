@@ -112,20 +112,20 @@ fn Session.shown_in(s: Session) -> u64 { if s.works_for is .Some((by, _)) { by }
 
 /// Another session in the same place, with the same keys.
 fn Session.another(s: Session, id: u64, move agent: harness.agent.Agent) -> Session {
-    Session { id, cwd: s.cwd.clone(), env: s.env.clone(), providers: s.providers.clone(), compact: s.compact, scratch: s.scratch.clone(), agent: move agent, kept: harness.store.Log.new(.None, s.cwd) }
+    Session { id, cwd: harness.once.clone(s.cwd), env: harness.once.clone(s.env), providers: harness.once.clone(s.providers), compact: s.compact, scratch: harness.once.clone(s.scratch), agent: move agent, kept: harness.store.Log.new(.None, s.cwd) }
 }
 
 /// The log goes on. (Of an agent that works for another, that one's does.)
 fn Session.tell(mut s: Session, move e: harness.proto.Event, mut io: Io) {
     if s.works_for is .Some((to, nth)) {
         let text = match e {
-            .Started { title, .. } => title.clone(),
+            .Started { title, .. } => harness.once.clone(title),
             .Finished { error, .. } => if error.is_empty() { return } else { "  $error" },
-            .Retrying { error, .. } => error.clone(),
-            .Done { error, .. } => return io.news.push(.Report { from: s.id, to, nth, answer: s.report(error) }),
+            .Retrying { error, .. } => harness.once.clone(error),
+            .Done { error, .. } => return harness.once.push(mut io.news, .Report { from: s.id, to, nth, answer: s.report(error) }),
             _ => return,
         }
-        return io.news.push(.Line { to, nth, text: "$text\n" })
+        return harness.once.push(mut io.news, .Line { to, nth, text: "$text\n" })
     }
     let t = harness.proto.Tell.Event(move e)
     io.tell_all(s.id, t)
@@ -136,7 +136,7 @@ fn Session.tell(mut s: Session, move e: harness.proto.Event, mut io: Io) {
 fn Session.report(s: Session, error: str) -> harness.llm.Answer {
     let text = ""
     for m in s.agent.log { if m is .Assistant(r) { text = r.text() } }
-    let why = if error.is_empty() && text.trim().is_empty() { "it said nothing" } else { error.clone() }
+    let why = if error.is_empty() && text.trim().is_empty() { "it said nothing" } else { harness.once.clone(error) }
     if why.is_empty() { harness.llm.Answer { text } } else { harness.llm.Answer { text: "[$why]\n$text", is_error: true } }
 }
 
@@ -145,8 +145,8 @@ fn Session.report(s: Session, error: str) -> harness.llm.Answer {
 /// Saves what is new.
 fn Session.save(mut s: Session, mut io: Io) needs { Disk } {
     if s.agent.told == s.agent.log.len() || !s.kept.broken.is_empty() { return }
-    s.kept.save(mut s.agent, harness.store.About { title: s.title.clone(), model: s.model().name, effort: s.agent.prompt.effort.clone() })
-    if !s.kept.broken.is_empty() { s.tell(.Unsaved(s.kept.broken.clone()), mut io) }
+    s.kept.save(mut s.agent, harness.store.About { title: harness.once.clone(s.title), model: s.model().name, effort: harness.once.clone(s.agent.prompt.effort) })
+    if !s.kept.broken.is_empty() { s.tell(.Unsaved(harness.once.clone(s.kept.broken)), mut io) }
 }
 
 /// Goes on from what was saved.
@@ -165,7 +165,7 @@ fn Session.load(mut s: Session, move old: harness.store.Loaded) {
 fn Session.rewind(mut s: Session, conn: u64, at: u64, mut io: Io) needs { Disk } {
     if s.is_busy() { return io.tell(conn, .Answer("a reply is under way")) }
     if at >= s.points.len() { return io.tell(conn, .Answer("there is no message ${at + 1} to go back to")) }
-    let (place, text) = s.points[at].clone()
+    let (place, text) = harness.once.clone(s.points[at])
     let old = harness.store.load_at(s.kept, place) ?? return io.tell(conn, .Answer("that cannot be read any more"))
     s.points = []
     s.forget_warming(mut io)
@@ -173,7 +173,7 @@ fn Session.rewind(mut s: Session, conn: u64, at: u64, mut io: Io) needs { Disk }
     s.load(move old)
     s.sent = 0
     io.tell_all(s.id, .Event(.Cleared))
-    for e in s.log.events { io.tell_all(s.id, .Event(e.clone())) }
+    for e in s.log.events { io.tell_all(s.id, .Event(harness.once.clone(e))) }
     io.tell(conn, .Unsaid([text]))
 }
 
@@ -198,22 +198,22 @@ fn Session.asked(mut s: Session, conn: u64, ask: harness.proto.Ask, mut io: Io) 
         }
         .Compact(focus) => {
             let why = if s.is_busy() { "a reply is under way" } else if !s.sum_up(focus, false, mut io) { "nothing to compact yet" } else { "" }
-            if !why.is_empty() { io.tell(conn, .Answer(why.clone())) }
+            if !why.is_empty() { io.tell(conn, .Answer(harness.once.clone(why))) }
         }
         .Change { to, sure } => {
             try {
                 match to {
                     .Model(name) => s.select(name, sure, io)?,
                     .Effort(level) => {
-                        if !s.has_model() { return io.tell(conn, .Answer(NO_MODEL.clone())) }
-                        let provider = s.agent.provider.clone()
-                        s.set_model(provider, harness.llm.Model { id: s.agent.prompt.model.clone(), max_output: s.agent.prompt.max_output, window: s.agent.window }, level, sure, io)?
+                        if !s.has_model() { return io.tell(conn, .Answer(harness.once.clone(NO_MODEL))) }
+                        let provider = harness.once.clone(s.agent.provider)
+                        s.set_model(provider, harness.llm.Model { id: harness.once.clone(s.agent.prompt.model), max_output: s.agent.prompt.max_output, window: s.agent.window }, level, sure, io)?
                     }
                 }
                 // Everybody hears of it, then this one that it was its doing.
                 io.tell_all(s.id, .Model(s.model()))
                 io.tell(conn, .Answer(""))
-            } catch { Cached { tokens, cost } => io.tell(conn, .Sure { to: to.clone(), cached: tokens, cost }) }
+            } catch { Cached { tokens, cost } => io.tell(conn, .Sure { to: harness.once.clone(to), cached: tokens, cost }) }
         }
         .Discover => {
             if io.at(conn) is .Some(c) { io.conns[c].wants = true }
@@ -234,7 +234,7 @@ const NO_MODEL: str = "no model (choose one with /model)"
 
 /// Takes back what it said and no request has yet.
 fn Session.unsay(mut s: Session, conn: u64, mut io: Io) {
-    let texts = [text.clone() for (by, text) in s.agent.said if by == conn]
+    let texts = [harness.once.clone(text) for (by, text) in s.agent.said if by == conn]
     s.agent.said.retain { x => x.0 != conn }
     io.tell(conn, .Unsaid(texts))
 }
@@ -274,12 +274,12 @@ fn Session.sum_up(mut s: Session, focus: str, idle: bool, mut io: Io) -> bool ne
 fn Session.halt(mut s: Session, mut io: Io) {
     s.agent.cancel()
     s.unready(mut io)
-    if s.fetch != 0 { io.todo.push(.Drop(s.fetch)) }
+    if s.fetch != 0 { harness.once.push(mut io.todo, .Drop(s.fetch)) }
     if s.fetch != 0 && s.fetch == s.line.id { s.line.id = 0 }
     s.fetch = 0
-    for r in s.runs { if r.nth is .Some(_) { io.todo.push(.Kill(r.id)) } }
+    for r in s.runs { if r.nth is .Some(_) { harness.once.push(mut io.todo, .Kill(r.id)) } }
     s.runs.retain { r => r.nth is .None }
-    if s.hired > 0 { io.news.push(.Dismiss { by: s.id }) }
+    if s.hired > 0 { harness.once.push(mut io.news, .Dismiss { by: s.id }) }
     s.hired = 0
     s.retry = harness.os.NEVER
 }
@@ -288,8 +288,8 @@ fn Session.halt(mut s: Session, mut io: Io) {
 fn Session.stop(mut s: Session, mut io: Io) needs { Disk } {
     s.halt(mut io)
     s.hang_up(mut io)
-    for r in s.runs { io.todo.push(.Kill(r.id)) }
-    for a in s.asides { io.todo.push(.Drop(a.id)) }
+    for r in s.runs { harness.once.push(mut io.todo, .Kill(r.id)) }
+    for a in s.asides { harness.once.push(mut io.todo, .Drop(a.id)) }
     for f in s.files { let _ = try harness.os.Files.remove(f) }
 }
 
@@ -321,8 +321,8 @@ fn Session.step(mut s: Session, move step: harness.agent.Step, mut io: Io) needs
                 let .Some((name, input)) = s.agent.pending(nth) else { continue }
                 let call = harness.tool.read(name, input)
                 let title = harness.tool.title(call, name, input)
-                s.tell(.Started { nth, title: title.clone() }, mut io)
-                if s.run(nth, name, move call, title, mut io) is .Some(a) { done.push((nth, move a)) }
+                s.tell(.Started { nth, title: harness.once.clone(title) }, mut io)
+                if s.run(nth, name, move call, title, mut io) is .Some(a) { harness.once.push(mut done, (nth, move a)) }
             }
             for (nth, a) in move done { s.answer(nth, move a, mut io) }
         }
@@ -330,7 +330,7 @@ fn Session.step(mut s: Session, move step: harness.agent.Step, mut io: Io) needs
     }
 }
 
-fn bad(why: str) -> Option<harness.llm.Answer> { .Some(harness.llm.Answer { text: why.clone(), is_error: true }) }
+fn bad(why: str) -> Option<harness.llm.Answer> { .Some(harness.llm.Answer { text: harness.once.clone(why), is_error: true }) }
 
 /// Begins a call; or it is done already.
 fn Session.run(mut s: Session, nth: u64, name: str, move call: Option<harness.tool.Call>, title: str, mut io: Io) -> Option<harness.llm.Answer> needs { Disk } {
@@ -340,13 +340,13 @@ fn Session.run(mut s: Session, nth: u64, name: str, move call: Option<harness.to
         .Some(.Shell(c)) => {
             if c.stop is .Some(id) {
                 let .Some(n) = s.run_of(id) else { return bad("there is no command $id in the background") }
-                io.todo.push(.Kill(id))
+                harness.once.push(mut io.todo, .Kill(id))
                 s.runs[n].is_late = true
                 if c.command.is_empty() { return .Some(harness.llm.Answer { text: "stopped" }) }
             }
             let id = s.ready.try_remove(0) ?? io.id()
-            s.runs.push(Run { id, nth: .Some(nth), title: harness.text.line(title, 200), seconds: c.limit(), until: io.now.saturating_add(c.limit().saturating_mul(SECOND)) })
-            io.todo.push(.Run { id, command: c.command.clone(), cwd: s.cwd.clone(), env: s.env.clone() });
+            harness.once.push(mut s.runs, Run { id, nth: .Some(nth), title: harness.text.line(title, 200), seconds: c.limit(), until: io.now.saturating_add(c.limit().saturating_mul(SECOND)) })
+            harness.once.push(mut io.todo, .Run { id, command: harness.once.clone(c.command), cwd: harness.once.clone(s.cwd), env: harness.once.clone(s.env) });
             .None
         }
         .Some(.Edit(e)) => {
@@ -365,9 +365,9 @@ fn Session.run(mut s: Session, nth: u64, name: str, move call: Option<harness.to
             let (agent, task) = if a.fork ?? false {
                 (s.agent.fork("(This went to a copy of you.)"), "You are that copy, made for this task alone: ${a.task}")
             } else {
-                (s.agent.anew(), a.task.clone())
+                (s.agent.anew(), harness.once.clone(a.task))
             }
-            io.news.push(.Hire { by: s.id, nth, agent, task });
+            harness.once.push(mut io.news, .Hire { by: s.id, nth, agent, task });
             .None
         }
     }
@@ -387,7 +387,7 @@ fn Session.finished(mut s: Session, id: u64, code: i64, mut io: Io) -> bool need
     let .Some(n) = s.run_of(id) else { return false }
     let .Some(r) = s.runs.try_remove(n) else { return false }
     let run = move r
-    if !run.output.file.is_empty() { s.files.push(run.output.file.clone()) }
+    if !run.output.file.is_empty() { harness.once.push(mut s.files, harness.once.clone(run.output.file)) }
     let how = if run.is_late { "stopped" } else { "exit code: $code" }
     let .Some(nth) = run.nth else {
         let last = run.output.last()
@@ -410,7 +410,7 @@ fn Session.leave(mut s: Session, n: u64, mut io: Io) needs { Disk } {
     s.runs[n].until = harness.os.NEVER
     if s.runs.count({ r => r.nth is .None }) >= MOST {
         s.runs[n].is_late = true
-        io.todo.push(.Kill(id))
+        harness.once.push(mut io.todo, .Kill(id))
         return
     }
     s.runs[n].output.save(s.file(id))
@@ -431,16 +431,16 @@ fn Session.ask(mut s: Session, mut io: Io) {
     if !request.has_socket || s.line.never {
         s.hang_up(mut io)
         s.fetch = io.id()
-        return io.todo.push(.Fetch { id: s.fetch, request })
+        return harness.once.push(mut io.todo, .Fetch { id: s.fetch, request })
     }
     let goes_on = s.line.id != 0 && request.follows is .Some(_) && request.follows_on() == s.line.asked
     let asked = request.says()
     let text = request.message(goes_on)
-    if goes_on { io.todo.push(.Say { id: s.line.id, text }) } else {
+    if goes_on { harness.once.push(mut io.todo, .Say { id: s.line.id, text }) } else {
         s.hang_up(mut io)
         s.line.id = io.id()
         request.body = .Some(move text)
-        io.todo.push(.Open { id: s.line.id, request })
+        harness.once.push(mut io.todo, .Open { id: s.line.id, request })
     }
     s.line.goes_on = goes_on
     s.line.heard = false
@@ -450,7 +450,7 @@ fn Session.ask(mut s: Session, mut io: Io) {
 }
 
 fn Session.hang_up(mut s: Session, mut io: Io) {
-    if s.line.id != 0 { io.todo.push(.Drop(s.line.id)) }
+    if s.line.id != 0 { harness.once.push(mut io.todo, .Drop(s.line.id)) }
     s.line.id = 0
 }
 
@@ -513,15 +513,15 @@ fn Session.reply(mut s: Session, move step: harness.agent.Step, move show: Vec<h
         let text = d.text
         if d.kind is .Call && text == s.agent.prompt.tools[0].name {
             let id = io.id()
-            s.ready.push(id)
-            io.todo.push(.Ready { id, cwd: s.cwd.clone(), env: s.env.clone() })
+            harness.once.push(mut s.ready, id)
+            harness.once.push(mut io.todo, .Ready { id, cwd: harness.once.clone(s.cwd), env: harness.once.clone(s.env) })
         }
         s.tell(match d.kind { .Text => .Text(move text), .Thinking => .Thinking(move text), _ => .Calling(move text) }, mut io)
     }
     if step is .Go { return }
     // (The rest of a complete response is read, so that the connection can be used again.)
     if step is .Pause { .. } | .Done(.Failed(_)) {
-        io.todo.push(.Drop(s.fetch))
+        harness.once.push(mut io.todo, .Drop(s.fetch))
         if s.on_line() { s.line.id = 0 }
     }
     s.fetch = 0
@@ -530,7 +530,7 @@ fn Session.reply(mut s: Session, move step: harness.agent.Step, move show: Vec<h
 }
 
 /// No command came of those.
-fn Session.unready(mut s: Session, mut io: Io) { for id in std.mem.take(mut s.ready) { io.todo.push(.Kill(id)) } }
+fn Session.unready(mut s: Session, mut io: Io) { for id in std.mem.take(mut s.ready) { harness.once.push(mut io.todo, .Kill(id)) } }
 
 fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut io: Io) -> bool needs { Disk } {
     if id == s.line.id {
@@ -539,7 +539,7 @@ fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut 
     }
     if id == s.fetch {
         s.fetch = 0
-        let step = s.agent.ended(error.clone())
+        let step = s.agent.ended(harness.once.clone(error))
         s.step(move step, mut io)
         s.unready(mut io)
         return true
@@ -548,7 +548,7 @@ fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut 
     let .Some(a) = s.asides.try_remove(n) else { return false }
     match a.what {
         .Warm => {
-            let took: Result<harness.llm.Usage, harness.llm.Error> = if error is .Some(e) { .Err(e.clone()) } else { try harness.llm.warmed(s.agent.provider, a.body) }
+            let took: Result<harness.llm.Usage, harness.llm.Error> = if error is .Some(e) { .Err(harness.once.clone(e)) } else { try harness.llm.warmed(s.agent.provider, a.body) }
             // (If this did not work, it is left alone.)
             s.sent = if took is .Ok(_) { a.since } else { 0 }
             if took is .Ok(u) { s.agent.total.add(u) }
@@ -561,8 +561,8 @@ fn Session.ended(mut s: Session, id: u64, error: Option<harness.llm.Error>, mut 
 /// Asks something beside the turn.
 fn Session.beside(mut s: Session, what: What, move request: harness.llm.Request, mut io: Io) {
     let id = io.id()
-    s.asides.push(Aside { id, what, since: io.now })
-    io.todo.push(.Fetch { id, request: move request })
+    harness.once.push(mut s.asides, Aside { id, what, since: io.now })
+    harness.once.push(mut io.todo, .Fetch { id, request: move request })
 }
 
 // ── while nothing happens ───────────────────────────────────────────────────
@@ -619,13 +619,13 @@ fn Session.tick(mut s: Session, mut io: Io) needs { Disk } {
         // (While a viewer keeps it waiting, it cannot say anything.)
         if io.is_behind(s.shown_in()) { s.line.at = io.now } else {
             let id = s.fetch
-            io.todo.push(.Drop(id))
+            harness.once.push(mut io.todo, .Drop(id))
             let _ = s.ended(id, .Some(harness.llm.Error { message: "no answer for ${SILENCE / SECOND} s", transient: true }), mut io)
         }
     }
     if s.line.id != 0 && !s.agent.is_busy() && io.now >= s.over + LINGER { s.hang_up(mut io) }
     for id in [a.id for a in s.asides if io.now >= a.since + LISTING] {
-        io.todo.push(.Drop(id))
+        harness.once.push(mut io.todo, .Drop(id))
         let _ = s.ended(id, .Some(harness.llm.Error { message: "no answer" }), mut io)
     }
     if s.idle(io) is .Some((when, what)) && io.now >= when {
@@ -642,7 +642,7 @@ fn Session.warm(mut s: Session, mut io: Io) {
 }
 
 fn Session.forget_warming(mut s: Session, mut io: Io) {
-    for a in s.asides { if a.what is .Warm { io.todo.push(.Drop(a.id)) } }
+    for a in s.asides { if a.what is .Warm { harness.once.push(mut io.todo, .Drop(a.id)) } }
     s.asides.retain { a => !(a.what is .Warm) }
 }
 
@@ -652,7 +652,7 @@ fn Session.forget_warming(mut s: Session, mut io: Io) {
 fn Session.model(s: Session) -> harness.proto.Model {
     if !s.has_model() { return harness.proto.Model {} }
     let p = s.agent.provider
-    harness.proto.Model { name: "${p.name}/${s.agent.prompt.model}", efforts: p.efforts(s.agent.prompt.model), effort: s.agent.prompt.effort.clone() }
+    harness.proto.Model { name: "${p.name}/${s.agent.prompt.model}", efforts: p.efforts(s.agent.prompt.model), effort: harness.once.clone(s.agent.prompt.effort) }
 }
 
 /// Whom to ask for `name`: a model known to be on offer, else the provider it is prefixed with,
@@ -663,21 +663,21 @@ fn Session.resolve(s: Session, name: str) -> (u64, harness.llm.Model) {
     for (p, m) in s.offers {
         if m.id != name && "${s.providers[p].name}/${m.id}" != name { continue }
         // Several may offer it: the current one first.
-        if found is .None || (now is .Some(n) && n == p) { found = .Some((p, m.clone())) }
+        if found is .None || (now is .Some(n) && n == p) { found = .Some((p, harness.once.clone(m))) }
     }
     if move found is .Some(f) { return f }
     let cut = harness.text.find(name, "/") ?? 0
-    if cut > 0 && s.providers.find_index({ p => p.name == name[..cut] }) is .Some(i) { return (i, harness.llm.Model { id: name[cut + 1..].clone() }) }
+    if cut > 0 && s.providers.find_index({ p => p.name == name[..cut] }) is .Some(i) { return (i, harness.llm.Model { id: harness.once.clone(name[cut + 1..]) }) }
     let at = if now is .Some(n) && s.providers[n].serves(name) { n } else { s.providers.find_index({ p => p.serves(name) }) ?? now ?? 0 }
-    (at, harness.llm.Model { id: name.clone() })
+    (at, harness.llm.Model { id: harness.once.clone(name) })
 }
 
 /// Lets `name` (`id` or `provider/id`) answer. It keeps the effort if it is known to take it.
 fn Session.select(mut s: Session, name: str, sure: bool, io: Io) fails { Cached } {
     let (at, m) = s.resolve(name)
-    let p = s.providers[at].clone()
+    let p = harness.once.clone(s.providers[at])
     let effort = ""
-    for e in p.efforts(m.id) { if e == s.agent.prompt.effort { effort = e.clone() } }
+    for e in p.efforts(m.id) { if e == s.agent.prompt.effort { effort = harness.once.clone(e) } }
     s.set_model(p, m, effort, sure, io)?
 }
 
@@ -695,9 +695,9 @@ fn Session.set_model(mut s: Session, p: harness.llm.Provider, m: harness.llm.Mod
     let known = p.facts(m.id)
     s.agent.window = if m.window > 0 { m.window } else { known.window }
     s.agent.prompt.max_output = if m.max_output > 0 { m.max_output } else if known.output > 0 { known.output } else { harness.llm.MAX_OUTPUT }
-    s.agent.prompt.model = m.id.clone()
-    s.agent.prompt.effort = effort.clone()
-    s.agent.provider = p.clone()
+    s.agent.prompt.model = harness.once.clone(m.id)
+    s.agent.prompt.effort = harness.once.clone(effort)
+    s.agent.provider = harness.once.clone(p)
 }
 
 /// Asks every provider for its models, at once, unless that is known or under way.
@@ -712,11 +712,11 @@ fn Session.is_listing(s: Session) -> bool { s.asides.any { a => a.what is .List 
 /// Page number `pages` of a provider's list is here, or failed.
 fn Session.listed(mut s: Session, provider: u64, pages: u64, body: [u8], error: Option<harness.llm.Error>, mut io: Io) {
     try {
-        if error is .Some(e) { fail e.clone() }
+        if error is .Some(e) { fail harness.once.clone(e) }
         let (models, next) = harness.llm.page(body)?
-        for m in move models { s.offers.push((provider, move m)) }
+        for m in move models { harness.once.push(mut s.offers, (provider, move m)) }
         if !next.is_empty() && pages < MAX_PAGES { return s.beside(.List { provider, pages }, s.providers[provider].list(next), mut io) }
-    } catch { harness.llm.Error { message, .. } => s.errors.push("${s.providers[provider].name}: $message") }
+    } catch { harness.llm.Error { message, .. } => harness.once.push(mut s.errors, "${s.providers[provider].name}: $message") }
     if !s.is_listing() { s.offer(mut io) }
 }
 
@@ -724,7 +724,7 @@ fn Session.listed(mut s: Session, provider: u64, pages: u64, body: [u8], error: 
 fn Session.offer(mut s: Session, mut io: Io) {
     let models: Vec<harness.proto.Offer> = []
     for n in 0..s.providers.len() {
-        for (of, m) in s.offers { if of == n { models.push(harness.proto.Offer { id: "${s.providers[n].name}/${m.id}", name: m.name.clone() }) } }
+        for (of, m) in s.offers { if of == n { harness.once.push(mut models, harness.proto.Offer { id: "${s.providers[n].name}/${m.id}", name: harness.once.clone(m.name) }) } }
     }
     let t = harness.proto.Tell.Offers { models, errors: std.mem.take(mut s.errors) }
     for i in 0..io.conns.len() {

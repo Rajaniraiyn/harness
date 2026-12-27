@@ -151,7 +151,7 @@ priv fn Keys.key(mut k: Keys, mut out: std.bytes.Bytes) {
             k.text(unit, mut out)
             continue
         }
-        out.push_str("\u{1b}[")
+        out.push_bytes("\u{1b}[")
         out.push_u64(code.to_u64())
         out.push_byte(';')
         out.push_u64(with.to_u64() + 1)

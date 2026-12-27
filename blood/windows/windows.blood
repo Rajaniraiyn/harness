@@ -426,7 +426,7 @@ priv fn start(program: [u16], line: Vec<u16>, env: Option<[u16]>, cwd: Option<[u
     startup[12] = output
     startup[13] = list
     Kernel.copy(info, startup, 112)
-    let text = line.clone()
+    let text = harness.once.clone(line)
     let made: [u64; 3] = [0; 3]
     if Kernel.create(program, mut text, 0, 0, 1, flags | 0x8_0400, env, cwd, info, mut made) == 0 { refuse()? }
     let _ = Kernel.close(made[1])
@@ -480,7 +480,7 @@ pub fn user() -> User needs { Kernel } {
     let name = "S-1-${sid[7]}"
     let i: u64 = 8
     while i < sid.len() {
-        name.push("-${std.bytes.load_u32_le(sid, i)}")
+        harness.once.append(mut name, "-${std.bytes.load_u32_le(sid, i)}")
         i += 4
     }
     User { sid: move sid, name: move name }

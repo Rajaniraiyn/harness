@@ -58,7 +58,7 @@ pub fn Net.send(mut n: Net, id: u64, move request: harness.llm.Request) needs { 
 /// Opens a socket, and says the request's body on it. Every message that comes is a `Piece`.
 pub fn Net.open(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
     let t = Transfer { id, handle: .None, is_socket: true, request: move request }
-    if std.mem.take(mut t.request.body) is .Some(first) { t.out.push(move first) }
+    if std.mem.take(mut t.request.body) is .Some(first) { harness.once.push(mut t.out, move first) }
     n.begin(move t)
 }
 
@@ -69,7 +69,7 @@ priv fn Net.begin(mut n: Net, move t: Transfer) needs { Calls } {
 
 pub fn Net.say(mut n: Net, id: u64, move text: std.bytes.Bytes) needs { Calls } {
     let .Some(i) = n.find(id) else { return }
-    n.transfers[i].out.push(move text)
+    harness.once.push(mut n.transfers[i].out, move text)
     n.flush(i)
 }
 
@@ -153,18 +153,18 @@ priv fn Net.hears(mut n: Net, i: u64, heard: harness.os.http.Heard, code: u32, m
             // A socket that has just opened has something to say.
             return if heard is .Good { n.flush(i) }
         },
-        .Pass => return out.push(.Piece { id, bytes: std.mem.take(mut n.transfers[i].body) }),
+        .Pass => return harness.once.push(mut out, .Piece { id, bytes: std.mem.take(mut n.transfers[i].body) }),
         .Repeat => {
             n.transfers[i].packed = .None
             return n.ask(i)
         },
         .Close => {},
-        .Finish => out.push(.Ended { id, error: .None }),
+        .Finish => harness.once.push(mut out, .Ended { id, error: .None }),
         .Refuse => {
             let error = harness.llm.refusal(n.transfers[i].status, n.transfers[i].body, n.transfers[i].wait_ms)
-            out.push(.Ended { id, error: .Some(move error) })
+            harness.once.push(mut out, .Ended { id, error: .Some(move error) })
         },
-        .Fail => out.push(.Ended { id, error: .Some(failure(code, n.transfers[i].why).error()) }),
+        .Fail => harness.once.push(mut out, .Ended { id, error: .Some(failure(code, n.transfers[i].why).error()) }),
     }
     // WinHTTP says when it is closed; without a handle there is nothing to wait for.
     let was_open = n.transfers[i].handle is .Some(_)

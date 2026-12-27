@@ -15,24 +15,24 @@ fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) 
     let own = to.is_first_party()
     w.push_str(if p.warm { "{\"stream\":false,\"prompt_cache_options\":{\"prewarm\":true}" } else { "{\"stream\":true" })
     // (Claude behind a gateway caches only if asked to.)
-    if p.model.starts_with("anthropic/") { w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
-    w.push_str(",\"store\":false,\"include\":[\"reasoning.encrypted_content\"]")
+    if p.model.starts_with("anthropic/") { w.push_bytes(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+    w.push_bytes(",\"store\":false,\"include\":[\"reasoning.encrypted_content\"]")
     harness.json.put(mut w, "model", p.model)
     let reasons = to.thinks(p.model)
     if reasons || p.effort.len() > 0 {
-        w.push_str(",\"reasoning\":{\"summary\":")
+        w.push_bytes(",\"reasoning\":{\"summary\":")
         w.push_str(if reasons { "\"auto\"" } else { "null" })
         if p.effort.len() > 0 { harness.json.put(mut w, "effort", p.effort) }
         w.push_byte('}')
     }
     let hash = fnv(0xcbf2_9ce4_8422_2325, p.system)
     if log.len() > 0 && log[0] is .User(parts) && parts.len() > 0 { hash = fnv(hash, parts[0]) }
-    w.push_str(",\"prompt_cache_key\":\"")
+    w.push_bytes(",\"prompt_cache_key\":\"")
     w.push_hex(hash, 16, .Lower)
-    w.push_str("\",\"tools\":[")
+    w.push_bytes("\",\"tools\":[")
     for t in p.tools {
         harness.json.comma(mut w)
-        w.push_str("{\"type\":\"function\",\"strict\":false,\"parameters\":")
+        w.push_bytes("{\"type\":\"function\",\"strict\":false,\"parameters\":")
         w.push_str(t.schema)
         harness.json.put(mut w, "name", t.name)
         harness.json.put(mut w, "description", t.description)
@@ -40,7 +40,7 @@ fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) 
     }
     w.push_byte(']')
     if !own { harness.json.put(mut w, "instructions", p.system) }
-    w.push_str(",\"input\":[")
+    w.push_bytes(",\"input\":[")
     let input = w.len()
     let follows: Option<Follows> = .None
     // The first-party server caches it as the first message.
@@ -49,9 +49,9 @@ fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) 
         match log[i] {
             .User(parts) => {
                 harness.json.comma(mut w)
-                w.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+                w.push_bytes("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
                 harness.json.texts(mut w, "input_text", parts)
-                w.push_str("]}")
+                w.push_bytes("]}")
             }
             .Tools(answers) => {
                 for n in 0..answers.len() {
@@ -70,11 +70,11 @@ fn openai_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message]) 
                     openai_item(mut w, b, known && !(reply.stop is .Unfinished), own, call_id(b, known, i, nth))
                     if b.kind is .Call { nth += 1 }
                 }
-                follows = if known && !reply.id.is_empty() { .Some(Follows { id: reply.id.clone(), input, from, to: w.len() }) } else { .None }
+                follows = if known && !reply.id.is_empty() { .Some(Follows { id: harness.once.clone(reply.id), input, from, to: w.len() }) } else { .None }
             }
         }
     }
-    w.push_str("]}")
+    w.push_bytes("]}")
     follows
 }
 
@@ -108,7 +108,7 @@ priv fn openai_item(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id
 }
 
 priv fn is_sealed(item: str) -> bool {
-    harness.json.member(.Some(harness.json.Value.known(item)), "encrypted_content") is .Some(_)
+    harness.json.member(harness.json.Value.known(item), "encrypted_content").is_there()
 }
 
 // ── what comes back ─────────────────────────────────────────────────────────
@@ -154,14 +154,14 @@ struct GptWritten { @harness.json.Read(name: "ttl_30m_tokens") short: u64, @harn
 fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, harness.json.Bad } {
     let e: Gpt = harness.json.read(data)?
     match move e {
-        .Created { response } => d.reply.model = response.model.clone(),
+        .Created { response } => d.reply.model = harness.once.clone(response.model),
         .Added { output_index, item } => {
             let c: GptItem = harness.json.read(item.text)?
             let b = match move c {
                 .Message => Block { kind: .Text },
                 .Reasoning => Block { kind: .Thinking },
                 .FunctionCall { call_id, name, arguments } => Block { kind: .Call, id: call_id, name, text: arguments },
-                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(harness.json.Value.known(item.text))), native: item.text.clone() },
+                .Other => Block { kind: .Raw, name: harness.json.kind(harness.json.Value.known(item.text)), native: harness.once.clone(item.text) },
             }
             d.begin(output_index, move b, mut show)
         }
@@ -174,7 +174,7 @@ fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, h
                 d.reply.blocks[i].name = name
                 d.reply.blocks[i].text = arguments
             }
-            d.reply.blocks[i].native = item.text.clone()
+            d.reply.blocks[i].native = harness.once.clone(item.text)
         }
         .Grows { output_index, delta } => d.grow(output_index, delta, mut show)?,
         .Refuses { output_index, delta } => {
@@ -184,7 +184,7 @@ fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, h
         .Part { output_index, summary_index } => if summary_index > 0 { d.grow(output_index, "\n\n", mut show)? },
         .Completed { response } => {
             d.openai_usage(response.usage)
-            d.reply.id = response.id.clone()
+            d.reply.id = harness.once.clone(response.id)
             if d.reply.stop is .Unfinished { d.reply.stop = if d.reply.calls() > 0 { .Tools } else { .End } }
             d.is_done = true
         }
@@ -193,7 +193,7 @@ fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, h
             d.reply.stop = match response.incomplete_details.reason {
                 "max_output_tokens" => .Length,
                 "content_filter" => .Refused("content filter"),
-                why => .Other(if why.is_empty() { "incomplete" } else { why.clone() }),
+                why => .Other(if why.is_empty() { "incomplete" } else { harness.once.clone(why) }),
             }
             d.is_done = true
         }
@@ -209,7 +209,7 @@ fn Draft.openai(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error, h
 priv fn openai_error(c: Fault) -> Error {
     let passing = c.code.is_empty() || ["server", "overloaded", "rate_limit", "timeout"].any { w => harness.text.has(c.code, w) }
     let too_long = is_too_long(c.code) || is_too_long(c.message)
-    Error { message: c.message.clone(), transient: passing && !too_long, too_long }
+    Error { message: harness.once.clone(c.message), transient: passing && !too_long, too_long }
 }
 
 fn Draft.openai_usage(mut d: Draft, u: GptUsage) {
@@ -262,7 +262,7 @@ pub fn Request.message(r: Request, only_new: bool) -> std.bytes.Bytes {
         let b: [u8] = body
         w.push_str(MESSAGE)
         if only_new && r.follows is .Some(f) {
-            w.push_str("\"previous_response_id\":")
+            w.push_bytes("\"previous_response_id\":")
             harness.json.put_text(mut w, f.id)
             w.push_byte(',')
             w.push_bytes(b[HTTP.len()..f.input])
@@ -286,7 +286,7 @@ pub enum Heard {
 }
 
 pub fn heard(message: [u8]) -> Heard {
-    let all = Option<harness.json.Value>.Some(harness.json.Value.known(message))
+    let all = harness.json.Value.known(message)
     match harness.json.kind(all) {
         "error" => {
             let all = harness.text.of(message)

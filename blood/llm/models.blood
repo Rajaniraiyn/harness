@@ -47,7 +47,9 @@ pub fn Price.of(p: Price, u: harness.llm.Usage) -> u64 {
 /// behind; `.` is as good as `-`.
 pub fn facts(base: str, model: str) -> Facts {
     let here = harness.vendors.number(base)
-    let id = model[(try { model.rfind("/")? + 1 } catch { std.NotFound => 0 })..]
+    let start = model.len()
+    while start > 0 && model.byte(start - 1) != '/' { start -= 1 }
+    let id = model[start..]
     let found = Facts {}
     let own = false
     // How much of `id` the entry begins with.

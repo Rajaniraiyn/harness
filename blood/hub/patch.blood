@@ -84,7 +84,7 @@ priv fn place(text: str, change: Change, mut found: Vec<Found>) fails { Refused 
     let every = change.all ?? false
     if old.is_empty() {
         if !text.is_empty() { fail Refused { why: "the file is there already: old has to be what to replace" } }
-        found.push(Found { from: 0, to: 0, new })
+        harness.once.push(mut found, Found { from: 0, to: 0, new })
         return
     }
     if old == new { fail Refused { why: "old and new are the same" } }
@@ -97,7 +97,7 @@ priv fn place(text: str, change: Change, mut found: Vec<Found>) fails { Refused 
         let _ = try found.insert(nth, Found { from: at, to: at + old.len(), new: new.clone() })
         if every { from = at + old.len() } else {
             // (Where one is meant they may overlap: then it is not clear which.)
-            lines.push("${line(text, at)}")
+            harness.once.push(mut lines, "${line(text, at)}")
             from = harness.text.next(text, at)
         }
     }
@@ -151,7 +151,7 @@ priv fn common(a: str, b: str) -> (u64, u64) {
     let x: [u8] = a
     let y: [u8] = b
     let most = std.num.min(x.len(), y.len())
-    let start = std.bytes.common_prefix_len(x, y)
+    let start = harness.text.shared(x, y)
     let end: u64 = 0
     while end < most - start && x[x.len() - 1 - end] == y[y.len() - 1 - end] { end += 1 };
     (start, end)
@@ -163,7 +163,7 @@ priv fn lines(text: str, most: u64) -> Vec<str> {
     let from: u64 = 0
     while from < text.len() && out.len() < most {
         let end = harness.text.at(text, from, '\n')
-        out.push(text[from..end].clone())
+        harness.once.push(mut out, text[from..end].clone())
         from = end + 1
     }
     out
@@ -196,7 +196,7 @@ priv fn closest(text: str, old: str) -> str {
     while same < want.len() && at + same < have.len() && want[same] == have[at + same] { same += 1 }
     let from = std.num.min(at + same, have.len() - 1)
     let out = "old is not there. What comes closest, from line ${from + 1}:"
-    for i in from..std.num.min(have.len(), from + std.num.min(want.len(), 6)) { out.push("\n${short(have[i])}") }
+    for i in from..std.num.min(have.len(), from + std.num.min(want.len(), 6)) { harness.once.append(mut out, "\n${short(have[i])}") }
     out
 }
 
@@ -218,14 +218,14 @@ fn diff(text: str, changes: Vec<Found>) -> str {
         let to = from
         let new = ""
         while i < changes.len() && (to == from || changes[i].from < to) {
-            new.push(text[at..changes[i].from])
-            new.push(changes[i].new)
+            harness.once.append(mut new, text[at..changes[i].from])
+            harness.once.append(mut new, changes[i].new)
             at = changes[i].to
             to = ends(text, at)
             i += 1
             if at == to { break }
         }
-        new.push(text[at..to])
+        harness.once.append(mut new, text[at..to])
 
         // Less the lines that are the same at their start and end.
         let old = text[from..to].clone()
@@ -255,14 +255,14 @@ fn diff(text: str, changes: Vec<Found>) -> str {
         let around = ahead.len() + behind.len()
         let (less, more) = (around + gone.len(), around + come.len())
         // (Before the first line, if there is none.)
-        out.push("@@ -${minus - (if less == 0 { 1 } else { 0 })},$less +${plus - (if more == 0 { 1 } else { 0 })},$more @@\n")
+        harness.once.append(mut out, "@@ -${minus - (if less == 0 { 1 } else { 0 })},$less +${plus - (if more == 0 { 1 } else { 0 })},$more @@\n")
         for (mark, all) in [(" ", ahead), ("-", gone), ("+", come), (" ", behind)] {
             for l in all {
                 if out.len() > SHOWN {
-                    out.push("…\n")
+                    harness.once.append(mut out, "…\n")
                     return out
                 }
-                out.push("$mark${short(l)}\n")
+                harness.once.append(mut out, "$mark${short(l)}\n")
             }
         }
         minus += less

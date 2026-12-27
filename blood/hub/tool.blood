@@ -43,9 +43,9 @@ pub enum Call { Shell(Shell), Edit(Edit), Agent(Agent) }
 /// `shell`: what commands are written for, and so what the tool is called: the first.
 pub fn specs(shell: str) -> Vec<harness.llm.Tool> {
     [
-        harness.llm.Tool { name: shell.clone(), schema: SHELL.clone(), description: "Run a command and get its output (stdout and stderr) and exit status. Each call is a new shell in the working directory: `cd` and variables do not carry over. There is no terminal and no input. Long output is cut in the middle and kept whole in a file. What outlasts its timeout goes on in the background; you are told when it ends." },
-        harness.llm.Tool { name: "edit", schema: EDIT.clone(), description: "Change or create a text file. Better than the shell for that: nothing needs quoting. Line endings are kept." },
-        harness.llm.Tool { name: "agent", schema: AGENT.clone(), description: "Have another agent do a task and report. Its steps stay out of this conversation: good for wide searches, reviews with a fresh eye, and separate tasks side by side (in one reply). All work in the same directory: never let two change the same files." },
+        harness.llm.Tool { name: harness.once.clone(shell), schema: harness.once.clone(SHELL), description: "Run a command and get its output (stdout and stderr) and exit status. Each call is a new shell in the working directory: `cd` and variables do not carry over. There is no terminal and no input. Long output is cut in the middle and kept whole in a file. What outlasts its timeout goes on in the background; you are told when it ends." },
+        harness.llm.Tool { name: "edit", schema: harness.once.clone(EDIT), description: "Change or create a text file. Better than the shell for that: nothing needs quoting. Line endings are kept." },
+        harness.llm.Tool { name: "agent", schema: harness.once.clone(AGENT), description: "Have another agent do a task and report. Its steps stay out of this conversation: good for wide searches, reviews with a fresh eye, and separate tasks side by side (in one reply). All work in the same directory: never let two change the same files." },
     ]
 }
 
@@ -91,7 +91,7 @@ pub fn system(system: str, cwd: str, guide: str) -> str {
 /// The nearest instructions there are, up to the top of the repository; "": none. (The model reads
 /// them itself, if it comes to work.)
 pub fn guide(cwd: str) -> str needs { harness.os.Files } {
-    let dir = cwd.clone()
+    let dir = harness.once.clone(cwd)
     let found = ""
     loop {
         for name in ["AGENTS.md", "CLAUDE.md"] {

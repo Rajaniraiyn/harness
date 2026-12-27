@@ -34,7 +34,7 @@ pub fn Piped.new() -> Piped { Piped {} }
 /// Only this line, if there is one.
 pub fn Piped.start(mut p: Piped, first: str) {
     if first.is_empty() { return }
-    p.lines.push(first.clone())
+    harness.once.push(mut p.lines, harness.once.clone(first))
     p.closed = true
     p.next()
 }
@@ -50,7 +50,7 @@ pub fn Piped.bytes(mut p: Piped, bytes: [u8]) {
     loop {
         let end = harness.text.at(p.typed, from, '\n')
         if end == p.typed.len() { break }
-        p.lines.push(harness.text.of(p.typed.view_of()[from..end]))
+        harness.once.push(mut p.lines, harness.text.of(p.typed.view_of()[from..end]))
         from = end + 1
     }
     p.typed.consume(from)
@@ -59,7 +59,7 @@ pub fn Piped.bytes(mut p: Piped, bytes: [u8]) {
 
 priv fn Piped.print(mut p: Piped, line: str) {
     plain(line, mut p.out)
-    p.out.push("\n")
+    harness.once.append(mut p.out, "\n")
 }
 
 priv fn Piped.fail_with(mut p: Piped, why: str) {
@@ -118,7 +118,7 @@ priv fn Piped.hear(mut p: Piped, tell: harness.proto.Tell) {
             match tell {
                 .Answer(why) => if why.is_empty() { p.print("model: ${harness.command.title(p.core.model)}") } else { p.fail_with(why) },
                 // Nobody is there to ask.
-                .Sure { to, .. } => return p.core.asks.push(.Change { to: to.clone(), sure: true }),
+                .Sure { to, .. } => return harness.once.push(mut p.core.asks, .Change { to: harness.once.clone(to), sure: true }),
                 .Usage { context, usage } => p.print(harness.transcript.usage(context, usage)),
                 .Event(.Compacted { from, to, .. }) => p.print(harness.transcript.compacted(from, to)),
                 .Event(.Done { error, .. }) => p.fail_with(error),
@@ -131,7 +131,7 @@ priv fn Piped.hear(mut p: Piped, tell: harness.proto.Tell) {
 }
 
 priv fn Piped.reply(mut p: Piped, e: harness.proto.Event, heard: bool, open: bool) {
-    if open && !(e is .Text(_) | .Thinking(_)) { p.out.push("\n") }
+    if open && !(e is .Text(_) | .Thinking(_)) { harness.once.append(mut p.out, "\n") }
     match e {
         .Text(text) => {
             plain(text, mut p.out)
@@ -156,7 +156,7 @@ priv fn plain(s: str, mut out: str) {
     // Nearly always there are none.
     let odd: u8 = 0
     for c in src { if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f || c == 0xc2 { odd = 1 } }
-    if odd == 0 { return out.push(s) }
+    if odd == 0 { return harness.once.append(mut out, s) }
     let start: u64 = 0
     let i: u64 = 0
     while i < src.len() {
@@ -164,10 +164,10 @@ priv fn plain(s: str, mut out: str) {
         // C1 controls, in UTF-8.
         let n: u64 = if c == 0xc2 && src[i + 1] < 0xa0 { 2 } else if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f { 1 } else { 0 }
         if n > 0 {
-            out.push(s[start..i])
+            harness.once.append(mut out, s[start..i])
             start = i + n
         }
         i += std.num.max(n, 1)
     }
-    out.push(s[start..])
+    harness.once.append(mut out, s[start..])
 }

@@ -20,49 +20,49 @@ fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message
     w.push_str("${if p.warm { 0 } else { std.num.min(p.max_output, MAX_OUTPUT) }}")
     harness.json.put(mut w, "model", p.model)
     // The growing end of the conversation; the mark at `system` keeps its fixed start.
-    w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    w.push_bytes(",\"cache_control\":{\"type\":\"ephemeral\"}")
     if to.thinks(p.model) {
-        w.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}")
+        w.push_bytes(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}")
     }
     if p.effort.len() > 0 {
-        w.push_str(",\"output_config\":{\"effort\":")
+        w.push_bytes(",\"output_config\":{\"effort\":")
         harness.json.put_text(mut w, p.effort)
         w.push_byte('}')
     }
     if own && !p.warm && falls_back(p.model) { harness.json.put(mut w, "fallbacks", "default") }
-    w.push_str(",\"tools\":[")
+    w.push_bytes(",\"tools\":[")
     for t in p.tools {
         harness.json.comma(mut w)
-        w.push_str("{\"input_schema\":")
+        w.push_bytes("{\"input_schema\":")
         w.push_str(t.schema)
         harness.json.put(mut w, "name", t.name)
         harness.json.put(mut w, "description", t.description)
-        if own { w.push_str(",\"eager_input_streaming\":true") }
+        if own { w.push_bytes(",\"eager_input_streaming\":true") }
         w.push_byte('}')
     }
-    w.push_str("],\"system\":[{\"type\":\"text\"")
+    w.push_bytes("],\"system\":[{\"type\":\"text\"")
     harness.json.put(mut w, "text", p.system)
-    w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[")
+    w.push_bytes(",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[")
     for i in 0..log.len() {
         let at = w.len()
         harness.json.comma(mut w)
         match log[i] {
             .User(parts) => {
-                w.push_str("{\"role\":\"user\",\"content\":[")
+                w.push_bytes("{\"role\":\"user\",\"content\":[")
                 harness.json.texts(mut w, "text", parts)
             }
             .Tools(answers) => {
-                w.push_str("{\"role\":\"user\",\"content\":[")
+                w.push_bytes("{\"role\":\"user\",\"content\":[")
                 for n in 0..answers.len() {
                     harness.json.begin(mut w, "tool_result")
                     harness.json.put(mut w, "tool_use_id", answered_id(log, i, n, to))
                     harness.json.put(mut w, "content", answers[n].text)
-                    if answers[n].is_error { w.push_str(",\"is_error\":true") }
+                    if answers[n].is_error { w.push_bytes(",\"is_error\":true") }
                     w.push_byte('}')
                 }
             }
             .Assistant(reply) => {
-                w.push_str("{\"role\":\"assistant\",\"content\":[")
+                w.push_bytes("{\"role\":\"assistant\",\"content\":[")
                 let start = w.len()
                 let known = reply.is_from(to)
                 let nth: u64 = 0
@@ -77,9 +77,9 @@ fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message
                 }
             }
         }
-        w.push_str("]}")
+        w.push_bytes("]}")
     }
-    w.push_str("]}")
+    w.push_bytes("]}")
 }
 
 priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool, id: str) {
@@ -100,7 +100,7 @@ priv fn anthropic_block(mut w: std.bytes.Bytes, b: Block, known: bool, own: bool
             harness.json.begin(mut w, "tool_use")
             harness.json.put(mut w, "id", id)
             harness.json.put(mut w, "name", b.name)
-            w.push_str(",\"input\":")
+            w.push_bytes(",\"input\":")
             w.push_str(input(b.text))
         }
         .Raw => {
@@ -178,7 +178,7 @@ fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error
     let e: Claude = harness.json.read(data)?
     match move e {
         .MessageStart { message: m } => {
-            d.reply.model = m.model.clone()
+            d.reply.model = harness.once.clone(m.model)
             d.anthropic_usage(m.usage)
         }
         .ContentBlockStart { index, content_block } => {
@@ -187,7 +187,7 @@ fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error
                 .Text { text } => Block { kind: .Text, text },
                 .Thinking { thinking, signature } => Block { kind: .Thinking, text: thinking, native: signature },
                 .ToolUse { id, name } => Block { kind: .Call, id, name },
-                .Other => Block { kind: .Raw, name: harness.json.kind(.Some(harness.json.Value.known(content_block.text))), native: content_block.text.clone() },
+                .Other => Block { kind: .Raw, name: harness.json.kind(harness.json.Value.known(content_block.text)), native: harness.once.clone(content_block.text) },
             }
             d.begin(index, move b, mut show)
         }
@@ -195,7 +195,7 @@ fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error
             .TextDelta { text } | .ThinkingDelta { thinking: text } | .InputJsonDelta { partial_json: text } => d.grow(index, text, mut show)?,
             .SignatureDelta { signature } => {
                 let i = d.slot(index)?
-                d.reply.blocks[i].native.push(signature)
+                harness.once.append(mut d.reply.blocks[i].native, signature)
             }
             .Other => {}
         },
@@ -207,13 +207,13 @@ fn Draft.anthropic(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error
                 "max_tokens" | "model_context_window_exceeded" => .Length,
                 // The server withdrew the reply: nothing in it may be used.
                 "schema_enforcement_failed" => .Refused("the output did not match its schema"),
-                "refusal" => .Refused(if c.stop_details.explanation.is_empty() { c.stop_details.category.clone() } else { c.stop_details.explanation.clone() }),
-                _ => .Other(c.stop_reason.clone()),
+                "refusal" => .Refused(if c.stop_details.explanation.is_empty() { harness.once.clone(c.stop_details.category) } else { harness.once.clone(c.stop_details.explanation) }),
+                _ => .Other(harness.once.clone(c.stop_reason)),
             } }
         }
         .MessageStop => d.is_done = true,
         .Error { error: c } => fail Error {
-            message: c.message.clone(),
+            message: harness.once.clone(c.message),
             too_long: is_too_long(c.message),
             transient: match c.kind { "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error" => true, _ => false },
         },

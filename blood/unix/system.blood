@@ -54,10 +54,10 @@ priv fn System.work(mut s: System, move d: harness.os.Do) needs { Needs } {
         .Send { conn, bytes } => s.link.send(conn, move bytes, mut s.out)
         .Close(conn) => s.link.end(conn)
         .Heard(conn) => s.link.seen(conn)
-        .Show(text) => if s.console is .Some(c) && !c.write(text) { s.out.push(.Unwanted) }
+        .Show(text) => if s.console is .Some(c) && !c.write(text) { harness.once.push(mut s.out, .Unwanted) }
         .Suspend => {
             if s.console is .Some(c) { c.suspend() }
-            s.out.push(.Resumed)
+            harness.once.push(mut s.out, .Resumed)
         }
     }
 }
@@ -67,8 +67,8 @@ pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> 
     for d in move todo { s.work(move d) }
     loop {
         s.all.clear()
-        s.all.push(s.signals.wait())
-        s.all.push(if s.console is .Some(c) { c.wait() } else { Wait {} })
+        harness.once.push(mut s.all, s.signals.wait())
+        harness.once.push(mut s.all, if s.console is .Some(c) { c.wait() } else { Wait {} })
         s.programs.waits(mut s.all)
         let programs = s.all.len()
         s.link.waits(mut s.all)
@@ -100,5 +100,5 @@ priv fn System.told(mut s: System) needs { Needs } {
         mine.changed(mut s.out)
         s.console = .Some(mine)
     }
-    if s.signals.ends_by is .Some(_) && !all.is_empty() { s.out.push(.Unwanted) }
+    if s.signals.ends_by is .Some(_) && !all.is_empty() { harness.once.push(mut s.out, .Unwanted) }
 }

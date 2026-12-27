@@ -55,13 +55,13 @@ pub fn args(all: Vec<str>) -> Args {
                     options = false
                     continue
                 }
-                "-h" | "--help" => return .Print(HELP.clone()),
-                "-V" | "--version" => return .Print(VERSION.clone()),
+                "-h" | "--help" => return .Print(harness.once.clone(HELP)),
+                "-V" | "--version" => return .Print(harness.once.clone(VERSION)),
                 _ => if a == HUB && words.is_empty() { return .Hub },
             }
             if a.len() > 1 && a.starts_with("-") { return .Wrong("unknown option $a (see --help)") }
         }
-        words.push(a.clone())
+        harness.once.push(mut words, harness.once.clone(a))
     };
     .Run(harness.text.join(words, " "))
 }
@@ -96,10 +96,10 @@ pub fn read(env: Vec<str>) -> Config fails { Missing } {
         let bearer = key.is_empty()
         if bearer { key = var(env, v.token) }
         if base.is_empty() && key.is_empty() { continue }
-        let to = harness.llm.Provider.new(v.api, v.name, if base.is_empty() { v.base.clone() } else { base }, key)
+        let to = harness.llm.Provider.new(v.api, v.name, if base.is_empty() { harness.once.clone(v.base) } else { base }, key)
         to.bearer = bearer && !to.key.is_empty()
         if c.providers.is_empty() && c.model.is_empty() && !v.model.is_empty() { c.model = "${v.name}/${v.model}" }
-        c.providers.push(move to)
+        harness.once.push(mut c.providers, move to)
     }
     if c.providers.is_empty() { fail Missing { why: "no model to talk to: set ANTHROPIC_API_KEY, OPENAI_API_KEY or another (see --help)" } }
     let compact = var(env, "HARNESS_COMPACT")

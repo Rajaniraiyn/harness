@@ -74,21 +74,21 @@ priv fn Buf.splice(mut b: Buf, from: u64, to: u64, with: str) requires from <= t
     if b.text[from..to] != new || b.tokens.any({ t => cuts(t, from, to) || (from == to && t.start < from && from < t.end) }) {
         b.rev += 1
         let next = std.text.with_capacity(b.text.len() - (to - from) + new.len())
-        next.push(b.text[..from])
-        next.push(new)
-        next.push(b.text[to..])
-        b.splice = Splice { at: from, removed: b.text[from..to].clone(), inserted: move new }
+        harness.once.append(mut next, b.text[..from])
+        harness.once.append(mut next, new)
+        harness.once.append(mut next, b.text[to..])
+        b.splice = Splice { at: from, removed: harness.once.clone(b.text[from..to]), inserted: move new }
         b.text = move next
         let kept: Vec<Token> = []
         for old in b.tokens {
-            let t = old.clone()
+            let t = harness.once.clone(old)
             if t.end > from {
                 if t.start < to { continue }
                 t.start = t.start - to + end
                 t.end = t.end - to + end
             }
             // An edge that is now in the middle of a character is no edge.
-            if harness.text.is_edge(b.text, t.start) && harness.text.is_edge(b.text, t.end) { kept.push(move t) }
+            if harness.text.is_edge(b.text, t.start) && harness.text.is_edge(b.text, t.end) { harness.once.push(mut kept, move t) }
         }
         b.tokens = move kept
     }
@@ -109,7 +109,7 @@ priv fn Buf.add_token(mut b: Buf, start: u64, end: u64, label: str) {
     b.rev += 1
     let i: u64 = 0
     while i < b.tokens.len() && b.tokens[i].start < start { i += 1 }
-    let _ = try b.tokens.insert(i, Token { start, end, label: label.clone() })
+    let _ = try b.tokens.insert(i, Token { start, end, label: harness.once.clone(label) })
     b.at = b.out_right(b.at)
 }
 
@@ -132,7 +132,7 @@ pub fn Buf.set(mut b: Buf, s: str) {
 /// Without `from..to`, which is what was removed.
 priv fn Buf.delete(mut b: Buf, from: u64, to: u64) -> str {
     if from >= to { return "" }
-    let gone = b.text[from..to].clone()
+    let gone = harness.once.clone(b.text[from..to])
     b.splice(from, to, "")
     gone
 }
@@ -195,12 +195,12 @@ priv fn Undo.record(mut u: Undo, word: bool, move s: Splice, move was: Vec<Token
     let is_open = std.mem.replace(mut u.open, word)
     let n = u.done.len()
     if n > 0 && is_open && word && u.done[n - 1].splice.at + u.done[n - 1].splice.inserted.len() == s.at {
-        u.done[n - 1].splice.inserted.push(s.inserted)
-        u.done[n - 1].is_now = b.tokens.clone()
+        harness.once.append(mut u.done[n - 1].splice.inserted, s.inserted)
+        u.done[n - 1].is_now = harness.once.clone(b.tokens)
         u.done[n - 1].after = b.at
         return
     }
-    u.done.push(Group { splice: move s, was: move was, is_now: b.tokens.clone(), before, after: b.at })
+    harness.once.push(mut u.done, Group { splice: move s, was: move was, is_now: harness.once.clone(b.tokens), before, after: b.at })
     let bytes: u64 = 0
     for g in u.done { bytes += g.size() }
     while u.done.len() > 1 && (u.done.len() > UNDO_GROUPS || bytes > UNDO_BYTES) {
@@ -214,7 +214,7 @@ priv fn Buf.replay(mut b: Buf, g: Group, forward: bool) {
     let s = g.splice
     let old = if forward { s.removed.len() } else { s.inserted.len() }
     b.text = "${b.text[..s.at]}${if forward { s.inserted[..] } else { s.removed[..] }}${b.text[s.at + old..]}"
-    b.tokens = if forward { g.is_now.clone() } else { g.was.clone() }
+    b.tokens = if forward { harness.once.clone(g.is_now) } else { harness.once.clone(g.was) }
     b.at = if forward { g.after } else { g.before }
     b.rev += 1
 }
@@ -231,7 +231,7 @@ struct Kills { ring: Vec<str> = [], bytes: u64 = 0 }
 priv fn Kills.add(mut k: Kills, text: str, left: bool, join: bool) {
     k.bytes += text.len()
     let n = k.ring.len()
-    if join && n > 0 { k.ring[n - 1] = if left { "$text${k.ring[n - 1]}" } else { "${k.ring[n - 1]}$text" } } else { k.ring.push(text.clone()) }
+    if join && n > 0 { k.ring[n - 1] = if left { "$text${k.ring[n - 1]}" } else { "${k.ring[n - 1]}$text" } } else { harness.once.push(mut k.ring, harness.once.clone(text)) }
     while k.ring.len() > 1 && (k.ring.len() > KILLS || k.bytes > KILL_BYTES) {
         k.bytes -= k.ring[0].len()
         let _ = k.ring.try_remove(0)
@@ -262,13 +262,13 @@ pub fn encode(line: str) -> str {
     for i in 0..line.len() {
         let c = line.byte(i)
         if c == '\\' || c == '\n' || c == '\r' {
-            out.push(line[run..i])
-            if c != '\r' { out.push(if c == '\n' { "\\n" } else { "\\\\" }) }
+            harness.once.append(mut out, line[run..i])
+            if c != '\r' { harness.once.append(mut out, if c == '\n' { "\\n" } else { "\\\\" }) }
             run = i + 1
         }
     }
-    out.push(line[run..])
-    out.push("\n")
+    harness.once.append(mut out, line[run..])
+    harness.once.append(mut out, "\n")
     out
 }
 
@@ -280,13 +280,13 @@ priv fn decode(raw: str) -> str {
     while i + 1 < s.len() {
         let c = s.byte(i + 1)
         if s.byte(i) == '\\' && (c == '\\' || c == 'n') {
-            out.push(s[run..i])
-            out.push(if c == 'n' { "\n" } else { "\\" })
+            harness.once.append(mut out, s[run..i])
+            harness.once.append(mut out, if c == 'n' { "\n" } else { "\\" })
             i += 2
             run = i
         } else { i += 1 }
     }
-    out.push(s[run..])
+    harness.once.append(mut out, s[run..])
     harness.text.one_break(out)
 }
 
@@ -301,7 +301,7 @@ pub fn History.read(file: [u8]) -> History {
         if !line.is_empty() && !(n > 0 && h.entries[n - 1] == line) {
             if n > 0 && (n == ENTRIES || h.bytes + line.len() > ENTRY_BYTES) { break }
             h.bytes += line.len()
-            h.entries.push(move line)
+            harness.once.push(mut h.entries, move line)
         }
         if from == 0 { break }
         end = from - 1
@@ -313,11 +313,11 @@ pub fn History.read(file: [u8]) -> History {
 
 pub fn History.write(h: History) -> str {
     let out = ""
-    for e in h.entries { out.push(encode(e)) }
+    for e in h.entries { harness.once.append(mut out, encode(e)) }
     out
 }
 
-pub fn History.get(h: History, i: u64) -> str { if i < h.entries.len() { h.entries[i].clone() } else { "" } }
+pub fn History.get(h: History, i: u64) -> str { if i < h.entries.len() { harness.once.clone(h.entries[i]) } else { "" } }
 
 pub fn History.push(mut h: History, line: str) {
     let new = harness.text.one_break(line)
@@ -325,7 +325,7 @@ pub fn History.push(mut h: History, line: str) {
     if new.is_empty() || (n > 0 && h.entries[n - 1] == new) { return }
     let at_draft = h.at >= n
     h.bytes += new.len()
-    h.entries.push(move new)
+    harness.once.push(mut h.entries, move new)
     while h.entries.len() > 1 && (h.entries.len() > ENTRIES || h.bytes > ENTRY_BYTES) {
         h.bytes -= h.entries[0].len()
         let _ = h.entries.try_remove(0)
@@ -337,9 +337,9 @@ pub fn History.push(mut h: History, line: str) {
 /// The entry before or behind the one shown; `editing` is the draft when it is left.
 priv fn History.step(mut h: History, up: bool, editing: str) -> Option<str> {
     if if up { h.at == 0 } else { h.at >= h.entries.len() } { return .None }
-    if h.at >= h.entries.len() { h.draft = editing.clone() }
+    if h.at >= h.entries.len() { h.draft = harness.once.clone(editing) }
     h.at = if up { h.at - 1 } else { h.at + 1 };
-    .Some(if h.at < h.entries.len() { h.get(h.at) } else { h.draft.clone() })
+    .Some(if h.at < h.entries.len() { h.get(h.at) } else { harness.once.clone(h.draft) })
 }
 
 /// The newest entry before `before` that has `query`, and where last.
@@ -537,11 +537,11 @@ priv fn Editor.searching<L: Layout>(mut e: Editor, a: Action, mut rows: L, page:
     let n = e.history.entries.len()
     match a {
         .Insert(t) | .Paste(t) => {
-            s.query.push(t)
+            harness.once.append(mut s.query, t)
             s.look(e.history, if s.hit is .Some((i, _)) { i + 1 } else { n })
         },
         .HistorySearch => if s.query.is_empty() && !e.last_query.is_empty() {
-            s.query = e.last_query.clone()
+            s.query = harness.once.clone(e.last_query)
             s.look(e.history, n)
         } else { s.look(e.history, if s.hit is .Some((i, _)) { i } else { n }) },
         .DeleteLeft => {
@@ -554,9 +554,9 @@ priv fn Editor.searching<L: Layout>(mut e: Editor, a: Action, mut rows: L, page:
         _ => {
             // Leaving it: only what gives it up, and undo, leave the text as it was.
             let load = !(a is .Dismiss | .Interrupt | .Undo | .Redo)
-            if !s.query.is_empty() { e.last_query = s.query.clone() }
+            if !s.query.is_empty() { e.last_query = harness.once.clone(s.query) }
             if load && s.hit is .Some((i, _)) {
-                if e.history.at >= n { e.history.draft = e.buf.text.clone() }
+                if e.history.at >= n { e.history.draft = harness.once.clone(e.buf.text) }
                 e.history.at = i
                 let _ = e.edit(.Set(e.history.get(i)))
             }
@@ -575,7 +575,7 @@ enum Edit { Type(str), Insert(str), Set(str), Left, Right, Transpose, Continue, 
 priv fn Editor.edit(mut e: Editor, what: Edit) -> Outcome {
     let b = std.mem.replace(mut e.buf, Buf {})
     let (rev, at) = (b.rev, b.at)
-    let tokens = b.tokens.clone()
+    let tokens = harness.once.clone(b.tokens)
     let word = false
     match what {
         .Type(s) => {
@@ -605,7 +605,7 @@ priv fn Editor.go(mut e: Editor, to: u64) -> Outcome {
 priv fn Editor.kill(mut e: Editor, from: u64, to: u64, last: Last) -> Outcome {
     if from >= to { return .Changed }
     let left = to == e.buf.at
-    e.kills.add(e.buf.text[from..to].clone(), left, last is .Kill)
+    e.kills.add(harness.once.clone(e.buf.text[from..to]), left, last is .Kill)
     e.last = .Kill
     e.edit(.Cut(from, to))
 }
@@ -640,11 +640,11 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
     let b = e.buf
     let at = b.at
     match a {
-        .Insert(t) => e.edit(.Type(t.clone())),
-        .Paste(t) => e.edit(.Insert(t.clone())),
+        .Insert(t) => e.edit(.Type(harness.once.clone(t))),
+        .Paste(t) => e.edit(.Insert(harness.once.clone(t))),
         .Newline => e.edit(.Insert("\n")),
         .Accept => if continues(b.text) { e.edit(.Continue) } else {
-            let line = b.text.clone()
+            let line = harness.once.clone(b.text)
             e.history.push(line);
             .Submit(line)
         },
@@ -679,7 +679,7 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
         .Yank => {
             let text = e.kills.nth(0)
             if text.is_empty() { return .Bell }
-            let _ = e.edit(.Insert(text.clone()))
+            let _ = e.edit(.Insert(harness.once.clone(text)))
             e.last = .Yank { start: at, end: at + text.len(), i: 0, rev: e.buf.rev };
             .Changed
         },
@@ -689,7 +689,7 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
             if rev != e.buf.rev || e.kills.ring.len() < 2 || !b.is_edit_point(start) || !b.is_edit_point(end) { return .Bell }
             let next = (i + 1) % e.kills.ring.len()
             let text = e.kills.nth(next)
-            let _ = e.edit(.Take(start, end, text.clone(), .None))
+            let _ = e.edit(.Take(start, end, harness.once.clone(text), .None))
             e.last = .Yank { start, end: start + text.len(), i: next, rev: e.buf.rev };
             .Changed
         },
@@ -724,7 +724,7 @@ priv fn Editor.rewind(mut e: Editor, forward: bool) -> Outcome {
     let g = if forward { e.undo.undone.try_pop() } else { e.undo.done.try_pop() }
     if move g is .Some(g) {
         e.buf.replay(g, forward)
-        if forward { e.undo.done.push(move g) } else { e.undo.undone.push(move g) }
+        if forward { harness.once.push(mut e.undo.done, move g) } else { harness.once.push(mut e.undo.undone, move g) }
         .Changed
     } else { .Bell }
 }
@@ -738,6 +738,6 @@ priv fn Editor.take(mut e: Editor, tab: bool) {
     let bare = p.insert.trim_end()
     let folder = bare.ends_with("/")
     let into = folder && tab
-    let text = if folder && !tab { "$bare " } else { p.insert.clone() }
-    let _ = e.edit(.Take(start, e.buf.at, text, if into { .None } else { p.token.clone() }))
+    let text = if folder && !tab { "$bare " } else { harness.once.clone(p.insert) }
+    let _ = e.edit(.Take(start, e.buf.at, text, if into { .None } else { harness.once.clone(p.token) }))
 }

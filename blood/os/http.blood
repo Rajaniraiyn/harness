@@ -18,14 +18,14 @@ pub struct Url { pub secure: bool, pub host: str, pub port: u16, pub path: str }
 
 pub fn Url.read(url: str) -> Option<Url> {
     let start = harness.text.find(url, "://") ?? return .None
-    let secure = match url[..start].clone() {
+    let secure = match harness.once.clone(url[..start]) {
         "https" | "wss" => true,
         "http" | "ws" => false,
         _ => return .None,
     }
-    let rest = url[start + 3..].clone()
+    let rest = harness.once.clone(url[start + 3..])
     let end = harness.text.find(rest, "/") ?? rest.len()
-    let host = rest[..end].clone()
+    let host = harness.once.clone(rest[..end])
     let port: u16 = if secure { 443 } else { 80 }
     // (An address in brackets has colons too.)
     let at = host.len()
@@ -34,10 +34,10 @@ pub fn Url.read(url: str) -> Option<Url> {
         let n = harness.text.number(host[at..]) ?? 0
         if n == 0 || n > 65_535 { return .None }
         port = n.to_u16()
-        host = host[..at - 1].clone()
+        host = harness.once.clone(host[..at - 1])
     }
     if host.is_empty() { return .None }
-    .Some(Url { secure, host, port, path: if end < rest.len() { rest[end..].clone() } else { "/" } })
+    .Some(Url { secure, host, port, path: if end < rest.len() { harness.once.clone(rest[end..]) } else { "/" } })
 }
 
 /// The body as it goes out, if it is worth compressing and the server reads that.
@@ -49,7 +49,7 @@ pub fn pack(r: harness.llm.Request) -> Option<Vec<u8>> {
 /// All of the head but its first line, for a body that is `packed` or not.
 pub fn lines(r: harness.llm.Request, packed: bool) -> str {
     let all = harness.text.join(r.headers, "\r\n")
-    if packed { all.push("\r\ncontent-encoding: gzip") }
+    if packed { harness.once.append(mut all, "\r\ncontent-encoding: gzip") }
     all
 }
 

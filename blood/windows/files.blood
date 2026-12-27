@@ -21,7 +21,7 @@ pub layer harness.os.Files.Windows: harness.os.Files needs { Kernel } {
         if h == NONE { fail trouble(Kernel.last_error()) }
         loop {
             let name = name_of(found)
-            if name != "." && name != ".." { out.push(entry(name, found[0], found[5], found[6], found[7], found[8])) }
+            if name != "." && name != ".." { harness.once.push(mut out, entry(name, found[0], found[5], found[6], found[7], found[8])) }
             if Kernel.next(h, mut found) == 0 { break }
         }
         let _ = Kernel.no_more(h)
@@ -123,10 +123,10 @@ pub fn write_all(h: u64, bytes: [u8]) -> bool needs { Kernel } {
 
 /// Where a link ends.
 priv fn real(path: str) -> str needs { Kernel } {
-    let h = open(path, 0x80, 3, 0x0200_0000) ?? return path.clone()
+    let h = open(path, 0x80, 3, 0x0200_0000) ?? return harness.once.clone(path)
     let name = filled({ mut to, n => Kernel.final_name(h, mut to, n, 0) })
     let _ = Kernel.close(h)
-    name ?? path.clone()
+    name ?? harness.once.clone(path)
 }
 
 /// Makes the folder, and those it is in.
@@ -146,7 +146,7 @@ priv fn name_of(found: [u32]) -> str needs { Kernel } {
     for x in found[11..] {
         for c in [(x & 0xFFFF).to_u16(), (x >> 16).to_u16()] {
             if c == 0 { return text(name) }
-            name.push(c)
+            harness.once.push(mut name, c)
         }
     }
     text(name)
@@ -155,7 +155,7 @@ priv fn name_of(found: [u32]) -> str needs { Kernel } {
 /// Windows counts tenths of microseconds since 1601.
 priv fn entry(name: str, attributes: u32, low: u32, high: u32, len_high: u32, len_low: u32) -> harness.os.Entry {
     let changed = (high.to_u64() << 32 | low.to_u64()).saturating_sub(116_444_736_000_000_000) * 100
-    harness.os.Entry { name: name.clone(), is_dir: attributes & 0x10 != 0, len: len_high.to_u64() << 32 | len_low.to_u64(), changed }
+    harness.os.Entry { name: harness.once.clone(name), is_dir: attributes & 0x10 != 0, len: len_high.to_u64() << 32 | len_low.to_u64(), changed }
 }
 
 priv fn trouble(code: u32) -> harness.os.Trouble {

@@ -23,7 +23,7 @@ priv fn environment() -> Vec<str> needs { Kernel } {
         if v.is_empty() { return all }
         at += 2 * (v.len() + 1)
         // (Some are Windows' own and have no name.)
-        if v[0] != 61 { all.push(text(v)) }
+        if v[0] != 61 { harness.once.push(mut all, text(v)) }
     }
 }
 
@@ -37,7 +37,7 @@ pub fn words() -> Vec<str> needs { Kernel } {
         let word = [0u64]
         Kernel.at(mut word, list[0] + 8 * (all.len() + 1), 8)
         if word[0] == 0 { return all }
-        all.push(text(text_at(word[0])))
+        harness.once.push(mut all, text(text_at(word[0])))
     }
 }
 

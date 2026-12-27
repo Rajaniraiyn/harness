@@ -39,13 +39,13 @@ priv fn Way.tell(mut w: Way) -> Option<harness.proto.Tell> {
 /// What to ask of the hub, and to show.
 priv fn Way.give(mut w: Way, mut asks: Vec<harness.proto.Ask>, mut out: str) {
     for ask in std.mem.take(mut asks) { harness.wire.put(mut w.asks, ask) }
-    if !out.is_empty() { w.todo.push(.Show(std.mem.take(mut out))) }
+    if !out.is_empty() { harness.once.push(mut w.todo, .Show(std.mem.take(mut out))) }
 }
 
 priv fn Way.turn(mut w: Way, until: u64, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> Vec<harness.os.Event> needs { harness.hub.Disk } {
     if !w.sending && !w.asks.is_empty() {
         w.sending = true
-        w.todo.push(.Send { conn: harness.os.HUB, bytes: std.mem.take(mut w.asks) })
+        harness.once.push(mut w.todo, .Send { conn: harness.os.HUB, bytes: std.mem.take(mut w.asks) })
     }
     let todo = std.mem.take(mut w.todo)
     if w.is_far { turn(move todo, until) } else { w.own.near(move todo, until, turn) }
@@ -56,7 +56,7 @@ priv fn Way.heard(mut w: Way, move event: harness.os.Event) -> Option<harness.os
     match move event {
         .Said { conn, bytes } => {
             w.tells.push(bytes)
-            w.todo.push(.Heard(conn))
+            harness.once.push(mut w.todo, .Heard(conn))
         }
         .Sent { .. } => w.sending = false,
         .Gone { .. } => w.broken = true,
@@ -83,7 +83,7 @@ priv fn Way.leave(mut w: Way, stop: bool, turn: (move Vec<harness.os.Do>, u64) -
 
 /// `keep`: called with what was typed, for the next time.
 pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
-    harness.wire.put(mut way.asks, harness.proto.Ask.Open(open.clone()))
+    harness.wire.put(mut way.asks, harness.proto.Ask.Open(harness.once.clone(open)))
     let started = false
     loop {
         // Whatever is there already is one picture.
@@ -97,7 +97,7 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
         // (Who is about to stop has left the screen to the shell.)
         if started && f.at is .Here { f.paint() }
         way.give(mut f.core.asks, mut f.out)
-        if f.at is .Stopped { way.todo.push(.Suspend) }
+        if f.at is .Stopped { harness.once.push(mut way.todo, .Suspend) }
 
         let events = way.turn(f.deadline(), turn)
         let now = std.sys.Clock.now()
@@ -128,7 +128,7 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
 // ── a pipe ──────────────────────────────────────────────────────────────────
 
 pub fn answer(mut way: Way, open: harness.proto.Open, first: str, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
-    harness.wire.put(mut way.asks, harness.proto.Ask.Open(open.clone()))
+    harness.wire.put(mut way.asks, harness.proto.Ask.Open(harness.once.clone(open)))
     let p = harness.piped.Piped.new()
     p.start(first)
     loop {

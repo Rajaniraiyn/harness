@@ -29,8 +29,8 @@ pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> J
             // Whatever is missing is better said before anything starts.
             let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(machine.env)
             if config is .Err(e) { return refuse(e.why, 1)? }
-            let open = harness.proto.Open { cwd: machine.cwd.clone(), env: machine.env.clone() }
-            if is_terminal { .Talk { first: first.clone(), open } } else { .Answer { first: first.clone(), open } }
+            let open = harness.proto.Open { cwd: harness.once.clone(machine.cwd), env: harness.once.clone(machine.env) }
+            if is_terminal { .Talk { first: harness.once.clone(first), open } } else { .Answer { first: harness.once.clone(first), open } }
         }
     }
 }
@@ -42,8 +42,8 @@ priv fn refuse(why: str, status: u8) -> Job fails { Said } { fail Said { text: "
 pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side> {
     let .Some(p) = place else { return if j is .Serve { [] } else { [.Alone] } }
     match j {
-        .Serve => [.Hub(p.clone())]
-        .Talk { .. } => [.Front(p.clone()), .Alone]
+        .Serve => [.Hub(harness.once.clone(p))]
+        .Talk { .. } => [.Front(harness.once.clone(p)), .Alone]
         _ => [.Alone]
     }
 }

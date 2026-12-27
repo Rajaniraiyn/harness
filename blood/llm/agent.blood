@@ -151,12 +151,12 @@ pub fn Agent.resume(mut a: Agent, move log: Vec<harness.llm.Message>) requires !
     a.log = move log
     a.began = NEVER
     let open = if a.log.len() > 0 && a.log[a.log.len() - 1] is .Assistant(r) { r.calls() } else { 0 }
-    if open > 0 { a.log.push(.Tools([harness.llm.Answer { text: LOST, is_error: true } for _ in 0..open])) }
+    if open > 0 { harness.once.push(mut a.log, .Tools([harness.llm.Answer { text: LOST, is_error: true } for _ in 0..open])) }
 }
 
 /// Another conversation with the same model.
 pub fn Agent.anew(a: Agent) -> Agent {
-    let other = Agent.new(a.provider.clone(), a.prompt.clone())
+    let other = Agent.new(harness.once.clone(a.provider), harness.once.clone(a.prompt))
     other.window = a.window
     other
 }
@@ -165,10 +165,10 @@ pub fn Agent.anew(a: Agent) -> Agent {
 /// the calls that still run here.
 pub fn Agent.fork(a: Agent, answer: str) -> Agent {
     let other = a.anew()
-    other.history = a.history.clone()
+    other.history = harness.once.clone(a.history)
     let end = a.log.len() - (if a.is_compacting() { 1 } else { 0 })
-    other.log = [a.log[i].clone() for i in 0..end]
-    if a.state is .Running { other.log.push(.Tools([x.clone() ?? harness.llm.Answer { text: answer.clone() } for x in a.answers])) }
+    other.log = [harness.once.clone(a.log[i]) for i in 0..end]
+    if a.state is .Running { harness.once.push(mut other.log, .Tools([harness.once.clone(x) ?? harness.llm.Answer { text: harness.once.clone(answer) } for x in a.answers])) }
     other
 }
 
@@ -200,7 +200,7 @@ pub fn Agent.warm(a: Agent) -> Option<harness.llm.Request> {
 }
 
 /// Say something. The turn under way takes it along; or `start` one.
-pub fn Agent.say(mut a: Agent, by: u64, text: str) { a.said.push((by, text.clone())) }
+pub fn Agent.say(mut a: Agent, by: u64, text: str) { harness.once.push(mut a.said, (by, harness.once.clone(text))) }
 
 /// The turn begins, with what was said.
 pub fn Agent.start(mut a: Agent) -> Step requires !a.is_busy() {
@@ -215,8 +215,8 @@ pub fn Agent.start(mut a: Agent) -> Step requires !a.is_busy() {
 priv fn Agent.hear(mut a: Agent) -> Vec<str> {
     let parts: Vec<str> = []
     for (by, text) in move std.mem.take(mut a.said) {
-        parts.push(text.clone())
-        a.heard.push((by, move text))
+        harness.once.push(mut parts, harness.once.clone(text))
+        harness.once.push(mut a.heard, (by, move text))
     }
     parts
 }
@@ -230,7 +230,7 @@ pub fn Agent.compact(mut a: Agent, focus: str) -> Step requires !a.is_busy() {
 }
 
 priv fn Agent.sum_up(mut a: Agent, focus: str, move next: Next) -> Step {
-    a.log.push(.User([if focus.is_empty() { COMPACT.clone() } else { "$COMPACT\nThe user asks to take care of this: $focus" }]))
+    harness.once.push(mut a.log, .User([if focus.is_empty() { harness.once.clone(COMPACT) } else { "$COMPACT\nThe user asks to take care of this: $focus" }]))
     let goes_on = next is .GoOn(_)
     a.compacting = .Some(move next)
     let step = a.send(0)
@@ -241,7 +241,7 @@ priv fn Agent.sum_up(mut a: Agent, focus: str, move next: Next) -> Step {
 /// model reads, it sums up first.
 priv fn Agent.go_on(mut a: Agent, move parts: Vec<str>) -> Step {
     if a.is_full(parts) { return a.sum_up("", .GoOn(move parts)) }
-    if parts.len() > 0 { a.log.push(.User(move parts)) }
+    if parts.len() > 0 { harness.once.push(mut a.log, .User(move parts)) }
     a.send(0)
 }
 
@@ -302,7 +302,7 @@ pub fn Agent.is_running(a: Agent) -> bool { a.state is .Running }
 priv fn Agent.send(mut a: Agent, retry: Retry) -> Step {
     if a.said.len() > 0 && !a.is_compacting() {
         let parts = a.hear()
-        a.log.push(.User(move parts))
+        harness.once.push(mut a.log, .User(move parts))
     }
     a.draft = harness.llm.Draft.new(a.provider)
     a.state = .Calling(retry);
@@ -347,10 +347,10 @@ pub fn Agent.ended(mut a: Agent, move error: Option<harness.llm.Error>) -> Step 
                 if !a.is_compacting() { a.interrupted(move reply) }
                 a.state = .Waiting(retries)
                 let ms = if e.wait_ms > 0 { e.wait_ms } else { 500 << retries }
-                return .Pause { ms: Wait(std.num.min(ms, 60_000)), why: e.message.clone() }
+                return .Pause { ms: Wait(std.num.min(ms, 60_000)), why: harness.once.clone(e.message) }
             }
             a.interrupted(move reply);
-            .Done(.Failed(e.message.clone()))
+            .Done(.Failed(harness.once.clone(e.message)))
         }
     }
 }
@@ -389,7 +389,7 @@ priv fn Agent.cut_answers(mut a: Agent, most: u64) -> bool {
         // (With room for the line that says so.)
         if !(all.any { x => x.text.len() > most + 100 }) { continue }
         let cut: Vec<harness.llm.Answer> = []
-        for x in all { cut.push(harness.llm.Answer { text: harness.text.ends(x.text, most), is_error: x.is_error }) }
+        for x in all { harness.once.push(mut cut, harness.llm.Answer { text: harness.text.ends(x.text, most), is_error: x.is_error }) }
         a.log[i] = .Tools(move cut)
         a.told = std.num.min(a.told, i)
         any = true
@@ -407,12 +407,12 @@ priv fn Agent.left(a: Agent) -> str {
         let text = harness.text.ends(says(a.log[i]), ANSWERS[1])
         sum += text.len()
         if sum > LAST { break }
-        last.push(move text)
+        harness.once.push(mut last, move text)
     }
     let out = "${a.kept()}$LEFT\n\n${harness.text.ends(says(a.log[0]), ANSWERS[0])}\n\nAnd this is the last of it:"
     while last.try_pop() is .Some(piece) {
-        out.push("\n\n")
-        out.push(piece)
+        harness.once.append(mut out, "\n\n")
+        harness.once.append(mut out, piece)
     }
     out
 }
@@ -424,8 +424,8 @@ priv fn Agent.kept(a: Agent) -> str { if a.history.is_empty() { "" } else { "$KE
 priv fn says(m: harness.llm.Message) -> str {
     match m {
         .User(parts) => harness.text.join(parts, "\n"),
-        .Tools(all) => harness.text.join([x.text.clone() for x in all], "\n"),
-        .Assistant(r) => harness.text.join([if b.kind is .Call { "${b.name} ${b.text}" } else { b.text.clone() } for b in r.blocks if !(b.kind is .Raw) && !b.text.is_empty()], "\n"),
+        .Tools(all) => harness.text.join([harness.once.clone(x.text) for x in all], "\n"),
+        .Assistant(r) => harness.text.join([if b.kind is .Call { "${b.name} ${b.text}" } else { harness.once.clone(b.text) } for b in r.blocks if !(b.kind is .Raw) && !b.text.is_empty()], "\n"),
     }
 }
 
@@ -454,7 +454,7 @@ priv fn Agent.take_draft(mut a: Agent) -> harness.llm.Reply {
 /// The wait is over.
 pub fn Agent.retry(mut a: Agent) -> Step {
     let .Waiting(retries) = a.state else { return .Go }
-    if !a.is_compacting() && a.log[a.log.len() - 1] is .Assistant(r) && r.stop is .Unfinished { a.log.push(.User([CUT])) }
+    if !a.is_compacting() && a.log[a.log.len() - 1] is .Assistant(r) && r.stop is .Unfinished { harness.once.push(mut a.log, .User([CUT])) }
     a.send(Retry(retries + 1))
 }
 
@@ -463,7 +463,7 @@ pub fn Agent.pending(a: Agent, nth: u64) -> Option<(str, str)> {
     if !(a.state is .Running) || nth >= a.answers.len() || a.answers[nth] is .Some(_) { return .None }
     let .Assistant(reply) = a.log[a.log.len() - 1] else { return .None }
     let .Some(i) = reply.call(nth) else { return .None };
-    .Some((reply.blocks[i].name.clone(), if reply.blocks[i].text.is_empty() { "{}" } else { reply.blocks[i].text.clone() }))
+    .Some((harness.once.clone(reply.blocks[i].name), if reply.blocks[i].text.is_empty() { "{}" } else { harness.once.clone(reply.blocks[i].text) }))
 }
 
 /// Call `nth` is done. An answer nobody waits for is ignored.
@@ -515,8 +515,8 @@ priv fn is_same(a: harness.llm.Message, b: harness.llm.Message) -> bool {
 priv fn Agent.log_answers(mut a: Agent) {
     let all: Vec<harness.llm.Answer> = []
     let answers = std.mem.take(mut a.answers)
-    for x in move answers { all.push(x ?? harness.llm.Answer { text: CANCELLED, is_error: true }) }
-    a.log.push(.Tools(move all))
+    for x in move answers { harness.once.push(mut all, x ?? harness.llm.Answer { text: CANCELLED, is_error: true }) }
+    harness.once.push(mut a.log, .Tools(move all))
 }
 
 /// Stop the turn. What was said stays; calls without an answer get one saying so.
@@ -542,13 +542,13 @@ priv fn Agent.interrupted(mut a: Agent, move reply: harness.llm.Reply) {
 
 priv fn Agent.keep(mut a: Agent, move reply: harness.llm.Reply) {
     reply.settle()
-    if reply.blocks.len() > 0 { a.log.push(.Assistant(move reply)) }
+    if reply.blocks.len() > 0 { harness.once.push(mut a.log, .Assistant(move reply)) }
 }
 
 /// There is no summary: nobody asked for one. (What the user said, they said.)
 priv fn Agent.not_compacted(mut a: Agent) {
     let _ = a.log.try_pop()
-    if std.mem.take(mut a.compacting) is .Some(.GoOn(parts)) && parts.len() > 0 { a.log.push(.User(parts.clone())) }
+    if std.mem.take(mut a.compacting) is .Some(.GoOn(parts)) && parts.len() > 0 { harness.once.push(mut a.log, .User(harness.once.clone(parts))) }
 }
 
 /// The summary is here, unless this is none.
@@ -563,8 +563,8 @@ priv fn Agent.compacted(mut a: Agent, reply: harness.llm.Reply, move outcome: Ou
     let next = std.mem.take(mut a.compacting)
     let goes_on = next is .Some(.GoOn(_))
     if next is .Some(.GoOn(parts)) {
-        if parts.is_empty() { all.push(GO_ON.clone()) }
-        for p in parts { all.push(p.clone()) }
+        if parts.is_empty() { harness.once.push(mut all, harness.once.clone(GO_ON)) }
+        for p in parts { harness.once.push(mut all, harness.once.clone(p)) }
     }
     a.replace(move all)
     if !goes_on { return .Done(.Summed(from)) }
@@ -576,8 +576,8 @@ priv fn Agent.compacted(mut a: Agent, reply: harness.llm.Reply, move outcome: Ou
 priv fn Agent.replied(mut a: Agent, move reply: harness.llm.Reply) -> Step {
     let outcome: Outcome = match reply.stop {
         .Length => .Length,
-        .Refused(why) => .Refused(why.clone()),
-        .Other(why) => .Stopped(why.clone()),
+        .Refused(why) => .Refused(harness.once.clone(why)),
+        .Other(why) => .Stopped(harness.once.clone(why)),
         _ => .Finished,
     }
     if a.is_compacting() { return a.compacted(reply, move outcome) }

@@ -40,7 +40,7 @@ priv fn some_value(mut t: std.Tape, deep: u64, mut out: str) {
 
 /// Every value in it reads the same, by both.
 priv fn same(ours: Value, theirs: std.json.Cursor) -> bool {
-    let (o, c) = (Option<Value>.Some(ours), theirs)
+    let (o, c) = (ours, theirs)
     if ours.starts('"') {
         let s: str = Read.read(o)
         return s == (c.as_str() ?? "?")
@@ -61,10 +61,11 @@ priv fn same(ours: Value, theirs: std.json.Cursor) -> bool {
     }
     if ours.starts('{') {
         for name in ["a", "b", "type", ""] {
-            match (member(o, name), theirs.opt_field(name) ?? Option<std.json.Cursor>.None) {
-                (.Some(a), .Some(b)) => if !same(a, b) { return false },
-                (.None, .Some(b)) => if !std.bytes.eq(b.raw() ?? [], "null") { return false },
-                (.None, .None) => {}
+            let a = member(o, name)
+            match (a.is_there(), theirs.opt_field(name) ?? Option<std.json.Cursor>.None) {
+                (true, .Some(b)) => if !same(a, b) { return false },
+                (false, .Some(b)) => if !std.bytes.eq(b.raw() ?? [], "null") { return false },
+                (false, .None) => {}
                 _ => return false,
             }
         }

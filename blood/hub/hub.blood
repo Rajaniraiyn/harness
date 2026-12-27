@@ -124,7 +124,7 @@ pub fn Hub.new(background: bool, move machine: harness.os.Machine, now: u64) -> 
 /// Somebody connected.
 pub fn Hub.connect(mut h: Hub, conn: u64, now: u64) needs { Disk } {
     h.io.now = now
-    h.io.conns.push(Conn { id: conn, since: now })
+    harness.once.push(mut h.io.conns, Conn { id: conn, since: now })
     h.settle()
 }
 
@@ -251,7 +251,7 @@ fn Hub.pass_on(mut h: Hub, move n: News) needs { Disk } {
             s.works_for = .Some((by, nth))
             s.agent.say(harness.proto.NOBODY, task)
             s.agent.say(harness.proto.NOBODY, REPORT)
-            h.sessions.push(move s)
+            harness.once.push(mut h.sessions, move s)
         }
         .Line { to, nth, text } => if h.find(to) is .Some(i) { h.sessions[i].tell(.Output { nth, text: move text }, mut h.io) },
         .Report { from, to, nth, answer } => {
@@ -297,10 +297,10 @@ fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { Disk } {
             let s = h.sessions[i].another(h.next, h.sessions[i].agent.fork(""))
             s.agent.told = s.agent.log.len()
             s.kept = h.sessions[i].kept.fork()
-            s.title = h.sessions[i].title.clone()
-            for e in h.sessions[i].log.events { s.log.push(e.clone()) }
+            s.title = harness.once.clone(h.sessions[i].title)
+            for e in h.sessions[i].log.events { s.log.push(harness.once.clone(e)) }
             let from = h.sessions[i].id
-            h.sessions.push(move s)
+            harness.once.push(mut h.sessions, move s)
             h.join(h.sessions.len() - 1, conn)
             h.io.tell(conn, .Event(.Note("forked; /resume $from gets back")))
         }
@@ -319,7 +319,7 @@ fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { Disk } {
 }
 
 fn Hub.refuse(mut h: Hub, conn: u64, why: str) {
-    h.io.tell(conn, .Answer(why.clone()))
+    h.io.tell(conn, .Answer(harness.once.clone(why)))
     if h.io.at(conn) is .Some(i) { h.io.conns[i].closing = true }
 }
 
@@ -329,13 +329,13 @@ fn Hub.find(h: Hub, session: u64) -> Option<u64> {
 
 fn Hub.open(mut h: Hub, conn: u64, open: harness.proto.Open, config: harness.config.Config) needs { Disk } {
     h.next += 1
-    let provider = config.providers[0].clone()
+    let provider = harness.once.clone(config.providers[0])
     let s = Session {
-        id: h.next, cwd: open.cwd.clone(), env: open.env.clone(), providers: config.providers.clone(), compact: config.compact, scratch: h.machine.scratch.clone(),
+        id: h.next, cwd: harness.once.clone(open.cwd), env: harness.once.clone(open.env), providers: harness.once.clone(config.providers), compact: config.compact, scratch: harness.once.clone(h.machine.scratch),
         agent: harness.agent.Agent.new(move provider, h.prompt(open.cwd)), kept: harness.store.Log.new(h.machine.state, open.cwd),
     }
     if !config.model.is_empty() { let _ = try s.select(config.model, true, h.io) }
-    h.sessions.push(move s)
+    harness.once.push(mut h.sessions, move s)
     h.join(h.sessions.len() - 1, conn)
 }
 
@@ -346,19 +346,19 @@ fn Hub.prompt(h: Hub, cwd: str) -> harness.llm.Prompt needs { Disk } {
 
 /// A saved session, for whoever has number `from`: with the keys that one was opened with.
 fn Hub.resume(mut h: Hub, from: u64, name: str) -> Option<u64> needs { Disk } {
-    let old = harness.store.load(h.machine.state, harness.store.Place { file: name.clone(), entry: 0 }, name) ?? return .None
+    let old = harness.store.load(h.machine.state, harness.store.Place { file: harness.once.clone(name), entry: 0 }, name) ?? return .None
     h.next += 1
-    let s = h.sessions[from].another(h.next, harness.agent.Agent.new(h.sessions[from].providers[0].clone(), h.prompt(old.log.cwd)))
-    s.cwd = old.log.cwd.clone()
-    s.title = old.about.title.clone()
-    let about = old.about.clone()
+    let s = h.sessions[from].another(h.next, harness.agent.Agent.new(harness.once.clone(h.sessions[from].providers[0]), h.prompt(old.log.cwd)))
+    s.cwd = harness.once.clone(old.log.cwd)
+    s.title = harness.once.clone(old.about.title)
+    let about = harness.once.clone(old.about)
     s.load(move old)
     for i in 0..s.agent.log.len() { if s.agent.log[i] is .Assistant(r) { s.agent.total.add(r.usage) } }
     if !about.model.is_empty() {
         let (at, m) = s.resolve(about.model)
         let _ = try s.set_model(h.sessions[from].providers[at], m, about.effort, true, h.io)
     } else if h.sessions[from].has_model() { let _ = try s.select(h.sessions[from].model().name, true, h.io) }
-    h.sessions.push(move s);
+    harness.once.push(mut h.sessions, move s);
     .Some(h.sessions.len() - 1)
 }
 
@@ -371,7 +371,7 @@ fn Hub.join(mut h: Hub, i: u64, conn: u64) {
     for s in h.sessions { if s.id != session && s.works_for is .None && s.cwd == h.sessions[i].cwd && h.io.viewers(s.id) == 0 { left += 1 } }
     h.io.tell(conn, .Opened { viewer: conn, background: h.background, left })
     h.io.tell(conn, .Model(h.sessions[i].model()))
-    for e in h.sessions[i].log.events { h.io.tell(conn, .Event(e.clone())) }
+    for e in h.sessions[i].log.events { h.io.tell(conn, .Event(harness.once.clone(e))) }
 }
 
 /// Every session but number `at`: those that run, those of its place first, the newest first; then
@@ -382,11 +382,11 @@ fn Hub.list(h: Hub, at: u64) -> Vec<harness.proto.Info> needs { Disk } {
         for n in 0..h.sessions.len() {
             let s = h.sessions[h.sessions.len() - 1 - n]
             if s.id == h.sessions[at].id || s.works_for is .Some(_) || (s.cwd == h.sessions[at].cwd) != here { continue }
-            out.push(harness.proto.Info { which: .Running(s.id), cwd: s.cwd.clone(), title: s.title.clone(), busy: s.is_busy(), viewers: h.io.viewers(s.id), ago: 0 })
+            harness.once.push(mut out, harness.proto.Info { which: .Running(s.id), cwd: harness.once.clone(s.cwd), title: harness.once.clone(s.title), busy: s.is_busy(), viewers: h.io.viewers(s.id), ago: 0 })
         }
     }
-    for f in harness.store.list(h.machine.state, h.sessions[at].cwd, [s.kept.name.clone() for s in h.sessions]) {
-        out.push(harness.proto.Info { which: .Saved(f.name.clone()), cwd: f.cwd.clone(), title: f.title.clone(), busy: false, viewers: 0, ago: f.ago })
+    for f in harness.store.list(h.machine.state, h.sessions[at].cwd, [harness.once.clone(s.kept.name) for s in h.sessions]) {
+        harness.once.push(mut out, harness.proto.Info { which: .Saved(harness.once.clone(f.name)), cwd: harness.once.clone(f.cwd), title: harness.once.clone(f.title), busy: false, viewers: 0, ago: f.ago })
     }
     out
 }

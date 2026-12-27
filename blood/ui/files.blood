@@ -117,7 +117,7 @@ pub fn Files.new(move paths: str) -> Files {
     while start < b.len() {
         let end = harness.text.at(b, start, 0)
         let len = end - start
-        let shared = std.bytes.common_prefix_len(b[was..was + was_len], b[start..end])
+        let shared = harness.text.shared(b[was..was + was_len], b[start..end])
         while folders.len() > 0 && folders[folders.len() - 1].0 > shared { let _ = folders.try_pop() }
         let (base, mask): (u64, u32) = if folders.len() > 0 { folders[folders.len() - 1] } else { (0, 0) }
         for i in base..len {
@@ -338,7 +338,7 @@ pub fn Files.search(mut f: Files, query: str, taken: Vec<str>, limit: u64) -> Ve
         }
     }
     f.hits = move hits
-    f.last = query.clone()
+    f.last = harness.once.clone(query)
     let best: Vec<Hit> = []
     let cells: Vec<Cell> = []
     let marks: Vec<u64> = []
@@ -352,7 +352,7 @@ pub fn Files.search(mut f: Files, query: str, taken: Vec<str>, limit: u64) -> Ve
     for b in best {
         let path = f.path(b.id.to_u64())
         let _ = q.score(path, f.entries[b.id.to_u64()].base.to_u64(), mut cells, mut marks)
-        out.push(Match { path: move path, marks: marks.clone() })
+        out.push(Match { path: move path, marks: harness.once.clone(marks) })
     }
     out
 }
@@ -369,7 +369,7 @@ pub fn mention(before: str) -> Option<(u64, str, bool)> {
         if !(p == ' ' || p == '\n' || p == '\t' || p == '(' || p == '[' || p == '{' || p == '\'') { continue }
         // The first open quote goes up to the cursor.
         if at + 1 < before.len() && before.byte(at + 1) == '"' && harness.text.at(before, at + 2, '"') == before.len() {
-            return .Some((at, before[at + 2..].clone(), true))
+            return .Some((at, harness.once.clone(before[at + 2..]), true))
         }
         last = .Some(at)
     }
@@ -378,7 +378,7 @@ pub fn mention(before: str) -> Option<(u64, str, bool)> {
         let c = before.byte(i)
         if c == ' ' || c == '\n' || c == '\t' || (c == '"' && i == at + 1) { return .None }
     }
-    .Some((at, before[at + 1..].clone(), false))
+    .Some((at, harness.once.clone(before[at + 1..]), false))
 }
 
 /// What a match puts into the text: a folder is left open, to go on in it.
@@ -389,7 +389,7 @@ priv fn suggestion(m: Match, quoted: bool) -> harness.edit.Suggestion {
     let bare = base
     while base > 0 && m.path.byte(base - 1) != '/' { base -= 1 }
     harness.edit.Suggestion {
-        insert: if folder { "@$quote${m.path}" } else { "@$quote${m.path}$quote " }, label: m.path[base..].clone(), detail: m.path[..base].clone(),
+        insert: if folder { "@$quote${m.path}" } else { "@$quote${m.path}$quote " }, label: harness.once.clone(m.path[base..]), detail: harness.once.clone(m.path[..base]),
         label_marks: [p - base for p in m.marks if p >= base], detail_marks: [p for p in m.marks if p < base],
         token: .Some("@${m.path[base..bare]}"),
     }
@@ -411,7 +411,7 @@ pub struct Mentions {
     priv checked: Option<u64> = .None
 }
 
-pub fn Mentions.new(cwd: str) -> Mentions { Mentions { cwd: cwd.clone() } }
+pub fn Mentions.new(cwd: str) -> Mentions { Mentions { cwd: harness.once.clone(cwd) } }
 
 /// For the mention the cursor is in, if it is in one.
 pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harness.edit.Suggestion>)> needs { harness.os.Files } {
@@ -434,7 +434,7 @@ pub fn Mentions.taken(mut m: Mentions, insert: str) {
     let path = harness.text.swap(insert.trim_end(), "\"", "")
     if !path.starts_with("@") || path.ends_with("/") { return }
     if m.taken.len() == 32 { let _ = m.taken.try_remove(0) }
-    m.taken.push(path[1..].clone())
+    m.taken.push(harness.once.clone(path[1..]))
 }
 
 /// A file, unless it is longer than `most`.
@@ -453,7 +453,7 @@ priv fn text_of(path: str) -> str needs { harness.os.Files } {
 /// Goes up to the folder that has a `.git`.
 priv fn Mentions.discover(mut m: Mentions) needs { harness.os.Files } {
     m.looked = true
-    let root = m.cwd.clone()
+    let root = harness.once.clone(m.cwd)
     let below = ""
     loop {
         let git = harness.os.path.join(root, ".git")

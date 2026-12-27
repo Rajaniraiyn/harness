@@ -144,7 +144,7 @@ struct Row { s: str = "", segs: Vec<Seg> = [] }
 priv fn Row.plain(mut r: Row, text: str, from: u64, to: u64) {
     let start = r.s.len()
     harness.text.visible(text[from..to], mut r.s)
-    r.segs.push(Seg { from, to, start, end: r.s.len(), token: false })
+    harness.once.push(mut r.segs, Seg { from, to, start, end: r.s.len(), token: false })
 }
 
 priv fn Row.of(b: harness.edit.Buf, from: u64, to: u64) -> Row {
@@ -155,7 +155,7 @@ priv fn Row.of(b: harness.edit.Buf, from: u64, to: u64) -> Row {
         if t.start > at { r.plain(b.text, at, t.start) }
         let start = r.s.len()
         harness.text.visible(t.label, mut r.s)
-        r.segs.push(Seg { from: t.start, to: t.end, start, end: r.s.len(), token: true })
+        harness.once.push(mut r.segs, Seg { from: t.start, to: t.end, start, end: r.s.len(), token: true })
         at = t.end
     }
     if at < to || r.segs.is_empty() { r.plain(b.text, at, to) }
@@ -244,16 +244,16 @@ pub struct View {
 }
 
 priv fn csi(mut out: str, n: u64, end: str) {
-    out.push("\u{1b}[")
+    harness.once.append(mut out, "\u{1b}[")
     out.push_u64(n)
-    out.push(end)
+    harness.once.append(mut out, end)
 }
 
 priv fn move_rows(mut out: str, from: u64, to: u64) {
     if to < from { csi(mut out, from - to, "A") } else if to > from { csi(mut out, to - from, "B") }
 }
 
-priv fn spaces(mut out: str, n: u64) { for _ in 0..n { out.push(" ") } }
+priv fn spaces(mut out: str, n: u64) { for _ in 0..n { harness.once.append(mut out, " ") } }
 
 /// How much of the height the input, the suggestions and what is above get.
 priv fn budget(h: u64, max: u64, items: u64, above: u64) -> (u64, u64, u64) requires h > 0 ensures { r => r.0 >= 1 && r.0 + r.1 + r.2 <= h } {
@@ -284,20 +284,20 @@ pub fn Painter.invalidate(mut p: Painter) { p.print = .None }
 pub fn Painter.done(mut p: Painter, status: Option<u8>) {
     if !p.running { return }
     p.running = false
-    p.above.push("\u{1b}]133;D")
-    if status is .Some(n) { p.above.push(";$n") }
-    p.above.push("\u{7}")
+    harness.once.append(mut p.above, "\u{1b}]133;D")
+    if status is .Some(n) { harness.once.append(mut p.above, ";$n") }
+    harness.once.append(mut p.above, "\u{7}")
 }
 
 priv fn Painter.styled(p: Painter, mut out: str, style: str, text: str) {
     let on = p.caps.color && !style.is_empty()
     if on {
-        out.push("\u{1b}[")
-        out.push(style)
-        out.push("m")
+        harness.once.append(mut out, "\u{1b}[")
+        harness.once.append(mut out, style)
+        harness.once.append(mut out, "m")
     }
-    out.push(text)
-    if on { out.push(RESET) }
+    harness.once.append(mut out, text)
+    if on { harness.once.append(mut out, RESET) }
 }
 
 /// Printed above the region with the next frame.
@@ -315,7 +315,7 @@ pub fn Painter.part(mut p: Painter, text: str, style: str) {
     p.above = move above
 }
 
-pub fn Painter.end_line(mut p: Painter) { p.above.push("\r\n") }
+pub fn Painter.end_line(mut p: Painter) { harness.once.append(mut p.above, "\r\n") }
 
 priv fn Painter.forget(mut p: Painter) {
     p.alive = false
@@ -327,14 +327,14 @@ priv fn Painter.forget(mut p: Painter) {
 pub fn Painter.leave(mut p: Painter, mut out: str) {
     if !p.alive { return }
     if !p.fresh { move_rows(mut out, p.cursor.row, p.body_end) }
-    out.push("\r\n\u{1b}[J")
-    out.push(std.mem.take(mut p.above))
+    harness.once.append(mut out, "\r\n\u{1b}[J")
+    harness.once.append(mut out, std.mem.take(mut p.above))
     p.forget()
 }
 
 pub fn Painter.clear(mut p: Painter, mut out: str) {
     p.leave(mut out)
-    out.push("\u{1b}[H\u{1b}[2J")
+    harness.once.append(mut out, "\u{1b}[H\u{1b}[2J")
 }
 
 /// Where row `i` of the text starts: behind the prompt, or as far in.
@@ -356,7 +356,7 @@ priv fn measure(b: harness.edit.Buf, prompt: str, w: u64) -> (Vec<Pos>, u64, Pos
             row = ends.len()
             pos = cursor_pos(start, r.s, r.painted(b.text, b.at), w)
         }
-        ends.push(layout(start, r.s, w))
+        harness.once.push(mut ends, layout(start, r.s, w))
         if to == b.text.len() { break }
         from = to + 1
     }
@@ -419,7 +419,7 @@ priv fn Painter.resized(mut p: Painter, d: Size) {
         let at: u64 = 0
         while at < s.len() {
             let (to, n) = harness.text.cell(s, at)
-            if n > 0 { widths.push(std.num.min(n, old)) }
+            if n > 0 { harness.once.push(mut widths, std.num.min(n, old)) }
             at = to
         }
         let rows = line_rows(widths, old)
@@ -448,12 +448,12 @@ priv fn without_escapes(s: str) -> str {
             i += 1
             continue
         }
-        out.push(s[run..i])
+        harness.once.append(mut out, s[run..i])
         let end: u8 = if i + 1 < s.len() && s.byte(i + 1) == ']' { 0x07 } else { 'm' }
         i = std.num.min(harness.text.at(s, i, end) + 1, s.len())
         run = i
     }
-    out.push(s[run..])
+    harness.once.append(mut out, s[run..])
     out
 }
 
@@ -513,35 +513,35 @@ priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, 
         }
         return
     }
-    out.push(if p.caps.sync { "\u{1b}[?2026h\u{1b}[?25l" } else { "\u{1b}[?25l" })
-    if p.alive && p.fresh { out.push("\u{1b}[K\r\n") } else if p.alive { move_rows(mut out, p.cursor.row, 0) }
+    harness.once.append(mut out, if p.caps.sync { "\u{1b}[?2026h\u{1b}[?25l" } else { "\u{1b}[?25l" })
+    if p.alive && p.fresh { harness.once.append(mut out, "\u{1b}[K\r\n") } else if p.alive { move_rows(mut out, p.cursor.row, 0) }
     p.fresh = false
-    out.push("\r\u{1b}[J")
-    out.push(std.mem.take(mut p.above))
+    harness.once.append(mut out, "\r\u{1b}[J")
+    harness.once.append(mut out, std.mem.take(mut p.above))
     let body = ""
     p.tail = tail
     if tail.rows > 0 {
-        let from = p.live[tail.from..].clone()
+        let from = harness.once.clone(p.live[tail.from..])
         p.styled(mut body, v.live.style, from)
         p.tail.end = body.len() - (if p.caps.color && !v.live.style.is_empty() { RESET.len() } else { 0 })
-        body.push("\r\n")
+        harness.once.append(mut body, "\r\n")
     }
     for i in 0..notes {
         let n = v.notes[i]
         let left = p.note(mut body, n.head, DIM, w - 1)
         let _ = p.note(mut body, n.text, if n.faint { DIM } else { "" }, left)
-        body.push("\r\n")
+        harness.once.append(mut body, "\r\n")
     }
     let last = over + p.input(e, v, ends, mut body, top, end, all, finish)
     if menu > 0 { p.menu(e, v.prompt, mut body, menu) }
-    out.push(body)
+    harness.once.append(mut out, body)
     p.body = move body
     let shown = if p.caps.sync { "\u{1b}[?25h\u{1b}[?2026l" } else { "\u{1b}[?25h" }
     if finish {
-        out.push("\r\n")
-        out.push(shown)
+        harness.once.append(mut out, "\r\n")
+        harness.once.append(mut out, shown)
         if p.caps.marks {
-            out.push("\u{1b}]133;C\u{7}")
+            harness.once.append(mut out, "\u{1b}]133;C\u{7}")
             p.running = true
         }
         p.forget()
@@ -551,7 +551,7 @@ priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, 
     }
     move_rows(mut out, last + menu, target.row)
     csi(mut out, target.col + 1, "G")
-    out.push(shown)
+    harness.once.append(mut out, shown)
     p.alive = true
     p.cursor = target
     p.body_end = last
@@ -604,12 +604,12 @@ priv fn Painter.note(p: Painter, mut out: str, s: str, style: str, room: u64) ->
 
 /// `s` where there are colors.
 @inline(never)
-priv fn Painter.ink(p: Painter, mut out: str, s: str) { if p.caps.color { out.push(s) } }
+priv fn Painter.ink(p: Painter, mut out: str, s: str) { if p.caps.color { harness.once.append(mut out, s) } }
 priv fn Painter.mark(p: Painter, mut out: str, s: str) {
     if p.caps.marks && !p.running {
-        out.push("\u{1b}]133;")
-        out.push(s)
-        out.push("\u{7}")
+        harness.once.append(mut out, "\u{1b}]133;")
+        harness.once.append(mut out, s)
+        harness.once.append(mut out, "\u{7}")
     }
 }
 
@@ -636,7 +636,7 @@ priv fn Painter.input(p: Painter, e: harness.edit.Editor, v: View, ends: Vec<Pos
         let start = start_of(v.prompt, i, w)
         let k0 = top.saturating_sub(from)
         let k1 = std.num.min(end - from, n)
-        if from > top { f.push("\r\n") }
+        if from > top { harness.once.append(mut f, "\r\n") }
         let lo: u64 = 0
         if k0 == 0 {
             let above = top > 0 && !marked
@@ -646,7 +646,7 @@ priv fn Painter.input(p: Painter, e: harness.edit.Editor, v: View, ends: Vec<Pos
         } else {
             // It is cut at the top: start in the middle, in the right column.
             let (cut, pos) = row_start(start, r.s, w, k0)
-            for _ in k0..std.num.min(pos.row, k1 - 1) { f.push("\r\n") }
+            for _ in k0..std.num.min(pos.row, k1 - 1) { harness.once.append(mut f, "\r\n") }
             if pos.row < k1 { spaces(mut f, pos.col) }
             lo = cut
         }
@@ -663,7 +663,7 @@ priv fn Painter.input(p: Painter, e: harness.edit.Editor, v: View, ends: Vec<Pos
         p.run(mut f, r, lo, hi, a0, a1)
         let last = i + 1 == ends.len()
         let exact = k1 == n && ends[i].col == 0 && ends[i].row > k0
-        if exact && !(finish && last) { f.push("\r\n") }
+        if exact && !(finish && last) { harness.once.append(mut f, "\r\n") }
         after = from + (if k1 < n { k1 - 1 } else if exact && finish && last { ends[i].row - 1 } else { ends[i].row }) - top
         from = to
     }
@@ -674,7 +674,7 @@ priv fn Painter.input(p: Painter, e: harness.edit.Editor, v: View, ends: Vec<Pos
 priv fn Painter.lead(p: Painter, mut f: str, i: u64, many: bool, hint: bool, mark: str, v: View) {
     if i == 0 {
         p.mark(mut f, if many { "A;cl=w" } else { "A;cl=line" })
-        f.push(v.prompt)
+        harness.once.append(mut f, v.prompt)
         let col = layout(Pos {}, v.prompt, p.dim.cols).col
         if hint && !v.hint.is_empty() && col > 0 {
             let cut = harness.text.col_to_offset(v.hint, p.dim.cols - 1 - col)
@@ -684,10 +684,10 @@ priv fn Painter.lead(p: Painter, mut f: str, i: u64, many: bool, hint: bool, mar
         p.mark(mut f, "A;k=s")
         // (A dot for all that is not a space.)
         let gutter = ""
-        for k in 0..v.prompt.len() { gutter.push(if v.prompt.byte(k) == ' ' { " " } else { "." }) }
-        if mark.is_empty() || gutter.is_empty() { f.push(gutter) } else {
+        for k in 0..v.prompt.len() { harness.once.append(mut gutter, if v.prompt.byte(k) == ' ' { " " } else { "." }) }
+        if mark.is_empty() || gutter.is_empty() { harness.once.append(mut f, gutter) } else {
             p.styled(mut f, DIM, mark)
-            f.push(gutter[1..])
+            harness.once.append(mut f, gutter[1..])
         }
     }
     p.mark(mut f, "B")
@@ -702,15 +702,15 @@ priv fn Painter.run(p: Painter, mut f: str, r: Row, lo: u64, hi: u64, a0: u64, a
         let (x, y) = (std.num.max(a0, from), std.num.min(a1, to))
         if g.token {
             p.ink(mut f, TOKEN)
-            f.push(r.s[from..to])
+            harness.once.append(mut f, r.s[from..to])
             p.ink(mut f, RESET)
         } else if x < y {
-            f.push(r.s[from..x])
+            harness.once.append(mut f, r.s[from..x])
             p.ink(mut f, ACTIVE)
-            f.push(r.s[x..y])
+            harness.once.append(mut f, r.s[x..y])
             p.ink(mut f, RESET)
-            f.push(r.s[y..to])
-        } else { f.push(r.s[from..to]) }
+            harness.once.append(mut f, r.s[y..to])
+        } else { harness.once.append(mut f, r.s[from..to]) }
     }
 }
 
@@ -736,20 +736,20 @@ priv fn Painter.menu(p: Painter, e: harness.edit.Editor, prompt: str, mut f: str
         let left = if last { room - more.len() } else { room }
         let style = if on { "\u{1b}[7m" } else { "" }
         let faint = if on { "\u{1b}[2;7m" } else { "\u{1b}[2m" }
-        f.push("\r\n")
+        harness.once.append(mut f, "\r\n")
         spaces(mut f, indent)
         p.ink(mut f, style)
         if left > 0 {
-            f.push(if on { "›" } else { " " })
+            harness.once.append(mut f, if on { "›" } else { " " })
             left -= 1
         }
         if left > 0 {
-            f.push(" ")
+            harness.once.append(mut f, " ")
             left -= 1
         }
         left -= p.marked(mut f, item.label, 0, item.label_marks, left, style)
         if !item.detail.is_empty() && left > 2 {
-            f.push("  ")
+            harness.once.append(mut f, "  ")
             p.ink(mut f, faint)
             left -= 2
             // What does not fit is left out at the start.
@@ -762,17 +762,17 @@ priv fn Painter.menu(p: Painter, e: harness.edit.Editor, prompt: str, mut f: str
                     cut += n
                     skip = to
                 }
-                f.push("…")
+                harness.once.append(mut f, "…")
                 left -= 1
             }
             let _ = p.marked(mut f, item.detail, skip, item.detail_marks, left, faint)
             left = 0
         }
-        if on && left > 0 { f.push(" ") }
+        if on && left > 0 { harness.once.append(mut f, " ") }
         p.ink(mut f, RESET)
         if last && !more.is_empty() {
             p.ink(mut f, "\u{1b}[2m")
-            f.push(more)
+            harness.once.append(mut f, more)
             p.ink(mut f, RESET)
         }
     }

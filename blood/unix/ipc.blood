@@ -20,7 +20,7 @@ pub fn place(version: u64, argument: str, dir: str) -> harness.os.Place needs { 
         name: if run is .Some(own) { "$own/harness/hub-$version" } else { "$dir/run/hub-$version" },
         // (Linux: this very program, even if there is another one in its place by now.)
         program: if std.os.target() is .MacOs { std.os.self_path() ?? "" } else { "/proc/self/exe" },
-        argument: argument.clone(), dir: dir.clone(),
+        argument: harness.once.clone(argument), dir: harness.once.clone(dir),
     }
 }
 
@@ -101,7 +101,7 @@ priv fn Link.flush(mut l: Link, i: u64, mut out: Vec<harness.os.Event>) needs { 
     let .Some(rest) = std.mem.take(mut l.all[i].out) else { return }
     // (Who is gone will be heard to be, after what it said before.)
     if !harness.unix.write(l.all[i].socket, mut rest) { return }
-    if rest.is_empty() { out.push(.Sent { conn: l.all[i].id }) } else { l.all[i].out = .Some(move rest) }
+    if rest.is_empty() { harness.once.push(mut out, .Sent { conn: l.all[i].id }) } else { l.all[i].out = .Some(move rest) }
 }
 
 /// Nothing more is heard of it.
@@ -114,13 +114,13 @@ pub fn Link.waits(l: Link, mut all: Vec<harness.unix.Wait>) {
     for c in l.all {
         let events = (if c.is_held { 0 } else { harness.unix.IN }) | (if c.out is .Some(_) { harness.unix.OUT } else { 0 })
         // (Who is gone is told of whatever was asked for, again and again.)
-        all.push(harness.unix.Wait { fd: if events == 0 { -1 } else { harness.unix.raw(c.socket) }, events })
+        harness.once.push(mut all, harness.unix.Wait { fd: if events == 0 { -1 } else { harness.unix.raw(c.socket) }, events })
     }
-    all.push(harness.unix.Wait { fd: if l.door is .Some(d) { harness.unix.raw(d.socket) } else { -1 } })
+    harness.once.push(mut all, harness.unix.Wait { fd: if l.door is .Some(d) { harness.unix.raw(d.socket) } else { -1 } })
 }
 
 /// Goes on with what there is: `all` as `waits` had it.
-pub fn Link.took(mut l: Link, all: [harness.unix.Wait], mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+pub fn Link.took(mut l: Link, all: [harness.unix.Wait], mut out: Vec<harness.os.Event>) needs { harness.unix.C, std.os.Libc } {
     let i = all.len() - 1
     let somebody_comes = all[i].ready != 0
     while i > 0 {
@@ -138,28 +138,30 @@ priv fn Link.hear(mut l: Link, i: u64, mut out: Vec<harness.os.Event>) needs { s
     match harness.unix.read(l.all[i].socket, mut bytes, PIECE) {
         .Some => {
             l.all[i].is_held = true
-            out.push(.Said { conn, bytes: move bytes })
+            harness.once.push(mut out, .Said { conn, bytes: move bytes })
         }
         .Later => {}
         .Over => {
-            out.push(.Gone { conn })
+            harness.once.push(mut out, .Gone { conn })
             l.end(conn)
         }
     }
 }
 
-priv fn Link.accept(mut l: Link, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+priv fn Link.accept(mut l: Link, mut out: Vec<harness.os.Event>) needs { harness.unix.C, std.os.Libc } {
     let came: Result<std.os.Fd, std.os.Errno> = match l.door { .Some(d) => try std.os.unix_accept(d.socket), .None => return }
-    // (It may be gone again already.)
+    // (It may be gone again already. Or there is no number left for it: it goes on waiting, and is not
+    // to be asked after without a pause.)
+    if came is .Err(_) { pause() }
     if move came is .Ok(socket) {
         let _ = try std.os.set_nonblocking(socket)
         // The loop hears of it before it can decide to leave: now that one is in. (One byte has room
         // in any new socket.)
         let hello = std.bytes.Bytes.new()
-        hello.push_str("!")
+        hello.push_bytes("!")
         let _ = harness.unix.write(socket, mut hello)
         l.add(move socket)
-        out.push(.Joined { conn: l.last })
+        harness.once.push(mut out, .Joined { conn: l.last })
     }
 }
 
@@ -218,7 +220,7 @@ priv fn make(place: harness.os.Place) -> bool needs { Calls } fails { harness.os
     let _ = std.os.Libc.unlink(place.name) ?? 0
     let socket = std.os.unix_listen(place.name, 128) catch { std.os.Errno { code } => fail .Refused(code.to_u32()) }
     defer std.os.close_quiet(move socket)
-    let program = place.program.clone()
+    let program = harness.once.clone(place.program)
     if std.os.target() is .MacOs {
         // A process is called what its file is.
         let second = "${place.dir}/$NAME"
@@ -226,7 +228,7 @@ priv fn make(place: harness.os.Place) -> bool needs { Calls } fails { harness.os
         if (try std.os.link(place.program, second)) is .Ok(_) { program = move second }
     }
     let env: Vec<str> = std.sys.inherited_env()
-    let _ = harness.unix.start(program, [NAME.clone(), place.argument.clone()], env, "/", [harness.unix.raw(socket), harness.unix.raw(lock), -1]) catch {
+    let _ = harness.unix.start(program, [harness.once.clone(NAME), harness.once.clone(place.argument)], env, "/", [harness.unix.raw(socket), harness.unix.raw(lock), -1]) catch {
         harness.unix.Refused { code } => fail .Refused(code.to_u32())
     }
     true
@@ -240,5 +242,5 @@ priv fn inherited(place: harness.os.Place) -> Door needs { Calls } fails { harne
     let .Some(lock) = harness.unix.take_over(1) else { fail .NoHub }
     let _ = try std.os.set_nonblocking(socket)
     harness.unix.call_ourselves(c"agent-hub")
-    Door { socket: move socket, lock: move lock, name: place.name.clone() }
+    Door { socket: move socket, lock: move lock, name: harness.once.clone(place.name) }
 }

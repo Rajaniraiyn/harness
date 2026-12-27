@@ -81,11 +81,11 @@ pub fn Console.took(mut c: Console, mut out: Vec<harness.os.Event>) needs { std.
     // (It is not ours to close.)
     let _ = std.os.into_raw(move input)
     match got {
-        .Some => out.push(.Typed { bytes: move bytes })
+        .Some => harness.once.push(mut out, .Typed { bytes: move bytes })
         .Later => {}
         .Over => {
             c.is_over = true
-            out.push(.Closed)
+            harness.once.push(mut out, .Closed)
         }
     }
 }
@@ -93,10 +93,10 @@ pub fn Console.took(mut c: Console, mut out: Vec<harness.os.Event>) needs { std.
 /// The terminal has another size, or is ours again after somebody else stopped us.
 pub fn Console.changed(mut c: Console, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
     if !c.is_terminal { return }
-    if std.os.term_exit_take_resumed() != 0 { out.push(.Resumed) }
+    if std.os.term_exit_take_resumed() != 0 { harness.once.push(mut out, .Resumed) }
     let is = size_now()
     if is != c.size {
         c.size = is
-        out.push(.Resized { cols: is.0, rows: is.1 })
+        harness.once.push(mut out, .Resized { cols: is.0, rows: is.1 })
     }
 }

@@ -52,7 +52,7 @@ pub fn Output.save(mut o: Output, path: str) needs { harness.os.Files } {
     try {
         harness.os.Files.append(path, 0, o.head)?
         harness.os.Files.append(path, o.head.len(), o.tail)?
-        o.file = path.clone()
+        o.file = harness.once.clone(path)
     } catch { harness.os.Trouble { .. } => {} }
 }
 
@@ -73,11 +73,11 @@ pub fn Output.answer(mut o: Output, note: str, is_error: bool) -> harness.llm.An
     o.cut_to_end()
     o.told = o.len()
     let text = harness.text.of(o.head)
-    if o.cut > 0 { text.push("\n[… ${o.cut} bytes left out${if o.file.is_empty() { "" } else { "; all of it is in ${o.file}" }} …]\n") }
-    text.push(harness.text.of(o.tail))
+    if o.cut > 0 { harness.once.append(mut text, "\n[… ${o.cut} bytes left out${if o.file.is_empty() { "" } else { "; all of it is in ${o.file}" }} …]\n") }
+    harness.once.append(mut text, harness.text.of(o.tail))
     if !note.is_empty() {
-        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
-        text.push("[$note]")
+        if !text.is_empty() && !text.ends_with("\n") { harness.once.append(mut text, "\n") }
+        harness.once.append(mut text, "[$note]")
     } else if text.trim().is_empty() {
         text = "(no output)"
     }

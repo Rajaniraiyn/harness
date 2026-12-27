@@ -8,8 +8,8 @@ const VARS: [str; 5] = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat",
 /// Its environment: ours, and of `env` what is not the same variable. `any_case`: `Path` is `PATH`.
 pub fn variables(env: Vec<str>, any_case: bool) -> Vec<str> {
     let all: Vec<str> = []
-    for v in VARS { all.push(v.clone()) }
-    for v in env { if !VARS.any({ ours => is_same_name(ours, v, any_case) }) { all.push(v.clone()) } }
+    for v in VARS { harness.once.push(mut all, harness.once.clone(v)) }
+    for v in env { if !VARS.any({ ours => is_same_name(ours, v, any_case) }) { harness.once.push(mut all, harness.once.clone(v)) } }
     all
 }
 
@@ -23,8 +23,8 @@ priv fn is_same_name(a: str, b: str, any_case: bool) -> bool {
 pub fn did_not_start(id: u64, why: str, mut out: Vec<harness.os.Event>) {
     let text = std.bytes.Bytes.new()
     text.push_str("could not run it: $why")
-    out.push(.Printed { id, bytes: move text })
-    out.push(.Exited { id, code: -1 })
+    harness.once.push(mut out, .Printed { id, bytes: move text })
+    harness.once.push(mut out, .Exited { id, code: -1 })
 }
 
 /// Its output.

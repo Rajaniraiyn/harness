@@ -12,7 +12,7 @@ const NAME: str = "agent-hub.exe"
 pub fn place(version: u64, argument: str, dir: str) -> harness.os.Place needs { harness.windows.Kernel } {
     harness.os.Place {
         name: "\\\\.\\pipe\\harness-$version-${harness.windows.user().name}",
-        program: harness.windows.this_program(), argument: argument.clone(), dir: dir.clone(),
+        program: harness.windows.this_program(), argument: harness.once.clone(argument), dir: harness.once.clone(dir),
     }
 }
 
@@ -91,10 +91,10 @@ priv fn Link.find(l: Link, conn: u64) -> Option<u64> { l.all.find_index { c => c
 pub fn Link.send(mut l: Link, conn: u64, move bytes: std.bytes.Bytes, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
     let .Some(i) = l.find(conn) else { return }
     assert l.all[i].out is .None
-    if bytes.is_empty() { return out.push(.Sent { conn }) }
+    if bytes.is_empty() { return harness.once.push(mut out, .Sent { conn }) }
     let went = l.all[i].pipe.write(bytes)
     match went {
-        .Done => out.push(.Sent { conn })
+        .Done => harness.once.push(mut out, .Sent { conn })
         .Pending => { l.all[i].out = .Some(move bytes) }
         // (That will be heard too, after what it said before.)
         .Broken => {}
@@ -118,7 +118,7 @@ pub fn Link.took(mut l: Link, port: harness.windows.Port, packet: harness.window
     let .Some(i) = l.find(harness.windows.nth(packet.key)) else { return harness.windows.forget(packet) }
     if l.all[i].pipe.ended(packet) {
         l.all[i].out = .None
-        if packet.ok { out.push(.Sent { conn: l.all[i].id }) }
+        if packet.ok { harness.once.push(mut out, .Sent { conn: l.all[i].id }) }
         return
     }
     l.hears(port, i, packet.ok, mut out)
@@ -140,19 +140,19 @@ priv fn Link.hears(mut l: Link, port: harness.windows.Port, i: u64, ok: bool, mu
         if !ok { return l.end(conn) }
         // The loop hears of it before it can decide to leave: now that one is in. (One byte has
         // room in any new pipe.)
-        out.push(.Joined { conn })
+        harness.once.push(mut out, .Joined { conn })
         let _ = l.all[i].pipe.write(b"!")
         return l.wait(port, i, mut out)
     }
     if !ok {
-        out.push(.Gone { conn })
+        harness.once.push(mut out, .Gone { conn })
         return l.end(conn)
     }
     let bytes = l.all[i].pipe.read()
     // (Who writes nothing is heard too.)
     if bytes.is_empty() { return l.wait(port, i, mut out) }
     l.all[i].state = .Held
-    out.push(.Said { conn, bytes: move bytes })
+    harness.once.push(mut out, .Said { conn, bytes: move bytes })
 }
 
 priv fn Link.listen(mut l: Link, port: harness.windows.Port, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
@@ -202,10 +202,10 @@ priv fn make(place: harness.os.Place, name: [u16], user: harness.windows.User) -
     // (Its hub has it too.)
     defer door.close()
     let second = "${place.dir}\\$NAME"
-    let program = if harness.windows.link(harness.windows.wide(second), harness.windows.wide(place.program)) { move second } else { place.program.clone() }
+    let program = if harness.windows.link(harness.windows.wide(second), harness.windows.wide(place.program)) { move second } else { harness.once.clone(place.program) }
     // The top of the disk: no directory is kept from being removed.
     let line = harness.windows.wide("\"$program\" ${place.argument}")
-    harness.windows.start_alone(harness.windows.wide(program), line, harness.windows.wide(program[..3].clone()), door) catch {
+    harness.windows.start_alone(harness.windows.wide(program), line, harness.windows.wide(harness.once.clone(program[..3])), door) catch {
         harness.windows.Refused { code } => fail .Refused(code)
     }
     true

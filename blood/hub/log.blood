@@ -36,7 +36,7 @@ pub fn Log.push(mut l: Log, move e: harness.proto.Event) {
         }
     }
     l.size += size(new)
-    l.events.push(move new)
+    harness.once.push(mut l.events, move new)
     if l.size > MAX { l.trim(MAX / 4 * 3) }
 }
 
@@ -44,9 +44,9 @@ pub fn Log.push(mut l: Log, move e: harness.proto.Event) {
 priv fn Log.join(mut l: Log, move more: harness.proto.Event) {
     l.size += size(more) - ENTRY
     match (l.events.try_pop(), move more) {
-        (.Some(.Text(t)), .Text(m)) => l.events.push(.Text(harness.text.with(move t, m)))
-        (.Some(.Thinking(t)), .Thinking(m)) => l.events.push(.Thinking(harness.text.with(move t, m)))
-        (.Some(.Output { nth, text }), .Output { text: m, .. }) => l.events.push(.Output { nth, text: harness.text.with(move text, m) })
+        (.Some(.Text(t)), .Text(m)) => harness.once.push(mut l.events, .Text(harness.text.with(move t, m)))
+        (.Some(.Thinking(t)), .Thinking(m)) => harness.once.push(mut l.events, .Thinking(harness.text.with(move t, m)))
+        (.Some(.Output { nth, text }), .Output { text: m, .. }) => harness.once.push(mut l.events, .Output { nth, text: harness.text.with(move text, m) })
         _ => {}
     }
 }
@@ -70,7 +70,7 @@ priv fn Log.trim(mut l: Log, max: u64) {
     } }
     let i: u64 = 0
     for e in std.mem.take(mut l.events) {
-        if i == from || i > from + skip { keep.push(e.clone()) }
+        if i == from || i > from + skip { harness.once.push(mut keep, harness.once.clone(e)) }
         i += 1
     }
     l.events = move keep

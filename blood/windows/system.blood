@@ -49,7 +49,7 @@ priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.window
         .Send { conn, bytes } => s.link.send(conn, move bytes, mut s.out)
         .Close(conn) => s.link.end(conn)
         .Heard(conn) => s.link.seen(s.port, conn, mut s.out)
-        .Show(text) => if s.console is .Some(c) && !c.write(text) { s.out.push(.Unwanted) }
+        .Show(text) => if s.console is .Some(c) && !c.write(text) { harness.once.push(mut s.out, .Unwanted) }
         .Suspend => {}
     }
 }

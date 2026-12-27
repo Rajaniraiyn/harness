@@ -32,8 +32,8 @@ priv fn Call.output(mut c: Call, text: str) {
     while at < text.len() {
         let end = harness.text.at(text, at, '\n')
         let line = if end > at && text.byte(end - 1) == '\r' { text[at..end - 1] } else { text[at..end] }
-        if c.tail.is_empty() && !line.is_empty() { c.tail.push("  ") }
-        c.tail.push(line[..line.floor_char_boundary(std.num.min(line.len(), MAX_OUTPUT_LINE.saturating_sub(c.tail.len())))])
+        if c.tail.is_empty() && !line.is_empty() { harness.once.append(mut c.tail, "  ") }
+        harness.once.append(mut c.tail, line[..line.floor_char_boundary(std.num.min(line.len(), MAX_OUTPUT_LINE.saturating_sub(c.tail.len())))])
         if end < text.len() { c.end_line() }
         at = end + 1
     }
@@ -42,20 +42,20 @@ priv fn Call.output(mut c: Call, text: str) {
 priv fn Call.end_line(mut c: Call) {
     let line = std.mem.take(mut c.tail)
     c.seen += 1
-    if c.seen <= HEAD { c.lines.push(move line) } else {
+    if c.seen <= HEAD { harness.once.push(mut c.lines, move line) } else {
         if c.last.len() > TAIL { let _ = c.last.try_remove(0) }
-        c.last.push(move line)
+        harness.once.push(mut c.last, move line)
     }
 }
 
 priv fn Call.end(mut c: Call, error: str) {
     if !c.tail.is_empty() { c.end_line() }
-    if c.seen == 0 && !error.is_empty() { c.lines.push("  $error") }
+    if c.seen == 0 && !error.is_empty() { harness.once.push(mut c.lines, "  $error") }
     if c.seen > HEAD + TAIL + 1 {
         let _ = c.last.try_remove(0)
-        c.lines.push("  … ${c.seen - HEAD - TAIL} more lines")
+        harness.once.push(mut c.lines, "  … ${c.seen - HEAD - TAIL} more lines")
     }
-    for line in std.mem.take(mut c.last) { c.lines.push(line.clone()) }
+    for line in std.mem.take(mut c.last) { harness.once.push(mut c.lines, harness.once.clone(line)) }
     c.done = true
 }
 
@@ -78,15 +78,15 @@ priv fn Transcript.style(t: Transcript) -> str { if t.kind is .Thinking { DIM } 
 
 /// The line that is still being written.
 pub fn Transcript.live(t: Transcript) -> harness.paint.Span {
-    if t.calls.is_empty() { return harness.paint.Span { text: t.tail.clone(), style: t.style() } }
+    if t.calls.is_empty() { return harness.paint.Span { text: harness.once.clone(t.tail), style: t.style() } }
     let c = t.calls[0]
-    harness.paint.Span { text: if !c.tail.is_empty() { c.tail.clone() } else if c.last.is_empty() { "" } else { c.last[c.last.len() - 1].clone() }, style: DIM }
+    harness.paint.Span { text: if !c.tail.is_empty() { harness.once.clone(c.tail) } else if c.last.is_empty() { "" } else { c.last[c.last.len() - 1].clone() }, style: DIM }
 }
 
 /// What the turn is doing.
 pub fn Transcript.doing(t: Transcript) -> str {
     match t.calls.len() {
-        0 => if t.status.is_empty() { "waiting" } else { t.status.clone() },
+        0 => if t.status.is_empty() { "waiting" } else { harness.once.clone(t.status) },
         1 => "running",
         n => "running $n commands",
     }
@@ -108,7 +108,7 @@ pub fn Transcript.event(mut t: Transcript, e: harness.proto.Event, mut p: harnes
         },
         .Started { nth, title } => {
             t.end_prose(mut p)
-            t.calls.push(Call { nth, title: title.clone() })
+            harness.once.push(mut t.calls, Call { nth, title: harness.once.clone(title) })
             t.show_calls(mut p)
         },
         .Output { nth, text } => {
@@ -170,14 +170,14 @@ priv fn Transcript.prose(mut t: Transcript, kind: Kind, all: str, mut p: harness
     }
     while from < all.len() {
         let end = harness.text.at(all, from, '\n')
-        t.tail.push(all[from..end])
+        harness.once.append(mut t.tail, all[from..end])
         while t.tail.len() > MAX_LINE {
             let cut = t.tail.floor_char_boundary(MAX_LINE)
             let room = cut
             while cut > 0 && t.tail.byte(cut - 1) != ' ' { cut -= 1 }
             if cut == 0 { cut = room }
             p.say(t.tail[..cut], t.style())
-            t.tail = t.tail[cut..].clone()
+            t.tail = harness.once.clone(t.tail[cut..])
         }
         if end < all.len() {
             p.say(t.tail.strip_suffix("\r") ?? t.tail, t.style())

@@ -19,17 +19,17 @@ pub fn Server.work(mut s: Server, now: u64, mut todo: Vec<harness.os.Do>) needs 
         if c.sending { continue }
         if !c.out.is_empty() {
             c.sending = true
-            todo.push(.Send { conn: c.id, bytes: cut(mut c.out) })
-        } else if c.closing { over.push(c.id) }
+            harness.once.push(mut todo, .Send { conn: c.id, bytes: cut(mut c.out) })
+        } else if c.closing { harness.once.push(mut over, c.id) }
     }
     for conn in over {
-        todo.push(.Close(conn))
+        harness.once.push(mut todo, .Close(conn))
         s.hub.gone(conn, now)
     }
     todo.append_move(std.mem.take(mut s.hub.io.todo))
     s.held.retain { id =>
         let wait = s.hub.is_behind(id)
-        if !wait { todo.push(.Seen(id)) }
+        if !wait { harness.once.push(mut todo, .Seen(id)) }
         wait
     }
 }
@@ -49,18 +49,18 @@ pub fn Server.heard(mut s: Server, move event: harness.os.Event, now: u64) -> Op
     match move event {
         .Piece { id, bytes } => {
             s.hub.piece(id, bytes, now)
-            s.held.push(id)
+            harness.once.push(mut s.held, id)
         }
         .Ended { id, error } => s.hub.ended(id, move error, now),
         .Printed { id, bytes } => {
             s.hub.output(id, bytes, now)
-            s.held.push(id)
+            harness.once.push(mut s.held, id)
         }
         .Exited { id, code } => s.hub.finished(id, code, now),
         .Joined { conn } => s.hub.connect(conn, now),
         .Said { conn, bytes } => {
             s.hub.receive(conn, bytes, now)
-            s.hub.io.todo.push(.Heard(conn))
+            harness.once.push(mut s.hub.io.todo, .Heard(conn))
         }
         .Sent { conn } => for c in mut s.hub.io.conns { if c.id == conn { c.sending = false } },
         .Gone { conn } => s.hub.gone(conn, now),
@@ -75,10 +75,10 @@ pub fn Server.tick(mut s: Server, now: u64) needs { harness.hub.Disk } { if now 
 priv fn cross(move todo: Vec<harness.os.Do>, mut told: Vec<harness.os.Event>, mut rest: Vec<harness.os.Do>) {
     for d in move todo {
         match move d {
-            .Send { conn, bytes } => told.push(.Said { conn, bytes: move bytes }),
-            .Heard(conn) => told.push(.Sent { conn }),
-            .Close(conn) => told.push(.Gone { conn }),
-            other => rest.push(move other),
+            .Send { conn, bytes } => harness.once.push(mut told, .Said { conn, bytes: move bytes }),
+            .Heard(conn) => harness.once.push(mut told, .Sent { conn }),
+            .Close(conn) => harness.once.push(mut told, .Gone { conn }),
+            other => harness.once.push(mut rest, move other),
         }
     }
 }
@@ -95,7 +95,7 @@ pub fn Server.near(mut s: Server, move todo: Vec<harness.os.Do>, until: u64, tur
         s.work(std.sys.Clock.now(), mut all)
         cross(move all, mut told, mut rest)
         let first = if told.is_empty() { std.num.min(until, s.hub.deadline()) } else { 0 }
-        for e in move turn(std.mem.take(mut rest), first) { if s.heard(move e, std.sys.Clock.now()) is .Some(other) { told.push(move other) } }
+        for e in move turn(std.mem.take(mut rest), first) { if s.heard(move e, std.sys.Clock.now()) is .Some(other) { harness.once.push(mut told, move other) } }
         let now = std.sys.Clock.now()
         s.tick(now)
         if now >= until || !told.is_empty() { return told }

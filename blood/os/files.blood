@@ -60,7 +60,7 @@ pub layer Files.Std: Files needs { std.sys.Fs } {
     fn list(dir: str) -> Vec<Entry> fails { Trouble } {
         let out: Vec<Entry> = []
         let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => fail trouble(kind) }
-        for d in names { if (try std.sys.Fs.stat("$dir/${d.name}")) is .Ok(s) { out.push(entry(d.name, s)) } }
+        for d in names { if (try std.sys.Fs.stat("$dir/${d.name}")) is .Ok(s) { harness.once.push(mut out, entry(d.name, s)) } }
         out
     }
     fn read(path: str, at: u64, most: u64, mut into: std.bytes.Bytes) fails { Trouble } {
@@ -95,7 +95,7 @@ pub layer Files.Std: Files needs { std.sys.Fs } {
 }
 
 priv fn entry(name: str, s: std.sys.Stat) -> Entry {
-    Entry { name: name.clone(), is_dir: s.kind is .Dir, len: s.len, changed: std.num.max(s.modified.ns, 0).to_u64() }
+    Entry { name: harness.once.clone(name), is_dir: s.kind is .Dir, len: s.len, changed: std.num.max(s.modified.ns, 0).to_u64() }
 }
 
 priv fn trouble(kind: std.sys.IoKind) -> Trouble {

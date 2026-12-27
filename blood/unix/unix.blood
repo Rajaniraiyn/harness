@@ -118,7 +118,7 @@ pub fn socket_path(fd: std.os.Fd) -> str needs { C } {
 
 /// Makes what is not there of this path.
 pub fn make_folders(path: str, mode: u32) needs { std.os.Libc } {
-    for i in 1..path.len() { if path.byte(i) == '/' { let _ = try std.os.mkdir(path[..i].clone(), mode) } }
+    for i in 1..path.len() { if path.byte(i) == '/' { let _ = try std.os.mkdir(harness.once.clone(path[..i]), mode) } }
     let _ = try std.os.mkdir(path, mode)
 }
 
@@ -273,7 +273,7 @@ pub fn machine() -> harness.os.Machine needs { C, std.os.Libc, std.sys.Env } {
 /// What the program was started with, without its name.
 pub fn words() -> Vec<str> needs { std.sys.Env } {
     let all: Vec<str> = []
-    while std.sys.Env.arg(all.len()) is .Some(word) { all.push(word) }
+    while std.sys.Env.arg(all.len()) is .Some(word) { harness.once.push(mut all, word) }
     all
 }
 
@@ -293,7 +293,7 @@ pub fn cwd() -> str needs { C } {
 pub fn real(path: str) -> str needs { C } {
     let b: [u8; 4096] = [0; 4096]
     let at = provide { std.mem.Arena } { C.realpath(std.ffi.CStr.from_str(path) ?? c"", mut b) }
-    if at == 0 { path.clone() } else { text(b) }
+    if at == 0 { harness.once.clone(path) } else { text(b) }
 }
 
 /// Up to the 0.

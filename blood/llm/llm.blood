@@ -31,7 +31,7 @@ const MINUTE: u64 = 60_000
 /// The server of those who made the API, which knows more than the others, and refuses more.
 pub fn home(api: Api) -> Provider {
     let v = harness.vendors.ALL[if api is .Anthropic { 0u64 } else { 1u64 }]
-    Provider { api, name: v.name.clone(), base: v.base.clone(), keeps: v.keeps, gzip: v.gzip, has_socket: v.has_socket }
+    Provider { api, name: harness.once.clone(v.name), base: harness.once.clone(v.base), keeps: v.keeps, gzip: v.gzip, has_socket: v.has_socket }
 }
 
 /// `https://` is implied, a `/` at the end dropped.
@@ -40,7 +40,7 @@ pub fn Provider.new(api: Api, name: str, base: str, key: str) -> Provider {
     while url.ends_with("/") { url = url[..url.len() - 1].clone() }
     if !harness.text.has(url, "://") { url = "https://$url" }
     let own = home(api);
-    if url == own.base { .{ name: name.clone(), key: key.clone(), ..own } } else { Provider { api, name: name.clone(), base: url, key: key.clone() } }
+    if url == own.base { .{ name: harness.once.clone(name), key: harness.once.clone(key), ..own } } else { Provider { api, name: harness.once.clone(name), base: url, key: harness.once.clone(key) } }
 }
 
 pub fn Provider.is_first_party(p: Provider) -> bool { p.base == home(p.api).base }
@@ -126,7 +126,7 @@ pub enum Stop { Unfinished, End, Tools, Length, Refused(str), Other(str) }
 
 // (Later on it only matters whether it was all.)
 impl harness.json.Write for Stop { fn write(s: Stop, mut w: std.bytes.Bytes) { harness.json.put_text(mut w, if s is .Unfinished { "unfinished" } else { "" }) } }
-impl harness.json.Read for Stop { fn read(at: Option<harness.json.Value>) -> Stop { if at is .Some(_) { .Unfinished } else { .End } } }
+impl harness.json.Read for Stop { fn read(v: harness.json.Value) -> Stop { if v.is_there() { .Unfinished } else { .End } } }
 
 /// Tokens. `cached` and `written` are part of `input`.
 @derive(Copy, Eq, Show, harness.json.Read, harness.json.Write)
@@ -192,7 +192,7 @@ pub fn Reply.settle(mut r: Reply) {
 /// What it says.
 pub fn Reply.text(r: Reply) -> str {
     let out = ""
-    for b in r.blocks { if b.kind is .Text { out.push(b.text) } }
+    for b in r.blocks { if b.kind is .Text { harness.once.append(mut out, b.text) } }
     out
 }
 
@@ -335,7 +335,7 @@ pub fn size(parts: [str]) -> u64 {
 
 priv fn Provider.headers(to: Provider) -> Vec<str> {
     let out = if to.api is .Anthropic { anthropic_headers(to) } else { Vec<str>.new() }
-    if to.key.len() > 0 { out.push(if to.api is .OpenAi || to.bearer { "authorization: Bearer ${to.key}" } else { "x-api-key: ${to.key}" }) }
+    if to.key.len() > 0 { harness.once.push(mut out, if to.api is .OpenAi || to.bearer { "authorization: Bearer ${to.key}" } else { "x-api-key: ${to.key}" }) }
     out
 }
 
@@ -378,10 +378,10 @@ pub fn page(body: [u8]) -> (Vec<Model>, str) fails { Error } {
     let out: Vec<Model> = []
     for m in p.data {
         if m.id.is_empty() { continue }
-        out.push(Model { id: m.id.clone(), name: m.display_name.clone(), max_output: m.max_tokens, window: std.num.max(m.max_input_tokens, std.num.max(m.context_length, m.max_model_len)) })
+        harness.once.push(mut out, Model { id: harness.once.clone(m.id), name: harness.once.clone(m.display_name), max_output: m.max_tokens, window: std.num.max(m.max_input_tokens, std.num.max(m.context_length, m.max_model_len)) })
     }
     // An empty page has nothing after it, whatever it claims.
-    let next = if p.has_more && !out.is_empty() { p.last_id.clone() } else { "" }
+    let next = if p.has_more && !out.is_empty() { harness.once.clone(p.last_id) } else { "" }
     (move out, move next)
 }
 
@@ -392,12 +392,12 @@ pub fn warmed(to: Provider, body: [u8]) -> Usage fails { Error } {
         match to.api {
             .Anthropic => {
                 let m: ClaudeMessage = harness.json.read(body)?
-                d.reply.model = m.model.clone()
+                d.reply.model = harness.once.clone(m.model)
                 d.anthropic_usage(m.usage)
             }
             .OpenAi => {
                 let m: GptResponse = harness.json.read(body)?
-                d.reply.model = m.model.clone()
+                d.reply.model = harness.once.clone(m.model)
                 d.openai_usage(m.usage)
             }
         }
@@ -423,7 +423,7 @@ pub fn Provider.reading(p: Provider, model: str, tokens: u64) -> u64 {
 
 /// The id a call goes by: its server's own; for another server, which has its own idea of an id,
 /// its place in the log.
-fn call_id(b: Block, known: bool, at: u64, nth: u64) -> str { if known && b.id.len() > 0 { b.id.clone() } else { "call_${at}_$nth" } }
+fn call_id(b: Block, known: bool, at: u64, nth: u64) -> str { if known && b.id.len() > 0 { harness.once.clone(b.id) } else { "call_${at}_$nth" } }
 
 /// That of the call that answer `nth` of the message at `at` is for.
 fn answered_id(log: [Message], at: u64, nth: u64, to: Provider) -> str {
@@ -437,9 +437,9 @@ fn answered_id(log: [Message], at: u64, nth: u64, to: Provider) -> str {
 /// sees what it wrote.
 fn input(text: str) -> str {
     if text.is_empty() { return "{}" }
-    if harness.json.is_object(text) { return text.clone() }
+    if harness.json.is_object(text) { return harness.once.clone(text) }
     let w = std.bytes.Bytes.new()
-    w.push_str("{\"INVALID_JSON\":")
+    w.push_bytes("{\"INVALID_JSON\":")
     harness.json.put_text(mut w, text)
     w.push_byte('}')
     harness.text.of(w)
@@ -463,7 +463,7 @@ pub struct Draft {
 }
 
 pub fn Draft.new(p: Provider) -> Draft {
-    Draft { reply: Reply { api: p.api, base: p.base.clone() }, sse: harness.sse.Sse.new() }
+    Draft { reply: Reply { api: p.api, base: harness.once.clone(p.base) }, sse: harness.sse.Sse.new() }
 }
 
 /// Bytes of the body, cut anywhere. What follows the end of the reply is not read.
@@ -502,20 +502,20 @@ fn Draft.slot(d: Draft, number: u64) -> u64 fails { Error } {
 }
 
 fn Draft.begin(mut d: Draft, number: u64, move b: Block, mut show: Vec<Delta>) {
-    if !(b.kind is .Raw) && !(b.kind is .Text && b.text.is_empty()) { show.push(Delta { kind: b.kind, text: if b.kind is .Call { b.name.clone() } else { b.text.clone() } }) }
-    d.numbers.push(number)
-    d.reply.blocks.push(move b)
+    if !(b.kind is .Raw) && !(b.kind is .Text && b.text.is_empty()) { harness.once.push(mut show, Delta { kind: b.kind, text: if b.kind is .Call { harness.once.clone(b.name) } else { harness.once.clone(b.text) } }) }
+    harness.once.push(mut d.numbers, number)
+    harness.once.push(mut d.reply.blocks, move b)
 }
 
 fn Draft.grow(mut d: Draft, number: u64, more: str, mut show: Vec<Delta>) fails { Error } {
     let i = d.slot(number)?
     let kind = d.reply.blocks[i].kind
     if kind is .Raw { return }
-    d.reply.blocks[i].text.push(more)
+    harness.once.append(mut d.reply.blocks[i].text, more)
     if kind is .Call { return }
     // (Pieces of the same thing are shown as one.)
     let n = show.len()
-    if n > 0 && show[n - 1].kind == kind { show[n - 1].text.push(more) } else { show.push(Delta { kind, text: more.clone() }) }
+    if n > 0 && show[n - 1].kind == kind { harness.once.append(mut show[n - 1].text, more) } else { harness.once.push(mut show, Delta { kind, text: harness.once.clone(more) }) }
 }
 
 /// What an error document says: `error.message`, a plain `error`, or `message`.
@@ -527,8 +527,8 @@ priv fn said(body: [u8]) -> str {
     let e = doc.error.text
     if e.starts_with("{") {
         let inner: Refusal = harness.json.read(e) ?? return ""
-        inner.message.clone()
-    } else if e.starts_with("\"") { harness.json.read(e) ?? "" } else { doc.message.clone() }
+        harness.once.clone(inner.message)
+    } else if e.starts_with("\"") { harness.json.read(e) ?? "" } else { harness.once.clone(doc.message) }
 }
 
 /// How servers say that a prompt is longer than the model can read: there is no common code for it.
@@ -547,7 +547,7 @@ pub fn refusal(status: u64, body: [u8], wait_ms: u64) -> Error {
         // A page of HTML helps nobody; a line does.
         let line = all.trim()
         let end = harness.text.at(line, 0, '\n')
-        if end <= 300 && !line.starts_with("<") { why = line[..end].clone() }
+        if end <= 300 && !line.starts_with("<") { why = harness.once.clone(line[..end]) }
     }
     // Waiting does not fill an account.
     let is_empty = ["insufficient_quota", "credit_balance", "spend_limit", "usage_limit"].any { w => harness.text.has(all, w) }

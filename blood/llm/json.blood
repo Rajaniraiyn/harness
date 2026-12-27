@@ -13,8 +13,8 @@ const DEEPEST: u64 = 128
 
 // ── one value ───────────────────────────────────────────────────────────────
 
-/// The bytes of one value, without the space around it. What is asked of it and not there, or of
-/// another kind, is `.None`; also where the bytes are damaged, if nobody checked them.
+/// The bytes of one value, without the space around it. None: there is nothing. That is also what is
+/// asked of it and is of another kind, or damaged, if nobody checked the bytes.
 @derive(Copy)
 pub struct Value { priv src: [u8] }
 
@@ -29,12 +29,14 @@ pub fn Value.of(text: [u8]) -> Value fails { Bad } {
 /// What was checked before, or need not be.
 pub fn Value.known(text: [u8]) -> Value { Value { src: text } }
 
+pub fn Value.is_there(v: Value) -> bool { !v.src.is_empty() }
+
 /// What kind it is, by its first byte.
 pub fn Value.starts(v: Value, c: u8) -> bool { !v.src.is_empty() && v.src[0] == c }
 
 /// Without the escapes; one that means no character is U+FFFD.
-priv fn Value.text(v: Value) -> Option<str> {
-    if !v.starts('"') || v.src.len() < 2 { return .None }
+priv fn Value.text(v: Value) -> str {
+    if !v.starts('"') || v.src.len() < 2 { return "" }
     let b = v.src[1..v.src.len() - 1]
     let out = std.bytes.Bytes.with_capacity(b.len())
     let i = 0u64
@@ -49,7 +51,7 @@ priv fn Value.text(v: Value) -> Option<str> {
             out.push_byte(match c { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, _ => c })
             continue
         }
-        let u = hex(b, i) ?? return .None
+        let u = hex(b, i) ?? return ""
         i += 4
         // (Two of them are one character beyond U+FFFF.)
         if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len() && b[i] == '\\' && b[i + 1] == 'u' && hex(b, i + 2) is .Some(low) && low >= 0xDC00 && low < 0xE000 {
@@ -58,7 +60,7 @@ priv fn Value.text(v: Value) -> Option<str> {
         }
         let _ = out.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
     }
-    .Some(harness.text.of(out))
+    harness.text.of(out)
 }
 
 /// Four digits.
@@ -179,8 +181,7 @@ priv fn digits(b: [u8], at: u64) -> u64 fails { Bad } {
 
 @deriver(harness.json.derive_read, attrs: harness.json.Attrs, uses: [harness.json.member, harness.json.kind, harness.json.text])
 pub trait Read {
-    /// `.None`: there is nothing.
-    fn read(at: Option<Value>) -> Self from {}
+    fn read(v: Value) -> Self from {}
 }
 
 pub struct Attrs {
@@ -194,12 +195,11 @@ pub struct Attrs {
 pub struct Raw { pub text: str }
 
 impl Read for str {
-        fn read(at: Option<Value>) -> str { if at is .Some(v) { v.text() ?? "" } else { "" } }
+    fn read(v: Value) -> str { v.text() }
 }
 impl Read for u64 {
     /// (0, if it has a fraction, a sign, or is too large.)
-        fn read(at: Option<Value>) -> u64 {
-        let .Some(v) = at else { return 0 }
+    fn read(v: Value) -> u64 {
         let n = 0u64
         for c in v.src {
             if c < '0' || c > '9' { return 0 }
@@ -210,41 +210,38 @@ impl Read for u64 {
     }
 }
 impl Read for Raw {
-        fn read(at: Option<Value>) -> Raw { Raw { text: if at is .Some(v) { harness.text.of(v.src) } else { "" } } }
+    fn read(v: Value) -> Raw { Raw { text: harness.text.of(v.src) } }
 }
 impl<T: Read> Read for Option<T> {
-    fn read(at: Option<Value>) -> Option<T> { if at is .Some(_) { .Some(Read.read(at)) } else { .None } }
+    fn read(v: Value) -> Option<T> { if v.is_there() { .Some(Read.read(v)) } else { .None } }
 }
 impl Read for bool {
-    fn read(at: Option<Value>) -> bool { if at is .Some(v) { v.starts('t') } else { false } }
+    fn read(v: Value) -> bool { v.starts('t') }
 }
 impl<T: Read> Read for Vec<T> {
-    fn read(at: Option<Value>) -> Vec<T> {
+    fn read(v: Value) -> Vec<T> {
         let out: Vec<T> = []
-        if at is .Some(all) && all.starts('[') {
-            let i = 0u64
-            while all.next(mut i) is .Some((_, one)) { out.push(Read.read(.Some(one))) }
-        }
+        let i = 0u64
+        if v.starts('[') { while v.next(mut i) is .Some((_, one)) { out.push(Read.read(one)) } }
         out
     }
 }
 
 /// All of `text`, if it is JSON.
-pub fn read<T: Read>(text: [u8]) -> T fails { Bad } { Read.read(.Some(Value.of(text)?)) }
+pub fn read<T: Read>(text: [u8]) -> T fails { Bad } { Read.read(Value.of(text)?) }
 
 /// The first of that name in an object, unless it is `null`. (Nobody writes our names with escapes.)
-pub fn member(at: Option<Value>, name: str) -> Option<Value> {
-    let .Some(all) = at else { return .None }
-    if !all.starts('{') { return .None }
+pub fn member(v: Value, name: [u8]) -> Value {
+    let nothing = Value { src: v.src[..0] }
     let i = 0u64
-    while all.next(mut i) is .Some((key, one)) { if std.bytes.eq(key, name) { return if one.starts('n') { .None } else { .Some(one) } } }
-    .None
+    if v.starts('{') { while v.next(mut i) is .Some((key, one)) { if std.bytes.eq(key, name) { return if one.starts('n') { nothing } else { one } } } }
+    nothing
 }
 
-pub fn text(at: Option<Value>) -> str { Read.read(at) }
+pub fn text(v: Value) -> str { v.text() }
 
 /// What tells the variants apart.
-pub fn kind(at: Option<Value>) -> str { Read.read(member(at, "type")) }
+pub fn kind(v: Value) -> str { member(v, "type").text() }
 
 /// Whether `s` is one JSON object.
 pub fn is_object(s: str) -> bool { if (try Value.of(s)) is .Ok(v) { v.starts('{') } else { false } }
@@ -269,7 +266,7 @@ pub fn put_text(mut w: std.bytes.Bytes, s: str) {
             '\r' => w.push_byte('r'),
             '"' | '\\' => w.push_byte(c),
             _ => {
-                w.push_str("u00")
+                w.push_bytes("u00")
                 w.push_hex(c.to_u64(), 2, .Lower)
             }
         }
@@ -279,15 +276,15 @@ pub fn put_text(mut w: std.bytes.Bytes, s: str) {
 }
 
 /// Begins one more element of a list, an object of this `type`.
-pub fn begin(mut w: std.bytes.Bytes, kind: str) {
+pub fn begin(mut w: std.bytes.Bytes, kind: [u8]) {
     comma(mut w)
-    w.push_str("{\"type\":\"")
-    w.push_str(kind)
+    w.push_bytes("{\"type\":\"")
+    w.push_bytes(kind)
     w.push_byte('"')
 }
 
 /// An object for each of `parts`.
-pub fn texts(mut w: std.bytes.Bytes, kind: str, parts: [str]) {
+pub fn texts(mut w: std.bytes.Bytes, kind: [u8], parts: [str]) {
     for t in parts {
         begin(mut w, kind)
         put(mut w, "text", t)
@@ -296,17 +293,17 @@ pub fn texts(mut w: std.bytes.Bytes, kind: str, parts: [str]) {
 }
 
 /// `,"key":"value"`
-pub fn put(mut w: std.bytes.Bytes, key: str, value: str) {
+pub fn put(mut w: std.bytes.Bytes, key: [u8], value: str) {
     put_key(mut w, key)
     put_text(mut w, value)
 }
 
 /// `,"key":1`
-pub fn put_key(mut w: std.bytes.Bytes, key: str) {
+pub fn put_key(mut w: std.bytes.Bytes, key: [u8]) {
     comma(mut w)
     w.push_byte('"')
-    w.push_str(key)
-    w.push_str("\":")
+    w.push_bytes(key)
+    w.push_bytes("\":")
 }
 
 /// Between two elements.
@@ -319,7 +316,7 @@ pub trait Write { fn write(v: Self, mut w: std.bytes.Bytes) }
 
 pub fn open(mut w: std.bytes.Bytes) { w.push_byte('{') }
 pub fn close(mut w: std.bytes.Bytes) { w.push_byte('}') }
-pub fn field<T: Write>(mut w: std.bytes.Bytes, name: str, v: T) {
+pub fn field<T: Write>(mut w: std.bytes.Bytes, name: [u8], v: T) {
     let from = w.len()
     put_key(mut w, name)
     let at = w.len()

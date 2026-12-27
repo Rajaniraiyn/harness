@@ -71,7 +71,7 @@ priv fn Programs.begin(mut ps: Programs, id: u64, command: str, cwd: str, env: V
     let (output, end) = harness.unix.pipe()?
     let all = harness.os.command.variables(env, false)
     let own = harness.unix.raw(end)
-    let started = try harness.unix.start(ps.program, [ps.program.clone(), "-c", command.clone()], all, cwd, [-1, own, own])
+    let started = try harness.unix.start(ps.program, [harness.once.clone(ps.program), "-c", harness.once.clone(command)], all, cwd, [-1, own, own])
     std.os.close_quiet(move end)
     match started {
         .Ok(pid) => ps.all.push_linear(Program { id, output: move output, pid })
@@ -96,7 +96,7 @@ priv fn Programs.find(ps: Programs, id: u64) -> Option<u64> { ps.all.find_index 
 pub fn Programs.waits(ps: Programs, mut all: Vec<harness.unix.Wait>) {
     for p in ps.all {
         let listens = p.life is .Runs(.Waits) | .Ends(.Waits) | .Left
-        all.push(harness.unix.Wait { fd: if listens { harness.unix.raw(p.output) } else { -1 } })
+        harness.once.push(mut all, harness.unix.Wait { fd: if listens { harness.unix.raw(p.output) } else { -1 } })
     }
 }
 
@@ -146,9 +146,9 @@ priv fn Programs.read(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) 
     let heard = match harness.unix.read(ps.all[i].output, mut piece, PIECE) { .Some => harness.os.command.Heard.Output, .Later => harness.os.command.Heard.Empty, .Over => harness.os.command.Heard.End }
     let id = ps.all[i].id
     match ps.all[i].life.hears(heard) {
-        .Pass => out.push(.Printed { id, bytes: move piece })
+        .Pass => harness.once.push(mut out, .Printed { id, bytes: move piece })
         .PassAndTell => {
-            out.push(.Printed { id, bytes: move piece })
+            harness.once.push(mut out, .Printed { id, bytes: move piece })
             ps.tell(i, mut out)
         }
         todo => ps.follow(i, todo, mut out)
@@ -176,7 +176,7 @@ priv fn Programs.follow(mut ps: Programs, i: u64, todo: harness.os.command.Do, m
 
 priv fn Programs.tell(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) {
     ps.all[i].until = .None
-    out.push(.Exited { id: ps.all[i].id, code: ps.all[i].code })
+    harness.once.push(mut out, .Exited { id: ps.all[i].id, code: ps.all[i].code })
 }
 
 priv fn Programs.forget(mut ps: Programs, i: u64) needs { std.os.Libc } { if ps.all.try_remove(i) is .Some(p) { p.close() } }
