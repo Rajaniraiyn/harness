@@ -23,7 +23,7 @@ test "every row is found again as it was written" {
         if words.len() < 5 { continue }
         n += 1
         let base = "https://none"
-        for (url, name) in HOSTS { if name == words[1] { base = "https://$url/v1" } }
+        for v in harness.vendors.ALL { if v.name == words[1] { base = v.base.clone() } }
         let f = facts(base, words[0])
         assert f.window == words[2].parse_u64()? && f.output == words[3].parse_u64()? && (words.len() > 5) == (f.price is .Some(_))
     }

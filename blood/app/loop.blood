@@ -17,7 +17,7 @@ pub struct Way {
     sending: bool = false
     /// For the hub, and from it.
     asks: std.bytes.Bytes = std.bytes.Bytes.new()
-    tells: harness.proto.Reader = harness.proto.Reader.new()
+    tells: harness.wire.In = harness.wire.In.new()
     broken: bool = false
     /// For the system.
     todo: Vec<harness.os.Do> = []
@@ -31,14 +31,14 @@ pub fn Way.new(is_far: bool, move machine: harness.os.Machine, now: u64) -> Way 
 
 /// The next thing the hub says.
 priv fn Way.tell(mut w: Way) -> Option<harness.proto.Tell> {
-    let t = w.tells.tell()
-    if w.tells.is_bad() { w.broken = true }
+    let t = harness.wire.next<harness.proto.Tell>(mut w.tells)
+    if w.tells.bad { w.broken = true }
     t
 }
 
 /// What to ask of the hub, and to show.
 priv fn Way.give(mut w: Way, mut asks: Vec<harness.proto.Ask>, mut out: str) {
-    harness.proto.send(std.mem.take(mut asks), mut w.asks)
+    for ask in std.mem.take(mut asks) { harness.wire.put(mut w.asks, ask) }
     if !out.is_empty() { w.todo.push(.Show(std.mem.take(mut out))) }
 }
 
@@ -68,7 +68,7 @@ priv fn Way.heard(mut w: Way, move event: harness.os.Event) -> Option<harness.os
 /// Ends the session, or leaves it to the hub. `false`: nobody saw the last of it.
 priv fn Way.leave(mut w: Way, stop: bool, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> bool needs { harness.hub.Disk } {
     let is_seen = true
-    if stop { harness.proto.send([.Quit], mut w.asks) }
+    if stop { harness.wire.put(mut w.asks, harness.proto.Ask.Quit) }
     let end = std.sys.Clock.now() + GOODBYE
     loop {
         while w.tell() is .Some(_) {}
@@ -83,7 +83,7 @@ priv fn Way.leave(mut w: Way, stop: bool, turn: (move Vec<harness.os.Do>, u64) -
 
 /// `keep`: called with what was typed, for the next time.
 pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
-    harness.proto.send([.Open(open.clone())], mut way.asks)
+    harness.wire.put(mut way.asks, harness.proto.Ask.Open(open.clone()))
     let started = false
     loop {
         // Whatever is there already is one picture.
@@ -128,7 +128,7 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
 // ── a pipe ──────────────────────────────────────────────────────────────────
 
 pub fn answer(mut way: Way, open: harness.proto.Open, first: str, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
-    harness.proto.send([.Open(open.clone())], mut way.asks)
+    harness.wire.put(mut way.asks, harness.proto.Ask.Open(open.clone()))
     let p = harness.piped.Piped.new()
     p.start(first)
     loop {

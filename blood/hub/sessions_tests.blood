@@ -111,13 +111,13 @@ impl verify.Temporal<S, A, Pred, Law> for Viewers {
 // ── the real one ────────────────────────────────────────────────────────────
 
 /// What a front end has seen.
-priv struct Eyes { conn: u64 = 0, viewer: u64 = 0, heard: harness.proto.Reader = harness.proto.Reader.new(), log: harness.log.Log = harness.log.Log.new() }
+priv struct Eyes { conn: u64 = 0, viewer: u64 = 0, heard: harness.wire.In = harness.wire.In.new(), log: harness.log.Log = harness.log.Log.new() }
 
 priv struct Real { hub: Hub, eyes: Vec<Eyes>, now: u64 = SECOND, request: u64 = 0, command: u64 = 0, comes: u8 = 3, says: u8 = 3, calls: u8 = 2 }
 
 priv fn Real.ask(mut r: Real, i: u64, ask: harness.proto.Ask) needs { Disk } {
     let w = std.bytes.Bytes.new()
-    harness.proto.put_ask(mut w, ask)
+    harness.wire.put(mut w, ask)
     r.hub.receive(r.eyes[i].conn, w, r.now)
 }
 
@@ -161,7 +161,7 @@ priv fn Real.apply(mut r: Real, a: A) needs { Disk } {
             r.eyes[i].heard.push(c.out)
             c.out.clear()
         }
-        while r.eyes[i].heard.tell() is .Some(t) {
+        while harness.wire.next<harness.proto.Tell>(mut r.eyes[i].heard) is .Some(t) {
             match t {
                 .Opened { viewer, .. } => {
                     r.eyes[i].viewer = viewer

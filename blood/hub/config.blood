@@ -66,33 +66,6 @@ pub fn args(all: Vec<str>) -> Args {
     .Run(harness.text.join(words, " "))
 }
 
-/// Whom a key is for.
-struct Vendor {
-    name: str
-    api: harness.llm.Api
-    base: str
-    /// The variables that hold the key, a bearer token instead, another base URL.
-    key: str = ""
-    token: str = ""
-    base_var: str = ""
-    /// What to start with; empty: the user has to say.
-    model: str = ""
-}
-
-/// The first one with a key answers first.
-priv fn vendors() -> Vec<Vendor> {
-    [
-        Vendor { name: "anthropic", api: .Anthropic, base: harness.llm.home(.Anthropic).base, key: "ANTHROPIC_API_KEY", token: "ANTHROPIC_AUTH_TOKEN", base_var: "ANTHROPIC_BASE_URL", model: "claude-opus-5-6" },
-        Vendor { name: "openai", api: .OpenAi, base: harness.llm.home(.OpenAi).base, key: "OPENAI_API_KEY", base_var: "OPENAI_BASE_URL" },
-        Vendor { name: "deepseek", api: .Anthropic, base: "https://api.deepseek.com/anthropic", key: "DEEPSEEK_API_KEY", model: "deepseek-v4-pro" },
-        Vendor { name: "minimax", api: .Anthropic, base: "https://api.minimax.io/anthropic", key: "MINIMAX_API_KEY" },
-        Vendor { name: "moonshot", api: .OpenAi, base: "https://api.moonshot.ai/v1", key: "MOONSHOT_API_KEY" },
-        Vendor { name: "openrouter", api: .OpenAi, base: "https://openrouter.ai/api/v1", key: "OPENROUTER_API_KEY" },
-        Vendor { name: "xai", api: .OpenAi, base: "https://api.grok.com/v1", key: "XAI_API_KEY", model: "grok-4.7" },
-        Vendor { name: "zai", api: .Anthropic, base: "https://api.z.ai/api/anthropic", token: "ZAI_API_KEY" },
-    ]
-}
-
 /// Who answers, and how.
 pub struct Config {
     /// The first is preferred.
@@ -117,7 +90,7 @@ pub fn var(env: Vec<str>, name: str) -> str {
 
 pub fn read(env: Vec<str>) -> Config fails { Missing } {
     let c = Config { providers: [], model: var(env, "HARNESS_MODEL") }
-    for v in vendors() {
+    for v in harness.vendors.ALL {
         let base = var(env, v.base_var)
         let key = var(env, v.key)
         let bearer = key.is_empty()

@@ -140,22 +140,3 @@ pub enum Event {
     Shortened { from: u64, to: u64 },
     Cleared,
 }
-
-// ── on the wire ─────────────────────────────────────────────────────────────
-
-pub struct Reader { priv in: harness.wire.In = harness.wire.In.new() }
-
-pub fn Reader.new() -> Reader { Reader {} }
-pub fn Reader.push(mut r: Reader, bytes: [u8]) { r.in.push(bytes) }
-/// Something made no sense: nothing more is read.
-pub fn Reader.is_bad(r: Reader) -> bool { r.in.bad }
-/// The next thing a front end asks.
-pub fn Reader.ask(mut r: Reader) -> Option<Ask> { harness.wire.next(mut r.in) }
-/// The next thing the hub tells.
-pub fn Reader.tell(mut r: Reader) -> Option<Tell> { harness.wire.next(mut r.in) }
-
-pub fn put_ask(mut to: std.bytes.Bytes, ask: Ask) { harness.wire.put(mut to, ask) }
-pub fn put_tell(mut to: std.bytes.Bytes, tell: Tell) { harness.wire.put(mut to, tell) }
-
-/// For the hub.
-pub fn send(move asks: Vec<Ask>, mut to: std.bytes.Bytes) { for ask in asks { put_ask(mut to, ask) } }

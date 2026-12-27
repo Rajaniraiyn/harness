@@ -44,7 +44,7 @@ pub struct Conn {
     pub sending: bool = false
     /// Once all is sent, the connection closes.
     pub closing: bool = false
-    typed: harness.proto.Reader = harness.proto.Reader.new()
+    typed: harness.wire.In = harness.wire.In.new()
     /// The session it watches, 0: none yet.
     session: u64 = 0
     /// When it connected.
@@ -84,7 +84,7 @@ fn Io.at(io: Io, conn: u64) -> Option<u64> {
 
 fn Io.tell(mut io: Io, conn: u64, t: harness.proto.Tell) {
     if io.at(conn) is .Some(i) {
-        harness.proto.put_tell(mut io.conns[i].out, t)
+        harness.wire.put(mut io.conns[i].out, t)
     }
 }
 
@@ -93,7 +93,7 @@ fn Io.tell_all(mut io: Io, session: u64, t: harness.proto.Tell) {
     let line = std.bytes.Bytes.new()
     for i in 0..io.conns.len() {
         if io.conns[i].session != session || io.conns[i].closing { continue }
-        if line.is_empty() { harness.proto.put_tell(mut line, t) }
+        if line.is_empty() { harness.wire.put(mut line, t) }
         io.conns[i].out.push_bytes(line)
     }
 }
@@ -133,11 +133,11 @@ pub fn Hub.receive(mut h: Hub, conn: u64, bytes: [u8], now: u64) needs { Disk } 
     h.io.now = now
     if h.io.at(conn) is .Some(i) { h.io.conns[i].typed.push(bytes) }
     while h.io.at(conn) is .Some(i) {
-        if h.io.conns[i].typed.ask() is .Some(ask) {
+        if harness.wire.next<harness.proto.Ask>(mut h.io.conns[i].typed) is .Some(ask) {
             h.asked(conn, ask)
         } else {
             // It does not make sense.
-            if h.io.conns[i].typed.is_bad() { h.io.conns[i].closing = true }
+            if h.io.conns[i].typed.bad { h.io.conns[i].closing = true }
             break
         }
     }

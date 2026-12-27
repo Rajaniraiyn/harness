@@ -43,25 +43,10 @@ pub fn Price.of(p: Price, u: harness.llm.Usage) -> u64 {
         .saturating_add(u.written.saturating_mul(r.written)).saturating_add(u.output.saturating_mul(r.output))
 }
 
-/// The servers with facts and prices of their own: number 1 and up, and what `ROWS` calls them.
-const HOSTS: [(str, str); 7] = [
-    ("api.anthropic.com", "anthropic"), ("api.openai.com", "openai"), ("api.grok.com", "xai"), ("api.deepseek.com", "deepseek"),
-    ("api.minimax.io", "minimax"), ("api.moonshot.ai", "moonshotai"), ("api.z.ai", "zai"),
-]
-
-/// 0: any other.
-priv fn host(base: str) -> u8 {
-    if !base.starts_with("https://") { return 0 }
-    let rest = base[8..]
-    let name = rest[..harness.text.at(rest, 0, '/')]
-    for i in 0u64..7u64 { if harness.text.is_alike(HOSTS[i].0, name) { return i.to_u8() + 1 } }
-    0
-}
-
 /// What is known of `model` at the server at `base`. The id may have a vendor in front and a date
 /// behind; `.` is as good as `-`.
 pub fn facts(base: str, model: str) -> Facts {
-    let here = host(base)
+    let here = harness.vendors.number(base)
     let id = model[(try { model.rfind("/")? + 1 } catch { std.NotFound => 0 })..]
     let found = Facts {}
     let own = false
@@ -165,7 +150,7 @@ priv fn pack(rows: str) -> Packed {
         p.bytes.push_str(id[same..])
         before = move id
         let head: u8 = if words.len() > 7 { PRICED | LONG } else if words.len() > 5 { PRICED } else { 0 }
-        for i in 0u64..7u64 { if HOSTS[i].1 == words[1] { head += i.to_u8() + 1 } }
+        for i in 0..harness.vendors.ALL.len() { if harness.vendors.ALL[i].name == words[1] { head += i.to_u8() + 1 } }
         p.bytes.push_byte(head)
         let efforts: u8 = 0
         for i in 0u64..7u64 { if harness.text.has(words[4], LETTERS[i..i + 1]) { efforts |= 1u8 << i.to_u8() } }
@@ -420,18 +405,18 @@ inkling-2-small - 524288 131072 nilmhM
 inkling-small - 524288 262144 nilmhM
 kimi-k2-5 - 262144 98304 -
 kimi-k2-6 - 262144 256000 -
-kimi-k2-6 moonshotai 262144 262144 - 950/160/950/4000
+kimi-k2-6 moonshot 262144 262144 - 950/160/950/4000
 kimi-k2-7-code - 262144 256000 -
-kimi-k2-7-code moonshotai 262144 262144 - 950/190/950/4000
+kimi-k2-7-code moonshot 262144 262144 - 950/190/950/4000
 kimi-k2-7-code-highspeed - 262144 65536 -
-kimi-k2-7-code-highspeed moonshotai 262144 262144 - 1900/380/1900/8000
+kimi-k2-7-code-highspeed moonshot 262144 262144 - 1900/380/1900/8000
 kimi-k2-thinking - 256000 100000 -
 kimi-k3 - 1048576 1024000 lhM
-kimi-k3 moonshotai 1048576 1048576 lhM 3000/300/3000/15000
+kimi-k3 moonshot 1048576 1048576 lhM 3000/300/3000/15000
 kimi-k3-1-pro - 1048576 943718 lhM
-kimi-k3-1-pro moonshotai 1048576 1048576 lhM 2000/200/2000/10000
+kimi-k3-1-pro moonshot 1048576 1048576 lhM 2000/200/2000/10000
 kimi-k3-1-pro-highspeed - 1048576 1048576 lhM
-kimi-k3-1-pro-highspeed moonshotai 1048576 1048576 lhM 4000/200/4000/20000
+kimi-k3-1-pro-highspeed moonshot 1048576 1048576 lhM 4000/200/4000/20000
 kimi-k3-fast - 1000000 1000000 lmhM
 ling-3-0-flash - 262144 32768 -
 ling-3-1-flash - 262144 32768 -

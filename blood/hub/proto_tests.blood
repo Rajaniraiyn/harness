@@ -47,9 +47,9 @@ test "what is said on one side is heard on the other, however it is cut" {
         let asks: Vec<Ask> = [an_ask(mut t) for _ in 0..t.pick(4)]
         let tells: Vec<Tell> = [a_tell(mut t) for _ in 0..t.pick(4)]
         let (up, down) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
-        for a in asks { put_ask(mut up, a) }
-        for a in tells { put_tell(mut down, a) }
-        let (hub, front) = (Reader.new(), Reader.new())
+        for a in asks { harness.wire.put(mut up, a) }
+        for a in tells { harness.wire.put(mut down, a) }
+        let (hub, front) = (harness.wire.In.new(), harness.wire.In.new())
         let asked: Vec<Ask> = []
         let told: Vec<Tell> = []
         let (a, b): ([u8], [u8]) = (up, down)
@@ -58,29 +58,29 @@ test "what is said on one side is heard on the other, however it is cut" {
             let to = at + 1 + t.pick(200)
             hub.push(a[std.num.min(at, a.len())..std.num.min(to, a.len())])
             front.push(b[std.num.min(at, b.len())..std.num.min(to, b.len())])
-            while hub.ask() is .Some(x) { asked.push(x.clone()) }
-            while front.tell() is .Some(x) { told.push(x.clone()) }
+            while harness.wire.next<Ask>(mut hub) is .Some(x) { asked.push(x.clone()) }
+            while harness.wire.next<Tell>(mut front) is .Some(x) { told.push(x.clone()) }
             at = to
         }
-        asked == asks && told == tells && !hub.is_bad() && !front.is_bad() && hub.in.is_empty() && front.in.is_empty()
+        asked == asks && told == tells && !hub.bad && !front.bad && hub.is_empty() && front.is_empty()
     }
 }
 
 test "nonsense is noticed and does no harm" {
     verify.property(trials: 4000, name: "nonsense") { mut t =>
         let b = std.bytes.Bytes.new()
-        put_tell(mut b, a_tell(mut t))
-        put_ask(mut b, an_ask(mut t))
+        harness.wire.put(mut b, a_tell(mut t))
+        harness.wire.put(mut b, an_ask(mut t))
         for _ in 0..1 + t.pick(3) {
             let i = t.pick(b.len())
             b.set(i, t.pick(256).to_u8())
         }
-        let (hub, front) = (Reader.new(), Reader.new())
+        let (hub, front) = (harness.wire.In.new(), harness.wire.In.new())
         hub.push(b)
         front.push(b)
         let n: u64 = 0
-        while hub.ask() is .Some(_) { n += 1 }
-        while front.tell() is .Some(_) { n += 1 }
+        while harness.wire.next<Ask>(mut hub) is .Some(_) { n += 1 }
+        while harness.wire.next<Tell>(mut front) is .Some(_) { n += 1 }
         n <= 4
     }
 }

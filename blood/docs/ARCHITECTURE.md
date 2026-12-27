@@ -52,7 +52,7 @@ conversations. The logic is pure and is told what happens; the system does what 
 
 | To add | Write |
 |---|---|
-| a vendor with a known API | a row in the table of providers |
+| a vendor with a known API | a row in `llm/vendors.blood` |
 | an API | a variant of `Api`: the compiler then names every place that has to know it |
 | a tool | its input as a struct (schema and reader are derived), and its row and arm in `hub` |
 | a `/` command | a row in the table of commands, and its arm |

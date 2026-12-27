@@ -28,12 +28,10 @@ pub struct Provider {
 
 const MINUTE: u64 = 60_000
 
-/// The vendor's own server, which knows more than the others, and refuses more.
+/// The server of those who made the API, which knows more than the others, and refuses more.
 pub fn home(api: Api) -> Provider {
-    match api {
-        .Anthropic => Provider { api, name: "anthropic", base: "https://api.anthropic.com", keeps: 5 * MINUTE, gzip: true },
-        .OpenAi => Provider { api, name: "openai", base: "https://api.openai.com/v1", keeps: 30 * MINUTE, has_socket: true },
-    }
+    let v = harness.vendors.ALL[if api is .Anthropic { 0u64 } else { 1u64 }]
+    Provider { api, name: v.name.clone(), base: v.base.clone(), keeps: v.keeps, gzip: v.gzip, has_socket: v.has_socket }
 }
 
 /// `https://` is implied, a `/` at the end dropped.
