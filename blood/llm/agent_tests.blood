@@ -302,7 +302,7 @@ priv fn Agent.has_replied(a: Agent) -> bool {
     false
 }
 
-priv fn body_of(r: harness.llm.Request) -> str { if r.body is .Some(b) { b.to_str() ?? "" } else { "" } }
+priv fn body_of(r: harness.llm.Request) -> str { if r.body is .Some(b) { harness.text.of(b) } else { "" } }
 
 priv fn Real.see(mut r: Real, body: str) {
     let show: Vec<harness.llm.Delta> = []

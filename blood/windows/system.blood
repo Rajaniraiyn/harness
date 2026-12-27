@@ -33,7 +33,7 @@ pub fn System.close(move s: System) needs { harness.windows.net.Calls, std.os.Li
 
 pub fn System.size(s: System) -> (u64, u64) { if s.console is .Some(c) { c.size() } else { (0, 0) } }
 
-priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.windows.net.Calls, std.os.Libc, std.sys.Env } {
+priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.windows.net.Calls, std.os.Libc } {
     match move d {
         .Fetch { id, request } => s.net.send(id, move request)
         .Open { id, request } => s.net.open(id, move request)
@@ -54,7 +54,7 @@ priv fn System.work(mut s: System, move d: harness.os.Do) needs { harness.window
 }
 
 /// Does all that, and waits until something has come: all of that. Nothing: it is that late.
-pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> Vec<harness.os.Event> needs { harness.windows.net.Calls, std.os.Libc, std.sys.Clock, std.sys.Env } {
+pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> Vec<harness.os.Event> needs { harness.windows.net.Calls, std.os.Libc, std.sys.Clock } {
     for d in move todo { s.work(move d) }
     loop {
         let first = if s.out.is_empty() { std.num.min(until, s.programs.deadline()) } else { 0 }

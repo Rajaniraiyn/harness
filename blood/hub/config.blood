@@ -131,8 +131,7 @@ pub fn read(env: Vec<str>) -> Config fails { Missing } {
     if c.providers.is_empty() { fail Missing { why: "no model to talk to: set ANTHROPIC_API_KEY, OPENAI_API_KEY or another (see --help)" } }
     let compact = var(env, "HARNESS_COMPACT")
     if !compact.is_empty() {
-        let n: Option<u64> = try compact.parse_u64()
-        c.compact = n ?? fail Missing { why: "HARNESS_COMPACT is not a number of tokens" }
+        c.compact = harness.text.number(compact) ?? fail Missing { why: "HARNESS_COMPACT is not a number of tokens" }
     }
     c
 }

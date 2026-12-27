@@ -49,9 +49,9 @@ pub fn Piped.bytes(mut p: Piped, bytes: [u8]) {
     }
     let from: u64 = 0
     loop {
-        let end = std.bytes.find_byte(p.typed, from, p.typed.len(), '\n')
+        let end = harness.text.at(p.typed, from, '\n')
         if end == p.typed.len() { break }
-        p.lines.push(std.text.from_utf8_lossy(p.typed.view_of()[from..end]))
+        p.lines.push(harness.text.of(p.typed.view_of()[from..end]))
         from = end + 1
     }
     p.typed.consume(from)

@@ -10,7 +10,7 @@ Package {
         Dep { name: "harness.llm" }, Dep { name: "harness.hub" }
         Dep { name: "harness.ui" }
         Dep { name: "harness.os" }
-        Dep { name: "harness.windows", caps: [.Clock, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "harness.windows", caps: [.Clock, .Stdio], allow_ffi: true }
         Dep { name: "harness.unix", caps: [.Clock, .Env, .Process, .Stdio, .Tty], allow_ffi: true }
     ]
 }

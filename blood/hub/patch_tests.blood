@@ -45,7 +45,7 @@ test "what is made is what replacing by hand makes" {
         let n = new.replace("\r\n", "\n")
         let found: Result<Vec<Found>, Refused> = try find(flat, [Change { old, new, all: .Some(true) }])
         if found is .Ok(f) {
-            let out = std.text.from_utf8_lossy(made(text, f))
+            let out = harness.text.of(made(text, f))
             let _ = diff(flat, f)
             o.is_empty() || out.replace("\r\n", "\n") == flat.replace(o, n)
         } else { o.is_empty() || !harness.text.has(flat, o) || o == n }

@@ -11,7 +11,7 @@ fn read(said: str, most: u64) -> str {
         if n % most == 0 { keys.pause(mut out) }
     }
     keys.pause(mut out)
-    std.text.from_utf8_lossy(out)
+    harness.text.of(out)
 }
 
 /// A key goes down, and up again.
@@ -60,7 +60,7 @@ fn heard(mut c: Console, port: harness.windows.Port, most: u64) -> str needs { h
     while said.len() < most {
         let .Some(packet) = port.take(.Some(5000)) else { break }
         c.took(packet, mut events)
-        for e in events { if e is .Typed { bytes } { said.push(std.text.from_utf8_lossy(bytes)) } }
+        for e in events { if e is .Typed { bytes } { said.push(harness.text.of(bytes)) } }
         events.clear()
     }
     said

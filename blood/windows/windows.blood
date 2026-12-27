@@ -6,6 +6,14 @@ pub shareable extern service Kernel {
     fn last_error() -> u32 = "GetLastError";
     fn widen(page: u32, flags: u32, @ptr from: [u8], len: i32, @ptr mut to: [u16], size: i32) -> i32 = "MultiByteToWideChar";
     fn narrow(page: u32, flags: u32, @ptr from: [u16], len: i32, @ptr mut to: [u8], size: i32, other: u64, used: u64) -> i32 = "WideCharToMultiByte";
+    fn text_length(at: u64) -> i32 = "lstrlenW";
+    fn text_from(@ptr mut to: [u16], from: u64, size: u64) = "RtlMoveMemory";
+    fn at(@ptr mut to: [u64], from: u64, size: u64) = "RtlMoveMemory";
+    fn split_words(how: i32) -> i32 = "_configure_wide_argv";
+    fn words() -> u64 = "__p___wargv";
+    fn variables() -> u64 = "GetEnvironmentStringsW";
+    fn variable(@ptr name: [u16], @ptr mut to: [u16], size: u32) -> u32 = "GetEnvironmentVariableW";
+    fn print(h: u64, @ptr text: [u16], size: u32, count: u64, none: u64) -> i32 = "WriteConsoleW";
     fn close(h: u64) -> i32 = "CloseHandle";
     fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc";
     fn free(at: u64) -> u64 = "LocalFree";
@@ -101,7 +109,15 @@ pub fn text(w: [u16]) -> str needs { Kernel } {
     let size = w.len() * 3
     let to = Vec.filled<u8>(size, 0)
     let n = Kernel.narrow(65001, 0, w, w.len().to_i32(), mut to, size.to_i32(), 0, 0)
-    std.text.from_utf8_lossy(to.view_of()[..n.to_u64()])
+    harness.text.of(to.view_of()[..n.to_u64()])
+}
+
+/// What the system has at `at`, up to a zero.
+priv fn text_at(at: u64) -> Vec<u16> needs { Kernel } {
+    let n = Kernel.text_length(at).to_u64()
+    let to = Vec.filled<u16>(n, 0)
+    Kernel.text_from(mut to, at, 2 * n)
+    to
 }
 
 /// What a call puts into a buffer it is given, and how long it says that is. (`.None`: no room, or it failed.)

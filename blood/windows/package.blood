@@ -3,8 +3,8 @@
 Package {
     name: "harness.windows"
     src: "."
-    caps: [.Clock, .Env, .Stdio]
-    test_caps: [.Fs, .Net, .Process, .Tty]
+    caps: [.Clock, .Stdio]
+    test_caps: [.Env, .Fs, .Net, .Process, .Tty]
     deps: [Dep { name: "harness.llm" }, Dep { name: "harness.os" }]
     test_deps: [
         Dep { name: "verify", source: .Blood }
@@ -13,12 +13,12 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "harness_*", "WinHttp*"
+            "harness_*", "WinHttp*", "__p___wargv", "_configure_wide_argv", "lstrlenW"
             "CancelIoEx", "CloseHandle", "ConnectNamedPipe"
             "ConvertStringSecurityDescriptorToSecurityDescriptorW", "CreateDirectoryW", "CreateFileW", "CreateHardLinkW"
             "CreateIoCompletionPort", "CreateJobObjectW", "CreateNamedPipeW", "CreatePipe", "CreateProcessW"
             "DeleteFileW", "FindClose", "FindFirstFileW", "FindNextFileW", "FlushConsoleInputBuffer", "FlushFileBuffers", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP"
-            "GetConsoleScreenBufferInfo", "GetCurrentDirectoryW", "GetCurrentProcessId", "GetExitCodeProcess"
+            "GetConsoleScreenBufferInfo", "GetCurrentDirectoryW", "GetCurrentProcessId", "GetEnvironmentStringsW", "GetEnvironmentVariableW", "GetExitCodeProcess"
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFileSizeEx", "GetFinalPathNameByHandleW", "GetFullPathNameW", "GetKernelObjectSecurity", "GetLastError", "GetModuleFileNameW"
             "MoveFileExW", "MultiByteToWideChar", "WideCharToMultiByte", "GetQueuedCompletionStatus", "GetStdHandle", "GetTokenInformation"
             "InitializeProcThreadAttributeList", "LocalAlloc", "LocalFree", "OpenProcess", "OpenProcessToken"
@@ -26,7 +26,7 @@ Package {
             "ReadConsoleW", "ReadFile", "RegisterWaitForSingleObject", "ReplaceFileW", "RtlMoveMemory", "SearchPathW"
             "SetConsoleMode", "SetConsoleOutputCP", "SetFileCompletionNotificationModes", "SetFilePointerEx", "SetHandleInformation"
             "SetInformationJobObject", "SetProcessInformation", "TerminateJobObject", "UnregisterWaitEx"
-            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteFile"
+            "UpdateProcThreadAttribute", "WaitForSingleObject", "WaitNamedPipeW", "WriteConsoleW", "WriteFile"
         ]
         windows: Link { libs: ["advapi32", "winhttp"] }
     }

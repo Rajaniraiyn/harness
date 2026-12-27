@@ -47,10 +47,10 @@ priv fn open(path: str, creates: bool) -> Option<str> needs { harness.os.Files }
         let all = std.bytes.Bytes.new()
         why = if s.is_dir { "it is no file" } else if s.len > LARGE { "it is too large, so use the shell" } else { 
             harness.os.Files.read(path, 0, s.len, mut all)?
-            return .Some(std.text.from_utf8(all.into_vec())?)
+            if harness.text.is_text(all) { return .Some(harness.text.of(all)) }
+            "it is not UTF-8: change it with the shell"
          }
     } catch {
-        std.Malformed { .. } => why = "it is not UTF-8: change it with the shell",
         harness.os.Trouble { why: t } => {
             if t is .Missing && creates { return .None }
             why = if t is .Missing { "there is no such file: $path" } else { "could not open it to change it: ${t.says()}" }
@@ -68,7 +68,6 @@ fn find(text: str, changes: [Change]) -> Vec<Found> fails { Refused } {
     for i in 0..changes.len() {
         try { place(text, changes[i], mut found)? } catch { Refused { why } => fail Refused { why: if changes.len() == 1 { why } else { "edit ${i + 1}, so none was made: $why" } } }
     }
-    found.sort_by({ a, b => a.from.cmp(b.from) })
     for i in 1..std.num.max(found.len(), 1) {
         if found[i - 1].to > found[i].from { fail Refused { why: "none was made: two are for the same text in line ${line(text, found[i].from)}, so make them one" } }
     }
@@ -93,7 +92,9 @@ priv fn place(text: str, change: Change, mut found: Vec<Found>) fails { Refused 
     let from: u64 = 0
     while lines.len() < most && harness.text.find(text[from..], old) is .Some(i) {
         let at = from + i
-        found.push(Found { from: at, to: at + old.len(), new: new.clone() })
+        let nth = found.len()
+        while nth > 0 && found[nth - 1].from > at { nth -= 1 }
+        let _ = try found.insert(nth, Found { from: at, to: at + old.len(), new: new.clone() })
         if every { from = at + old.len() } else {
             // (Where one is meant they may overlap: then it is not clear which.)
             lines.push("${line(text, at)}")
@@ -119,7 +120,7 @@ priv fn count(text: str, c: u8) -> u64 {
 /// `text` with the changes made: with the line endings it has, and what was not to change as it was.
 fn made(text: str, changes: Vec<Found>) -> Vec<u8> {
     let b: [u8] = text
-    let first = std.bytes.find_byte(b, 0, b.len(), '\n')
+    let first = harness.text.at(b, 0, '\n')
     let returns = first > 0 && first < b.len() && b[first - 1] == '\r'
     let any = harness.text.has(text, "\r\n")
     let out = std.bytes.Bytes.with_capacity(b.len())
@@ -161,7 +162,7 @@ priv fn lines(text: str, most: u64) -> Vec<str> {
     let out: Vec<str> = []
     let from: u64 = 0
     while from < text.len() && out.len() < most {
-        let end = std.text.find_byte_in(text, from, text.len(), '\n')
+        let end = harness.text.at(text, from, '\n')
         out.push(text[from..end].clone())
         from = end + 1
     }
@@ -202,7 +203,7 @@ priv fn closest(text: str, old: str) -> str {
 priv fn short(line: str) -> str { line[..line.floor_char_boundary(std.num.min(line.len(), LINE))].clone() }
 
 /// Where the line ends that `at` is in, with what ends it.
-priv fn ends(text: str, at: u64) -> u64 { std.num.min(std.text.find_byte_in(text, at, text.len(), '\n') + 1, text.len()) }
+priv fn ends(text: str, at: u64) -> u64 { std.num.min(harness.text.at(text, at, '\n') + 1, text.len()) }
 
 /// The changes as a unified diff, as much of it as is worth showing.
 fn diff(text: str, changes: Vec<Found>) -> str {

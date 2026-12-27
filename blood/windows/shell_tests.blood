@@ -25,7 +25,7 @@ priv fn hear(mut b: harness.windows.Bench, n: u64) -> std.Map<u64, Told> needs {
             .Some(.Exited { id, code }) => {
                 assert !all.contains(id)
                 let said = bytes.remove(id) ?? std.bytes.Bytes.new()
-                all.insert(id, Told { text: std.text.from_utf8_lossy(said), code })
+                all.insert(id, Told { text: harness.text.of(said), code })
             }
             .Some(_) => assert false
             .None => {
@@ -115,7 +115,7 @@ test "a kill ends the grandchildren too, and the end is told" {
         defer b.close()
         start(mut b, 1, "(Start-Process ping '-n 60 127.0.0.1' -NoNewWindow -PassThru -RedirectStandardOutput NUL).Id; Start-Sleep 60", "C:\\", harness.windows.machine().env)
         let .Some(.Printed { bytes, .. }) = b.next(30 * SECOND) else { return assert false }
-        let pid = std.text.from_utf8_lossy(bytes)
+        let pid = harness.text.of(bytes)
         assert is_running(pid, 0)
         b.ask(.Kill(1))
         b.ask(.Seen(1))

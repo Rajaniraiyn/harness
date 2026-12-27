@@ -125,7 +125,7 @@ impl Wire for str {
         let n = r.count()
         r.at += n
         let all: [u8] = r.data
-        std.text.from_utf8_lossy(all[r.at - n..r.at])
+        harness.text.of(all[r.at - n..r.at])
     }
 }
 impl<T: Wire> Wire for Vec<T> {

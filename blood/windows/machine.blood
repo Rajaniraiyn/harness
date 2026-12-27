@@ -1,20 +1,57 @@
 /// What Windows says of itself.
 namespace harness.windows
 
-pub fn machine() -> harness.os.Machine needs { Kernel, std.sys.Env } {
+pub fn machine() -> harness.os.Machine needs { Kernel } {
     harness.os.Machine {
         name: "windows x86_64",
         shell: if harness.windows.shell.find().ends_with("pwsh.exe") { "pwsh" } else { "powershell" },
         state: if folder("LOCALAPPDATA") is .Some(d) { .Some("$d\\harness") } else { .None },
         scratch: "${folder("TEMP") ?? "C:\\Windows\\Temp"}\\harness\\output",
         cwd: here(),
-        env: harness.os.environment(),
+        env: environment(),
     }
 }
 
+/// (One that is empty is as good as none.)
+pub fn variable(name: str) -> Option<str> needs { Kernel } { filled({ to, size => Kernel.variable(wide(name), mut to, size) }) }
+
+priv fn environment() -> Vec<str> needs { Kernel } {
+    let all: Vec<str> = []
+    let at = Kernel.variables()
+    loop {
+        let v = text_at(at)
+        if v.is_empty() { return all }
+        at += 2 * (v.len() + 1)
+        // (Some are Windows' own and have no name.)
+        if v[0] != 61 { all.push(text(v)) }
+    }
+}
+
+/// What the program was started with, without its name.
+pub fn words() -> Vec<str> needs { Kernel } {
+    let all: Vec<str> = []
+    let _ = Kernel.split_words(1)
+    let list = [0u64]
+    Kernel.at(mut list, Kernel.words(), 8)
+    loop {
+        let word = [0u64]
+        Kernel.at(mut word, list[0] + 8 * (all.len() + 1), 8)
+        if word[0] == 0 { return all }
+        all.push(text(text_at(word[0])))
+    }
+}
+
+/// Before there is a loop. `is_wrong`: it is an error's. `false`: nobody can read it.
+pub fn say(text: str, is_wrong: bool) -> bool needs { Kernel } {
+    let to = Kernel.standard(if is_wrong { 0xFFFF_FFF4 } else { 0xFFFF_FFF5 })
+    // (A console reads bytes in its own code page.)
+    let w = wide(text)
+    Kernel.print(to, w, w.len().to_u32() - 1, 0, 0) != 0 || write_all(to, text)
+}
+
 /// What this variable says, if it is a whole path.
-priv fn folder(name: str) -> Option<str> needs { std.sys.Env } {
-    let v = std.sys.Env.var(name)?
+priv fn folder(name: str) -> Option<str> needs { Kernel } {
+    let v = variable(name)?
     if v.len() > 3 && v.byte(1) == ':' { .Some(v) } else { .None }
 }
 

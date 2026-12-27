@@ -66,5 +66,5 @@ pub fn patience(until: u64) -> Option<u32> needs { std.sys.Clock } {
 
 /// Every `NAME=value`. (Some of Windows' own have no name.)
 pub fn environment() -> Vec<str> needs { std.sys.Env } {
-    ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in std.sys.Env.vars_bytes() if !e.key.is_empty()]
+    ["${harness.text.of(e.key)}=${harness.text.of(e.value)}" for e in std.sys.Env.vars_bytes() if !e.key.is_empty()]
 }

@@ -44,7 +44,7 @@ pub fn test_offer(mut e: Editor, mut t: std.Tape) {
 /// The cursor and the mentions are where they can be.
 priv fn sound(e: Editor) -> bool {
     let b = e.buf
-    let ok = b.is_edit_point(b.at) && std.text.find_byte_in(b.text, 0, b.text.len(), '\r') == b.text.len()
+    let ok = b.is_edit_point(b.at) && harness.text.at(b.text, 0, '\r') == b.text.len()
     let end: u64 = 0
     for t in b.tokens {
         ok = ok && end <= t.start && t.start < t.end && t.end <= b.text.len() && line_end(b.text, t.start) >= t.end

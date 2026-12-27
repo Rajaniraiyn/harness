@@ -32,11 +32,14 @@ pub fn continues(s: str) -> bool {
 
 pub fn line_start(s: str, at: u64) -> u64 { harness.text.line_start(s, at) }
 
-pub fn line_end(s: str, at: u64) -> u64 { std.text.find_byte_in(s, at, s.len(), '\n') }
+pub fn line_end(s: str, at: u64) -> u64 { harness.text.at(s, at, '\n') }
 
 priv fn is_word(s: str, at: u64) -> bool {
     let c = s.byte(at)
-    if c < 128 { std.text.is_ascii_alnum(c) || c == '_' } else { std.text.is_alphanumeric(s.decode_char(at).c) }
+    if c < 0x80 { return std.text.is_ascii_alnum(c) || c == '_' }
+    // Beyond, all but signs, punctuation and emoji, by where most of them are: a table is 3 KB.
+    let c = s.decode_char(at).c
+    c >= 0xC0 && c != 0xD7 && c != 0xF7 && !(c >= 0x2000 && c < 0x2C00) && !(c >= 0x3000 && c < 0x3021) && !(c >= 0xFF00 && c < 0xFF10) && !(c >= 0x1F000 && c < 0x20000)
 }
 
 priv fn back_over(s: str, from: u64, word: bool) -> u64 {
@@ -305,7 +308,7 @@ pub fn History.read(file: [u8]) -> History {
     let end = file.len()
     loop {
         let from = harness.text.line_start(file, end)
-        let line = decode(std.text.from_utf8_lossy(file[from..end]))
+        let line = decode(harness.text.of(file[from..end]))
         let n = h.entries.len()
         if !line.is_empty() && !(n > 0 && h.entries[n - 1] == line) {
             if n > 0 && (n == ENTRIES || h.bytes + line.len() > ENTRY_BYTES) { break }
@@ -356,7 +359,15 @@ priv fn History.find(h: History, query: str, before: u64) -> Option<(u64, u64)> 
     let i = std.num.min(before, h.entries.len())
     while i > 0 {
         i -= 1
-        if std.bytes.rfind(h.entries[i], query) is .Some(at) { return .Some((i, at)) }
+        let b: [u8] = h.entries[i]
+        if query.is_empty() { return .Some((i, b.len())) }
+        let last: Option<u64> = .None
+        let from: u64 = 0
+        while harness.text.find(b[from..], query) is .Some(n) {
+            last = .Some(from + n)
+            from += n + 1
+        }
+        if last is .Some(at) { return .Some((i, at)) }
     }
     .None
 }

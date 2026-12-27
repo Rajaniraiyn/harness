@@ -30,7 +30,7 @@ struct Call {
 priv fn Call.output(mut c: Call, text: str) {
     let at: u64 = 0
     while at < text.len() {
-        let end = std.text.find_byte_in(text, at, text.len(), '\n')
+        let end = harness.text.at(text, at, '\n')
         let line = if end > at && text.byte(end - 1) == '\r' { text[at..end - 1] } else { text[at..end] }
         if c.tail.is_empty() && !line.is_empty() { c.tail.push("  ") }
         c.tail.push(line[..line.floor_char_boundary(std.num.min(line.len(), MAX_OUTPUT_LINE.saturating_sub(c.tail.len())))])
@@ -169,7 +169,7 @@ priv fn Transcript.prose(mut t: Transcript, kind: Kind, all: str, mut p: harness
         if kind is .Text { t.status = "answering" }
     }
     while from < all.len() {
-        let end = std.text.find_byte_in(all, from, all.len(), '\n')
+        let end = harness.text.at(all, from, '\n')
         t.tail.push(all[from..end])
         while t.tail.len() > MAX_LINE {
             let cut = t.tail.floor_char_boundary(MAX_LINE)

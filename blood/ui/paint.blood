@@ -47,12 +47,10 @@ priv fn Pos.place(mut p: Pos, n: u64, w: u64) -> Pos requires w > 0 && n <= w {
 /// Goes through what is painted, one character at a time.
 struct Walk { at: u64 = 0, end: Pos }
 
-priv fn cols_at(s: str, from: u64, to: u64, w: u64) -> u64 { std.num.min(harness.text.cols_of(s, from, to), w) }
-
 /// Where the next one starts; `at` and `end` are behind it.
 priv fn Walk.next(mut k: Walk, s: str, w: u64) -> Pos requires k.at < s.len() {
-    let to = std.text.next_grapheme(s, k.at)
-    let start = k.end.place(cols_at(s, k.at, to, w), w)
+    let (to, n) = harness.text.cell(s, k.at)
+    let start = k.end.place(std.num.min(n, w), w)
     k.at = to
     start
 }
@@ -189,7 +187,7 @@ priv fn Row.text_at(r: Row, text: str, at: u64) -> u64 {
         let done = g.start
         let i = g.from
         while i < g.to {
-            let to = std.text.next_grapheme(text, i)
+            let to = harness.text.cell(text, i).0
             done += painted_len(text[i..to])
             if done > at { return i }
             i = to
@@ -416,14 +414,17 @@ priv fn Painter.resized(mut p: Painter, d: Size) {
     let new = if p.caps.reflow { d.cols } else { old }
     let (top_old, top_new): (u64, u64) = (0, 0)
     let rel: Option<u64> = .None
-    for line in p.body.split_views("\r\n") {
+    let from: u64 = 0
+    while from <= p.body.len() {
+        let end = if harness.text.find(p.body[from..], "\r\n") is .Some(i) { from + i } else { p.body.len() }
+        let line = p.body[from..end]
+        from = end + 2
         let widths: Vec<u64> = []
         let s = without_escapes(line)
         let at: u64 = 0
         while at < s.len() {
-            let to = std.text.next_grapheme(s, at)
-            let n = cols_at(s, at, to, old)
-            if n > 0 { widths.push(n) }
+            let (to, n) = harness.text.cell(s, at)
+            if n > 0 { widths.push(std.num.min(n, old)) }
             at = to
         }
         let rows = line_rows(widths, old)
@@ -454,7 +455,7 @@ priv fn without_escapes(s: str) -> str {
         }
         out.push(s[run..i])
         let end: u8 = if i + 1 < s.len() && s.byte(i + 1) == ']' { 0x07 } else { 'm' }
-        i = std.num.min(s.find_byte_in(i, s.len(), end) + 1, s.len())
+        i = std.num.min(harness.text.at(s, i, end) + 1, s.len())
         run = i
     }
     out.push(s[run..])
@@ -765,8 +766,8 @@ priv fn Painter.menu(p: Painter, e: harness.edit.Editor, prompt: str, mut f: str
             if wide > left {
                 let cut: u64 = 0
                 while cut < wide + 1 - left {
-                    let to = std.text.next_grapheme(item.detail, skip)
-                    cut += harness.text.cols_of(item.detail, skip, to)
+                    let (to, n) = harness.text.cell(item.detail, skip)
+                    cut += n
                     skip = to
                 }
                 f.push("…")
@@ -791,8 +792,7 @@ priv fn Painter.marked(p: Painter, mut f: str, s: str, from: u64, marks: Vec<u64
     let at = from
     let k: u64 = 0
     while at < s.len() {
-        let to = std.text.next_grapheme(s, at)
-        let n = harness.text.cols_of(s, at, to)
+        let (to, n) = harness.text.cell(s, at)
         if used + n > room { break }
         while k < marks.len() && marks[k] < at { k += 1 }
         let hit = k < marks.len() && marks[k] < to

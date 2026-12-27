@@ -13,7 +13,7 @@ pub fn test_text(mut t: std.Tape, most: u64) -> str {
 test "nothing reaches the terminal that would command it" {
     verify.property(trials: 3000, name: "visible") { mut t =>
         let out = ""
-        visible(std.text.from_utf8_lossy(t.bytes(60)), mut out)
+        visible(harness.text.of(t.bytes(60)), mut out)
         let b: [u8] = out
         let ok = true
         for i in 0..b.len() { ok = ok && b[i] >= 0x20 && b[i] != 0x7f && !(b[i] == 0xc2 && b[i + 1] < 0xa0) }

@@ -46,6 +46,8 @@ priv fn mode(h: u64) -> Option<u32> needs { harness.windows.Kernel } {
 }
 
 
+pub fn is_terminal() -> bool needs { harness.windows.Kernel } { mode(harness.windows.Kernel.standard(IN)) is .Some(_) && mode(harness.windows.Kernel.standard(OUT)) is .Some(_) }
+
 /// Takes the terminal, if there is one.
 pub fn Console.new(port: u64) -> Console needs { harness.windows.Kernel, std.os.Libc } {
     let (input, output) = (harness.windows.Kernel.standard(IN), harness.windows.Kernel.standard(OUT))

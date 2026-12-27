@@ -92,7 +92,7 @@ priv fn Way.leave(mut w: Way, stop: bool, turn: (move Vec<harness.os.Do>, u64) -
 
 // ── a terminal ──────────────────────────────────────────────────────────────
 
-/// `keep`: called with what was typed so far, for the next time.
+/// `keep`: called with what was typed, for the next time.
 pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let started = false
@@ -110,10 +110,7 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
             f.start(first)
             continue
         }
-        if f.save {
-            f.save = false
-            keep(f.editor.history.write())
-        }
+        if !f.keep.is_empty() { keep(std.mem.take(mut f.keep)) }
         if way.broken || f.quit is .Some(_) { break }
         if started {
             f.paint()

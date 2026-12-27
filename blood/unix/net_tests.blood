@@ -43,8 +43,8 @@ priv fn Desk.hear(mut d: Desk, end: str) -> (std.os.Fd, str) needs { Calls, std.
     errdefer std.sys.Net.close_quiet(move c)
     let _ = d.next(SECOND / 5)
     let b = std.bytes.Bytes.new()
-    while !std.text.from_utf8_lossy(b).contains(end) { if std.sys.Net.recv(c, mut b)? == 0 { break } }
-    (move c, std.text.from_utf8_lossy(b))
+    while !harness.text.of(b).contains(end) { if std.sys.Net.recv(c, mut b)? == 0 { break } }
+    (move c, harness.text.of(b))
 }
 
 priv fn Desk.get(d: Desk, path: str) -> harness.llm.Request {
@@ -221,5 +221,5 @@ priv fn heard(c: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError
     while b.len() < 6 || b.len() < 6 + (b.byte(1) & 0x7F).to_u64() { if std.sys.Net.recv(c, mut b)? == 0 { return "" } }
     let text = std.bytes.Bytes.new()
     for i in 6..b.len() { text.push_byte(b.byte(i) ^ b.byte(2 + (i - 6) % 4)) }
-    std.text.from_utf8_lossy(text)
+    harness.text.of(text)
 }

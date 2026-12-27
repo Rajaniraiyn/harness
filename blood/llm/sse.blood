@@ -32,7 +32,11 @@ pub fn Sse.step(mut p: Sse, src: [u8], mut at: u64) -> bool requires at <= src.l
                 continue
             }
         }
-        let end = std.bytes.find_byte2(src, at, src.len(), '\r', '\n')
+        let end = {
+            let i = at
+            while i < src.len() && src[i] != '\r' && src[i] != '\n' { i += 1 }
+            i
+        }
         let from = at
         if end >= src.len() {
             p.line.push_bytes(src[from..])

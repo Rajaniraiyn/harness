@@ -161,7 +161,7 @@ pub fn Keys.next(mut k: Keys, now: u64) -> Option<harness.edit.Action> {
 /// All of it, once its end is there.
 priv fn Keys.paste(mut k: Keys, from: u64) -> Option<harness.edit.Action> {
     let n = k.bytes.len()
-    let end = std.bytes.find(k.bytes.view_of(), from, n, PASTE_END)
+    let end = if harness.text.find(k.bytes.view_of()[from..n], PASTE_END) is .Some(i) { from + i } else { n }
     if end == n {
         if n > MOST_PASTED + 65_536 {
             let tail = std.slice.to_vec(k.bytes.view_of()[n - PASTE_END.len()..])
@@ -172,7 +172,7 @@ priv fn Keys.paste(mut k: Keys, from: u64) -> Option<harness.edit.Action> {
         k.pasted = .Some(k.bytes.len().saturating_sub(PASTE_END.len() - 1))
         return .None
     }
-    let text = harness.text.one_break(std.text.from_utf8_lossy(k.bytes.view_of()[..std.num.min(end, MOST_PASTED)]))
+    let text = harness.text.one_break(harness.text.of(k.bytes.view_of()[..std.num.min(end, MOST_PASTED)]))
     k.bytes.consume(end + PASTE_END.len())
     k.pasted = .None
     .Some(.Paste(move text))

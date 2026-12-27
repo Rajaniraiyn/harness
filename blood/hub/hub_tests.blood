@@ -232,7 +232,7 @@ test "over a line only what is new is said" (seed: u64) {
         d.see()
         assert !d.hub.sessions[0].is_busy() && d.hub.sessions[0].line.knows == "r1"
         d.ask(.Say("two"))
-        assert d.todo[d.todo.len() - 1] is .Say { id, text } && id == line && std.text.from_utf8_lossy(text).starts_with("{\"type\":\"response.create\",\"previous_response_id\":\"r1\",")
+        assert d.todo[d.todo.len() - 1] is .Say { id, text } && id == line && harness.text.of(text).starts_with("{\"type\":\"response.create\",\"previous_response_id\":\"r1\",")
         // It has forgotten: all of it, over another.
         d.hub.piece(line, "{\"type\":\"error\",\"error\":{\"code\":\"previous_response_not_found\",\"message\":\"x\"}}", d.now)
         d.see()

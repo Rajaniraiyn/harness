@@ -25,8 +25,8 @@ priv fn Desk.hear(d: Desk, end: str) -> (std.os.Fd, str) needs { std.sys.Net } f
     let c = std.sys.Net.accept(d.listener)?
     errdefer std.sys.Net.close_quiet(move c)
     let b = std.bytes.Bytes.new()
-    while !std.text.from_utf8_lossy(b).contains(end) { if std.sys.Net.recv(c, mut b)? == 0 { break } }
-    (move c, std.text.from_utf8_lossy(b))
+    while !harness.text.of(b).contains(end) { if std.sys.Net.recv(c, mut b)? == 0 { break } }
+    (move c, harness.text.of(b))
 }
 
 /// What the loop gets within `ns`.

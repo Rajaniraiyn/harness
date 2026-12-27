@@ -156,8 +156,7 @@ pub fn Core.run(mut c: Core, cmd: harness.command.Command) -> Then {
                 c.asks.push(.Points)
                 return .Pick(id)
             }
-            let number: Option<u64> = try arg.parse_u64()
-            if number is .Some(n) && n > 0 { c.request(.Rewind(n - 1)) } else { return .Failed("no message $arg") }
+            if harness.text.number(arg) is .Some(n) && n > 0 { c.request(.Rewind(n - 1)) } else { return .Failed("no message $arg") }
         },
         .Fork => c.request(.Fork),
         .Exit => return .Exit(if arg == "stop" { .Stop } else if arg == "background" && c.background { .Background } else { .Ask }),
@@ -181,8 +180,8 @@ pub struct Front {
     pub out: str = ""
     priv dirty: bool = true
     pub quit: Option<Exit> = .None
-    /// The history is to be written.
-    pub save: bool = false
+    /// What was typed and is in no history yet, as its file has it.
+    pub keep: str = ""
     /// The shell can stop programs and let them go on.
     pub jobs: bool = false
     /// Ctrl+Z was pressed, where there are `jobs`: stop, and call `resumed` behind it.
@@ -379,7 +378,7 @@ priv fn Front.is_busy(f: Front) -> bool { !(f.core.turn is .Idle) || f.core.wait
 
 priv fn Front.submit(mut f: Front, text: str) {
     let line = text.trim().clone()
-    f.save = f.save || !line.is_empty()
+    if !line.is_empty() { f.keep.push(harness.edit.encode(line)) }
     let exit = if harness.command.parse(line) is .Some(.Known(id, _)) { id is .Exit } else { false }
     if f.is_busy() && !line.is_empty() && !exit {
         // Nothing may get between the lines of the reply above: it is shown as waiting until the
@@ -581,7 +580,7 @@ priv fn Front.suggest(mut f: Front) needs { harness.os.Files } {
 
 /// The first line of `text`, marked if there are more.
 priv fn first_line(text: str) -> str {
-    let end = std.text.find_byte_in(text, 0, text.len(), '\n')
+    let end = harness.text.at(text, 0, '\n')
     if end < text.len() { "${text[..end]} …" } else { text.clone() }
 }
 

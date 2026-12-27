@@ -1,0 +1,44 @@
+namespace harness.cells
+
+/// All that a text can have next to each other: one of each kind, and what is told by its number.
+const SOME: [u32; 34] = [0x61, 0x0d, 0x0a, 0x01, 0x300, 0x94d, 0x200d, 0x1F1E9, 0x600, 0x903, 0x1100, 0x1160, 0x11a8, 0xAC00, 0xAC01, 0x1F600, 0x1F468, 0x915, 0xfe0f, 0x1F3FD, 0x2764, 0xa9, 0x4e00, 0x200b, 0xad, 0xe0061, 0x1039, 0x1b05, 0xd7a3, 0xd7b0, 0x20, 0x7f, 0x85, 0xe000]
+
+priv fn is_same(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let to = std.text.next_grapheme(s, at)
+        if cell(s, at) != (to, std.text.str_width_range(s, at, to)) { return false }
+        at = to
+        // From before each edge the way leads to it.
+        let i = before(s, at)
+        while i < at { i = cell(s, i).0 }
+        if i != at { return false }
+    }
+    true
+}
+
+test "code points are what std says" {
+    verify.property(trials: 20_000, name: "points") { mut t =>
+        let c = (t.pick(0x3000) + [0u64, 0x3000, 0xA000, 0xD000, 0xE000, 0xF000, 0x1_0000, 0x1_3000, 0x1_6000, 0x1_9000, 0x1_C000, 0x1_F000, 0x2_F000, 0xE_0000, 0x10_F000][t.pick(15)]).to_u32()
+        if c < 0x20 || (c >= 0xD800 && c < 0xE000) || c > 0x10_FFFF { return true }
+        let s = ""
+        s.push_char(std.text.Char(c))
+        is_same(s)
+    }
+}
+
+test "characters end where std ends them" {
+    verify.property(trials: 20_000, name: "cells") { mut t =>
+        let s = ""
+        for _ in 0..t.pick(9) + 1 { s.push_char(std.text.Char(SOME[t.pick(SOME.len())])) }
+        is_same(s)
+    }
+}
+
+test "bytes are the text that std makes of them" {
+    verify.property(trials: 20_000, name: "of") { mut t =>
+        let b: Vec<u8> = []
+        for _ in 0..t.pick(12) { b.push([0x41u8, 0x7fu8, 0x80u8, 0xbfu8, 0xc1u8, 0xc3u8, 0xe0u8, 0xa0u8, 0xedu8, 0xe4u8, 0xf0u8, 0x90u8, 0xf4u8, 0x8fu8, 0xf5u8, 0xffu8][t.pick(16)]) }
+        harness.text.of(b) == std.text.from_utf8_lossy(b) && harness.text.is_text(b) == std.bytes.is_valid_utf8(b)
+    }
+}

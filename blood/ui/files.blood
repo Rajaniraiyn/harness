@@ -51,14 +51,14 @@ pub fn read_index(all: [u8], id: u64, prefix: str) -> str fails { BadIndex } {
             keep = name.len() - drop
         }
         if p >= end { return fail .BadIndex }
-        let to = std.bytes.find_byte(all, p, end, 0)
+        let to = harness.text.at(all[..end], p, 0)
         if to == end { return fail .BadIndex }
         name.truncate(keep)
         name.push_bytes(all[p..to])
         at = if version == 4 { to + 1 } else { at + ((to - at + 8) & 0xffff_ffff_ffff_fff8) }
         if folder || absent || name.len() > MAX_PATH || !std.bytes.starts_with(name.view_of(), start) { continue }
         let path = name.view_of()[start.len()..]
-        if path.is_empty() || !std.bytes.is_valid_utf8(path) { continue }
+        if path.is_empty() || !harness.text.is_text(path) { continue }
         if out.len() > 0 {
             match std.bytes.cmp(path, out.view_of()[last.0..last.1]) {
                 .Greater => {},
@@ -80,9 +80,7 @@ pub fn read_index(all: [u8], id: u64, prefix: str) -> str fails { BadIndex } {
         at += 8 + std.bytes.load_u32_be(all, at + 4).to_u64()
     }
     if at != end { return fail .BadIndex }
-    let text: Option<str> = try out.into_str()
-    if move text is .Some(s) { return s }
-    fail .BadIndex
+    harness.text.of(out)
 }
 
 // ── all of them, to be searched ─────────────────────────────────────────────
@@ -117,7 +115,7 @@ pub fn Files.new(move paths: str) -> Files {
     let (was, was_len): (u64, u64) = (0, 0)
     let start: u64 = 0
     while start < b.len() {
-        let end = std.bytes.find_byte(b, start, b.len(), 0)
+        let end = harness.text.at(b, start, 0)
         let len = end - start
         let shared = std.bytes.common_prefix_len(b[was..was + was_len], b[start..end])
         while folders.len() > 0 && folders[folders.len() - 1].0 > shared { let _ = folders.try_pop() }
@@ -370,7 +368,7 @@ pub fn mention(before: str) -> Option<(u64, str, bool)> {
         let p: u8 = if at == 0 { ' ' } else { before.byte(at - 1) }
         if !(p == ' ' || p == '\n' || p == '\t' || p == '(' || p == '[' || p == '{' || p == '\'') { continue }
         // The first open quote goes up to the cursor.
-        if at + 1 < before.len() && before.byte(at + 1) == '"' && std.text.find_byte_in(before, at + 2, before.len(), '"') == before.len() {
+        if at + 1 < before.len() && before.byte(at + 1) == '"' && harness.text.at(before, at + 2, '"') == before.len() {
             return .Some((at, before[at + 2..].clone(), true))
         }
         last = .Some(at)
@@ -449,7 +447,7 @@ priv fn read(path: str, most: u64) -> Option<Vec<u8>> needs { harness.os.Files }
 }
 
 priv fn text_of(path: str) -> str needs { harness.os.Files } {
-    if read(path, 1 << 20) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    if read(path, 1 << 20) is .Some(b) { harness.text.of(b) } else { "" }
 }
 
 /// Goes up to the folder that has a `.git`.

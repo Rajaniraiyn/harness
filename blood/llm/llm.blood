@@ -355,7 +355,7 @@ priv fn plain(id: str) -> str {
     let out = std.bytes.Bytes.new()
     let b: [u8] = id
     for c in b { if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' { out.push_byte(c) } }
-    out.to_str() ?? ""
+    harness.text.of(out)
 }
 
 /// A page of it. (Everybody's, of both APIs.)
@@ -444,7 +444,7 @@ fn input(text: str) -> str {
     w.push_str("{\"INVALID_JSON\":")
     harness.json.put_text(mut w, text)
     w.push_byte('}')
-    w.to_str() ?? "{}"
+    harness.text.of(w)
 }
 
 // ── what comes back ─────────────────────────────────────────────────────────
@@ -538,12 +538,12 @@ fn is_too_long(error: str) -> bool { LONG.any { w => harness.text.place(error, w
 
 /// What a response other than a stream says went wrong.
 pub fn refusal(status: u64, body: [u8], wait_ms: u64) -> Error {
-    let all = std.text.from_utf8_lossy(body)
+    let all = harness.text.of(body)
     let why = said(body)
     if why.is_empty() {
         // A page of HTML helps nobody; a line does.
         let line = all.trim()
-        let end = std.text.find_byte_in(line, 0, line.len(), '\n')
+        let end = harness.text.at(line, 0, '\n')
         if end <= 300 && !line.starts_with("<") { why = line[..end].clone() }
     }
     // Waiting does not fill an account.

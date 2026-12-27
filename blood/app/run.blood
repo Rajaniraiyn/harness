@@ -5,7 +5,7 @@
 /// itself. Where that cannot be, and for a single answer on a pipe, the hub is in here.
 namespace harness.run
 
-/// Bytes read of what was typed in earlier sessions.
+/// Bytes read of what was typed in earlier sessions; a longer file is cut.
 const KEPT: u64 = 4 << 20
 
 pub enum Job {
@@ -17,12 +17,12 @@ pub enum Job {
     Serve
 }
 
-/// There was only something to say: the status to end with.
-pub struct Said { pub status: u8 }
+/// There is only something to say, and the status to end with.
+pub struct Said { pub text: str, pub status: u8 }
 
-pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> Job needs { std.sys.Stdio } fails { Said } {
+pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> Job fails { Said } {
     match harness.config.args(words) {
-        .Print(text) => fail Said { status: if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 } },
+        .Print(text) => fail Said { text, status: 0 },
         .Wrong(why) => refuse(why, 2)?,
         .Hub => .Serve,
         .Run(first) => {
@@ -35,10 +35,7 @@ pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> J
     }
 }
 
-priv fn refuse(why: str, status: u8) -> Job needs { std.sys.Stdio } fails { Said } {
-    std.sys.Stdio.eprintln("harness: $why")
-    fail Said { status }
-}
+priv fn refuse(why: str, status: u8) -> Job fails { Said } { fail Said { text: "harness: $why\n", status } }
 
 /// The ends of the hub's connection to try, one after the other. `place`: where the user's hub is, if
 /// there can be one.
@@ -69,12 +66,18 @@ pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine, 
             let caps = harness.paint.Caps.of(harness.config.var(open.env, "TERM"), harness.config.var(open.env, "NO_COLOR"))
             let (cols, rows) = size
             let before = std.bytes.Bytes.new()
-            let _ = try harness.os.Files.read(file, 0, KEPT, mut before)
-            let front = harness.front.Front.new(caps, harness.paint.Size { cols, rows }, open.cwd, harness.edit.History.read(before))
+            let length = end(file)
+            let _ = try harness.os.Files.read(file, length.saturating_sub(KEPT), KEPT, mut before)
+            let history = harness.edit.History.read(before)
+            if length > KEPT { let _ = try harness.os.Files.replace(file, history.write()) }
+            let front = harness.front.Front.new(caps, harness.paint.Size { cols, rows }, open.cwd, move history)
             front.jobs = machine.jobs
             let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
             // (Not to have it the next time is no reason to stop.)
-            harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try harness.os.Files.replace(file, text) } } }, turn)
+            harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try harness.os.Files.append(file, end(file), text) } } }, turn)
         }
     }
 }
+
+/// How long this file is; 0: there is none.
+priv fn end(file: str) -> u64 needs { harness.os.Files } { if (try harness.os.Files.look(file)) is .Ok(e) { e.len } else { 0 } }

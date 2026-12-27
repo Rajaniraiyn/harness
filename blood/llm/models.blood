@@ -53,8 +53,8 @@ const HOSTS: [(str, str); 7] = [
 priv fn host(base: str) -> u8 {
     if !base.starts_with("https://") { return 0 }
     let rest = base[8..]
-    let name = rest[..std.text.find_byte_in(rest, 0, rest.len(), '/')]
-    for i in 0u64..7u64 { if std.text.eq_ignore_ascii_case(HOSTS[i].0, name) { return i.to_u8() + 1 } }
+    let name = rest[..harness.text.at(rest, 0, '/')]
+    for i in 0u64..7u64 { if harness.text.is_alike(HOSTS[i].0, name) { return i.to_u8() + 1 } }
     0
 }
 
@@ -143,7 +143,7 @@ const SERVER: u8 = 0x0f
 priv struct Packed { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), numbers: Vec<u32> = [] }
 
 priv fn Packed.number(mut p: Packed, digits: str) {
-    let n = (digits.parse_u64() ?? 0).to_u32()
+    let n = (harness.text.number(digits) ?? 0).to_u32()
     let at = p.numbers.len()
     for i in 0..p.numbers.len() { if p.numbers[i] == n { at = i } }
     if at == p.numbers.len() { p.numbers.push(n) }

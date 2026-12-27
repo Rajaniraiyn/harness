@@ -31,7 +31,7 @@ pub fn Url.read(url: str) -> Option<Url> {
     let at = host.len()
     while at > 0 && std.text.is_ascii_digit(host.byte(at - 1)) { at -= 1 }
     if at > 0 && at < host.len() && host.byte(at - 1) == ':' {
-        let n = std.num.parse_u64(host[at..]) ?? 0
+        let n = harness.text.number(host[at..]) ?? 0
         if n == 0 || n > 65_535 { return .None }
         port = n.to_u16()
         host = host[..at - 1].clone()

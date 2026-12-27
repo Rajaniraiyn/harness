@@ -33,7 +33,7 @@ pub fn Output.push(mut o: Output, bytes: [u8], path: str) -> str needs { harness
     o.rest.push_bytes(bytes)
     let whole = o.rest.len() - unfinished(o.rest)
     let all: [u8] = o.rest
-    let shown = std.text.from_utf8_lossy(all[..whole])
+    let shown = harness.text.of(all[..whole])
     o.rest.consume(whole)
     shown
 }
@@ -72,9 +72,9 @@ priv fn unfinished(b: [u8]) -> u64 ensures { r => r <= 3 && r <= b.len() } {
 pub fn Output.answer(mut o: Output, note: str, is_error: bool) -> harness.llm.Answer {
     o.cut_to_end()
     o.told = o.len()
-    let text = std.text.from_utf8_lossy(o.head)
+    let text = harness.text.of(o.head)
     if o.cut > 0 { text.push("\n[… ${o.cut} bytes left out${if o.file.is_empty() { "" } else { "; all of it is in ${o.file}" }} …]\n") }
-    text.push(std.text.from_utf8_lossy(o.tail))
+    text.push(harness.text.of(o.tail))
     if !note.is_empty() {
         if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
         text.push("[$note]")
@@ -88,10 +88,10 @@ pub fn Output.answer(mut o: Output, note: str, is_error: bool) -> harness.llm.An
 pub fn Output.last(o: Output) -> str {
     let new = std.num.min(o.len() - o.told, LAST)
     let all: [u8] = o.tail
-    if new <= all.len() && !all.is_empty() { return std.text.from_utf8_lossy(all[all.len() - new..]) }
+    if new <= all.len() && !all.is_empty() { return harness.text.of(all[all.len() - new..]) }
     let whole = std.bytes.Bytes.new()
     whole.push_bytes(o.head)
     whole.push_bytes(o.tail)
     let b: [u8] = whole
-    std.text.from_utf8_lossy(b[b.len() - std.num.min(new, b.len())..])
+    harness.text.of(b[b.len() - std.num.min(new, b.len())..])
 }

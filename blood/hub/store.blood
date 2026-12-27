@@ -134,7 +134,7 @@ priv fn Log.begin(mut l: Log, mut w: std.bytes.Bytes) needs { Disk } {
     id.push_hex(wall() & 0xffff_ffff_ffff, 12, .Lower)
     id.push_byte('-')
     id.push_hex(harness.llm.fnv(now.saturating_add(if l.from is .Some(f) { f.entry } else { 0 }), l.cwd) & 0xffff_ffff, 8, .Lower)
-    l.name = "${folder(l.cwd)}/${id.to_str() ?? ""}"
+    l.name = "${folder(l.cwd)}/${harness.text.of(id)}"
     harness.json.Write.write(First { cwd: l.cwd.clone(), from: l.from.clone() }, mut w)
     w.push_byte('\n')
 }
@@ -176,7 +176,7 @@ priv fn folder(cwd: str) -> str {
     out.push_bytes(all[from..end])
     if from < end { out.push_byte('-') }
     out.push_hex(harness.llm.fnv(0xcbf2_9ce4_8422_2325, cwd), 16, .Lower)
-    out.to_str() ?? ""
+    harness.text.of(out)
 }
 
 // ── reading ─────────────────────────────────────────────────────────────────
@@ -218,8 +218,8 @@ priv fn back(path: str, each: |[u8]| -> bool from { each }) -> bool needs { harn
         let to = all.len()
         let any = false
         loop {
-            let cut = std.bytes.rfind_byte(all[..to], '\n')
-            let start = match cut { .Some(i) => i + 1, .None => if at == 0 { 0 } else { break } }
+            let start = harness.text.line_start(all, to)
+            if start == 0 && at > 0 { break }
             any = true
             // (What is behind the last line's end was never finished.)
             if !is_first && to > start && each(all[start..to]) { return true }
@@ -242,7 +242,7 @@ priv fn first(path: str) -> First needs { harness.os.Files } fails { harness.os.
     let some = std.bytes.Bytes.new()
     harness.os.Files.read(path, 0, PIECE, mut some)?
     let all: [u8] = some
-    harness.json.read(all[..std.num.min(std.bytes.find_byte(all, 0, all.len(), '\n'), all.len())]) ?? First { cwd: "", from: .None }
+    harness.json.read(all[..std.num.min(harness.text.at(all, 0, '\n'), all.len())]) ?? First { cwd: "", from: .None }
 }
 
 /// An entry of a file; 0 is its beginning.
@@ -433,21 +433,20 @@ pub fn list(state: Option<str>, cwd: str, skip: [str]) -> Vec<Found> needs { Dis
     let there: Vec<str> = [d.name.clone() for d in harness.os.Files.list(dir) ?? [] if d.name != here]
     let folders: Vec<Vec<str>> = [[here], move there]
     for of in folders {
-        // (When it was used, and what it is.)
+        // (When it was used, and what it is: those that were last, the last one first.)
         let all: Vec<(u64, str)> = []
         for d in of {
-            let files = harness.os.Files.list("$dir/$d") ?? []
-            // Those that began last.
-            files.sort_by({ a, b => a.name.cmp(b.name) })
-            for i in files.len().saturating_sub(100)..files.len() {
-                if !files[i].name.ends_with(".jsonl") { continue }
-                let name = "$d/${files[i].name[..files[i].name.len() - 6]}"
+            for f in harness.os.Files.list("$dir/$d") ?? [] {
+                let at = all.len()
+                while at > 0 && all[at - 1].0 < f.changed { at -= 1 }
+                if at == LISTED || !f.name.ends_with(".jsonl") { continue }
+                let name = "$d/${f.name[..f.name.len() - 6]}"
                 if skip.any({ s => s == name }) { continue }
-                all.push((files[i].changed, name))
+                let _ = try all.insert(at, (f.changed, name))
+                all.truncate(LISTED)
             }
         }
-        all.sort_by({ a, b => b.0.cmp(a.0) })
-        for i in 0..std.num.min(all.len(), LISTED) {
+        for i in 0..all.len() {
             let title = ""
             let path = file(dir, all[i].1)
             let _ = try back(path, { line =>

@@ -16,7 +16,7 @@ pub fn variables(env: Vec<str>, any_case: bool) -> Vec<str> {
 /// Whether two `NAME=value` have one name.
 priv fn is_same_name(a: str, b: str, any_case: bool) -> bool {
     let n = harness.text.find(a, "=") ?? a.len()
-    b.len() > n && b.byte(n) == '=' && (b[..n] == a[..n] || (any_case && b[..n].eq_ignore_ascii_case(a[..n])))
+    b.len() > n && b.byte(n) == '=' && (b[..n] == a[..n] || (any_case && harness.text.is_alike(b[..n], a[..n])))
 }
 
 /// What the loop hears of one that could not be started.

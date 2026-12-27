@@ -58,7 +58,7 @@ priv fn Value.text(v: Value) -> Option<str> {
         }
         let _ = out.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
     }
-    .Some(std.text.from_utf8_lossy(out))
+    .Some(harness.text.of(out))
 }
 
 /// Four digits.
@@ -210,7 +210,7 @@ impl Read for u64 {
     }
 }
 impl Read for Raw {
-        fn read(at: Option<Value>) -> Raw { Raw { text: if at is .Some(v) { std.text.from_utf8_lossy(v.src) } else { "" } } }
+        fn read(at: Option<Value>) -> Raw { Raw { text: if at is .Some(v) { harness.text.of(v.src) } else { "" } } }
 }
 impl<T: Read> Read for Option<T> {
     fn read(at: Option<Value>) -> Option<T> { if at is .Some(_) { .Some(Read.read(at)) } else { .None } }
@@ -304,7 +304,7 @@ pub fn put(mut w: std.bytes.Bytes, key: str, value: str) {
 /// `,"key":1`
 pub fn put_u64(mut w: std.bytes.Bytes, key: str, value: u64) {
     put_key(mut w, key)
-    w.push_u64(value)
+    w.push_str("$value")
 }
 
 pub fn put_key(mut w: std.bytes.Bytes, key: str) {
@@ -336,7 +336,7 @@ pub fn field<T: Write>(mut w: std.bytes.Bytes, name: str, v: T) {
 priv fn is_nothing(b: [u8]) -> bool { b.len() == 0 || (b.len() == 1 && b[0] == '0') || (b.len() == 2 && (b[0] is '"' | '[' | '{')) }
 
 impl Write for str { fn write(v: str, mut w: std.bytes.Bytes) { put_text(mut w, v) } }
-impl Write for u64 { fn write(v: u64, mut w: std.bytes.Bytes) { w.push_u64(v) } }
+impl Write for u64 { fn write(v: u64, mut w: std.bytes.Bytes) { w.push_str("$v") } }
 impl Write for bool { fn write(v: bool, mut w: std.bytes.Bytes) { w.push_str(if v { "true" } else { "0" }) } }
 impl<T: Write> Write for Option<T> { fn write(v: Option<T>, mut w: std.bytes.Bytes) { if v is .Some(x) { Write.write(x, mut w) } else { w.push_byte('0') } } }
 impl<T: Write> Write for Vec<T> {

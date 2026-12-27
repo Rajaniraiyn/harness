@@ -292,7 +292,7 @@ pub fn heard(message: [u8]) -> Heard {
     match harness.json.kind(all) {
         "response.completed" => .Known(harness.json.Read.read(harness.json.member(harness.json.member(all, "response"), "id"))),
         "error" => {
-            let all = std.text.from_utf8_lossy(message)
+            let all = harness.text.of(message)
             if harness.text.has(all, "previous_response_not_found") || harness.text.has(all, "websocket_connection_limit_reached") { .Stale } else { .End }
         }
         "response.incomplete" | "response.failed" => .End,

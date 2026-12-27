@@ -148,8 +148,7 @@ pub enum Listed { Sessions(Vec<harness.proto.Info>), Points(Vec<str>) }
 
 /// `.None`: as `/resume` takes it.
 pub fn which_of(argument: str) -> Option<harness.proto.Which> {
-    let number: Option<u64> = try argument.parse_u64()
-    if number is .Some(n) { .Some(.Running(n)) } else if harness.text.has(argument, "/") { .Some(.Saved(argument.clone())) } else { .None }
+    if harness.text.number(argument) is .Some(n) { .Some(.Running(n)) } else if harness.text.has(argument, "/") { .Some(.Saved(argument.clone())) } else { .None }
 }
 
 priv fn ago(seconds: u64) -> str {

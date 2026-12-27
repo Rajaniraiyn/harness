@@ -17,7 +17,7 @@ fn anthropic_body(mut w: std.bytes.Bytes, to: Provider, p: Prompt, log: [Message
     let own = to.is_first_party()
     // (Without output there is nothing to stream, nor to fall back for.)
     w.push_str(if p.warm { "{\"stream\":false,\"max_tokens\":" } else { "{\"stream\":true,\"max_tokens\":" })
-    w.push_u64(if p.warm { 0 } else { std.num.min(p.max_output, MAX_OUTPUT) })
+    w.push_str("${if p.warm { 0 } else { std.num.min(p.max_output, MAX_OUTPUT) }}")
     harness.json.put(mut w, "model", p.model)
     // The growing end of the conversation; the mark at `system` keeps its fixed start.
     w.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")

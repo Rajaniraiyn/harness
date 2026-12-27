@@ -31,8 +31,8 @@ linear struct Program {
 pub const PART: u64 = 2
 
 /// PowerShell 7 if it is there.
-pub fn find() -> str needs { harness.windows.Kernel, std.sys.Env } {
-    let path = std.sys.Env.var("PATH") ?? ""
+pub fn find() -> str needs { harness.windows.Kernel } {
+    let path = harness.windows.variable("PATH") ?? ""
     harness.windows.find(path, "pwsh.exe") ?? harness.windows.find(path, "powershell.exe") ?? "powershell.exe"
 }
 
@@ -61,7 +61,7 @@ priv fn Program.close(move p: Program) needs { harness.windows.Kernel } {
     process.close()
 }
 
-pub fn Programs.start(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel, std.sys.Env } {
+pub fn Programs.start(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel } {
     if ps.program.is_empty() {
         let program = find()
         ps.program = harness.windows.wide(program)

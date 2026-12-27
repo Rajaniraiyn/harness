@@ -147,7 +147,7 @@ test "effort goes to models that know it" {
     for (model, thinks) in [("gpt-5", true), ("gpt-4o", false), ("o3", true), ("gpt-6.2-sol", true), ("opus", false)] { assert home(.OpenAi).thinks(model) == thinks }
 }
 
-priv fn body_of(r: Request) -> str { if r.body is .Some(b) { b.to_str() ?? "" } else { "" } }
+priv fn body_of(r: Request) -> str { if r.body is .Some(b) { harness.text.of(b) } else { "" } }
 
 test "a list of models, a page at a time" {
     let (all, next) = page(r#"{"data":[{"id":"a-1","display_name":"A","max_tokens":9,"max_input_tokens":70},{"id":"b"}],"has_more":true,"last_id":"b"}"#)?

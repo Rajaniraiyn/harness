@@ -86,7 +86,7 @@ test "what is JSON, and what is in it, is the same for std.json" {
             1 => b.truncate(t.pick(b.len() + 1)),
             _ => {}
         }
-        let (ours, theirs) = (try Value.of(b), try std.json.decode<std.json.Value>(std.text.from_utf8_lossy(b)))
+        let (ours, theirs) = (try Value.of(b), try std.json.decode<std.json.Value>(harness.text.of(b)))
         if (ours is .Ok(_)) != (theirs is .Ok(_)) { return false }
         if ours is .Ok(v) {
             let docs = std.json.Cursor.new(b)
@@ -101,7 +101,7 @@ test "what we quote is what it was, for them and for us" {
         let text = some_text(mut t)
         let w = std.bytes.Bytes.new()
         put_text(mut w, text)
-        if (std.json.decode<str>(w.to_str() ?? "") ?? "?") != text { return false }
+        if (std.json.decode<str>(harness.text.of(w)) ?? "?") != text { return false }
         let again: str = read(w)?
         again == text
     }
