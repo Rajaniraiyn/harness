@@ -16,16 +16,13 @@ pub linear struct Net {
     priv session: Option<harness.windows.winhttp.Handle>
     priv hosts: Vec<Host>
     priv transfers: Vec<Transfer>
-    priv last_key: u64 = 0
 }
 
 /// (`WinHttpConnect` connects to nobody: it is a name and a port.)
 linear struct Host { name: str, handle: harness.windows.winhttp.Handle }
 
 linear struct Transfer {
-    /// The loop's name for it, and the port's.
     id: u64
-    key: u64
     life: harness.os.http.Life = .Asking
     handle: Option<harness.windows.winhttp.Handle>
     is_socket: bool = false
@@ -55,19 +52,17 @@ pub bundle Calls = { harness.windows.winhttp.WinHttp, harness.windows.Kernel }
 /// Starts it: `Piece`s, each after the last was `seen`, then one `Ended`.
 pub fn Net.send(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
     let packed = harness.os.http.pack(request)
-    n.begin(Transfer { id, key: 0, handle: .None, request: move request, packed })
+    n.begin(Transfer { id, handle: .None, request: move request, packed })
 }
 
 /// Opens a socket, and says the request's body on it. Every message that comes is a `Piece`.
 pub fn Net.open(mut n: Net, id: u64, move request: harness.llm.Request) needs { Calls } {
-    let t = Transfer { id, key: 0, handle: .None, is_socket: true, request: move request }
+    let t = Transfer { id, handle: .None, is_socket: true, request: move request }
     if std.mem.take(mut t.request.body) is .Some(first) { t.out.push(move first) }
     n.begin(move t)
 }
 
 priv fn Net.begin(mut n: Net, move t: Transfer) needs { Calls } {
-    n.last_key += 1
-    t.key = n.last_key
     n.transfers.push_linear(move t)
     n.ask(n.transfers.len() - 1)
 }
@@ -120,10 +115,10 @@ priv fn Net.find(n: Net, id: u64) -> Option<u64> {
 
 /// Goes on with what a callback told.
 pub fn Net.took(mut n: Net, packet: harness.windows.Packet, mut out: Vec<harness.os.Event>) needs { Calls } {
-    let key = harness.windows.nth(packet.key)
+    let id = harness.windows.nth(packet.key)
     let all = n.transfers.view_linear()
     let i: u64 = 0
-    while i < all.len() && all[i].key != key { i += 1 }
+    while i < all.len() && all[i].id != id { i += 1 }
     // (Forgotten already, when what it says was on its way.)
     if i == all.len() { return }
     let value = packet.value
@@ -206,7 +201,7 @@ const PENDING: u32 = 997
 const BAD_URL: u32 = 12005
 
 /// What WinHTTP is to call transfer `i`: `harness.windows.winhttp.tell` takes it apart.
-priv fn Net.context(n: Net, i: u64) -> u64 { n.port << 32 | n.transfers[i].key }
+priv fn Net.context(n: Net, i: u64) -> u64 { n.port << 32 | n.transfers[i].id }
 
 /// Sends the request, on a handle of its own.
 priv fn Net.ask(mut n: Net, i: u64) needs { Calls } {

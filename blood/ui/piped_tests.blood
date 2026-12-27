@@ -1,12 +1,8 @@
 namespace harness.piped
 
 /// A line for the hub said, and what it says back.
-fn hears(mut p: Piped, tells: [harness.proto.Tell]) needs { std.test.Asserts } {
-    for t in tells {
-        let b = std.bytes.Bytes.new()
-        harness.proto.put_tell(mut b, t)
-        assert p.receive(b)
-    }
+fn hears(mut p: Piped, tells: [harness.proto.Tell]) {
+    for t in tells { p.told(t.clone()) }
 }
 
 test "a line in, its answer out" {

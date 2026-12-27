@@ -39,10 +39,8 @@ pub struct Log {
     /// The number of its last entry, and the one that the next follows.
     last: u64 = 0
     head: u64 = 0
-    /// For each message of the agent's log its entry,
+    /// For each message of the agent's log its entry.
     entries: Vec<u64> = []
-    /// and which summary that log begins with.
-    summary: u64 = 0
     said: About = About {}
     /// Why nothing is written any more.
     pub broken: str = ""
@@ -61,7 +59,7 @@ priv fn file(dir: str, name: str) -> str { "$dir/$name.jsonl" }
 pub fn Log.fork(l: Log) -> Log {
     let from = if l.head == 0 { l.from.clone() } else { Option<From>.Some(From { session: l.name.clone(), entry: l.head }) }
     // (Messages of another file are entry 0 here: what this one goes on from.)
-    Log { dir: l.dir.clone(), cwd: l.cwd.clone(), entries: [0 for _ in l.entries], summary: l.summary, from }
+    Log { dir: l.dir.clone(), cwd: l.cwd.clone(), entries: [0 for _ in l.entries], from }
 }
 
 // ── writing ─────────────────────────────────────────────────────────────────
@@ -77,12 +75,11 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
     let w = std.bytes.Bytes.new()
     if l.name.is_empty() { l.begin(mut w) }
     a.history = l.path()
-    if a.summaries != l.summary {
-        l.entries.clear()
-        l.summary = a.summaries
-    } else if from < l.entries.len() {
+    // (Only a summary changes all of it. It goes on from what it sums up.)
+    let is_summed = from == 0 && !l.entries.is_empty()
+    if from < l.entries.len() {
+        if !is_summed { l.head = l.entries[from - 1] }
         l.entries.truncate(from)
-        l.head = if from == 0 { 0 } else { l.entries[from - 1] }
     }
     if about.model != l.said.model || about.effort != l.said.effort {
         l.open(mut w, "model")
@@ -91,11 +88,7 @@ pub fn Log.save(mut l: Log, mut a: harness.agent.Agent, about: About) needs { Di
         w.push_str("}\n")
     }
     for i in from..to {
-        if i == a.began {
-            l.open(mut w, "turn")
-            w.push_str("}\n")
-        }
-        l.open(mut w, if i == 0 && a.summaries > 0 { "summary" } else { "message" })
+        l.open(mut w, if i == 0 && is_summed { "summary" } else if i == a.began { "turn" } else { "message" })
         match a.log[i] {
             .User(parts) => harness.json.field(mut w, "user", parts),
             .Assistant(reply) => harness.json.field(mut w, "reply", reply),
@@ -286,7 +279,7 @@ pub struct Loaded {
 }
 
 /// A message on the way back.
-priv struct Old { message: harness.llm.Message, entry: u64, begins: bool = false, is_summary: bool }
+priv struct Old { message: harness.llm.Message, entry: u64, begins: bool, is_summary: bool }
 
 /// The session `l` as it was at `at`, to go on from there.
 pub fn load_at(l: Log, at: Place) -> Loaded needs { Disk } fails { harness.os.Trouble } { load(l.state(), at, l.name)? }
@@ -308,10 +301,9 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
                 about.model = line.model.clone()
                 about.effort = line.effort.clone()
             },
-            "turn" => if old.len() > 0 { old[old.len() - 1].begins = true },
-            "message" | "summary" => {
+            "message" | "turn" | "summary" => {
                 let message: harness.llm.Message = if line.reply is .Some(r) { .Assistant(r.clone()) } else if line.tools.is_empty() { .User(line.user.clone()) } else { .Tools(line.tools.clone()) }
-                old.push(Old { message: move message, entry: if at == own { line.id } else { 0 }, is_summary: line.kind == "summary" })
+                old.push(Old { message: move message, entry: if at == own { line.id } else { 0 }, begins: line.kind == "turn", is_summary: line.kind == "summary" })
                 bytes += size
                 if seen is .None && line.kind == "summary" {
                     seen = .Some(old.len())
@@ -326,7 +318,6 @@ pub fn load(state: Option<str>, from: Place, own: str) -> Loaded needs { Disk } 
     let path = file(l.dir, from.file)
     let first = first(path)?
     l.cwd = first.cwd
-    l.summary = if seen is .Some(_) { 1 } else { 0 }
     if from.file == own {
         l.name = own.clone()
         l.from = first.from.clone()
@@ -383,7 +374,7 @@ priv fn events(old: Vec<Old>) -> Vec<harness.proto.Event> {
                         .Text => out.push(.Text(b.text.clone())),
                         .Thinking => out.push(.Thinking(b.text.clone())),
                         .Call => {
-                            out.push(.Started { nth, title: harness.tool.title(b.name, b.text) })
+                            out.push(.Started { nth, title: harness.tool.title(harness.tool.read(b.name, b.text), b.name, b.text) })
                             nth += 1
                         }
                         .Raw => {}
@@ -409,11 +400,8 @@ pub fn Log.points(l: Log) -> Vec<(Place, str)> needs { Disk } {
     let out: Vec<(Place, str)> = []
     // (Nothing said yet: where it goes on from.)
     let end = if !l.name.is_empty() { Place { file: l.name.clone(), entry: l.head } } else if l.from is .Some(f) { Place { file: f.session.clone(), entry: f.entry } } else { return out }
-    let said = ""
     let _ = try walk(l.dir, end, { line, at, _ =>
-        if line.kind == "message" {
-            if !line.user.is_empty() { said = harness.text.join(line.user, "\n") }
-        } else if line.kind == "turn" { out.push((Place { file: at.clone(), entry: line.parent }, said.clone())) }
+        if line.kind == "turn" { out.push((Place { file: at.clone(), entry: line.parent }, harness.text.join(line.user, "\n"))) }
         out.len() == 100
     })
     out.reverse()

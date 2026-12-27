@@ -404,15 +404,15 @@ pub fn warmed(to: Provider, body: [u8]) -> Usage fails { Error } {
             }
         }
     } catch { harness.json.Bad { .. } => fail Error { message: UNREADABLE } }
-    to.charge(mut d.reply)
+    d.reply.charge()
     d.reply.usage
 }
 
 const UNREADABLE: str = "the server's answer is unreadable"
 
 /// Fills in what the reply cost.
-pub fn Provider.charge(p: Provider, mut r: Reply) {
-    match p.facts(r.model).price {
+pub fn Reply.charge(mut r: Reply) {
+    match harness.models.facts(r.base, r.model).price {
         .None => r.usage.priced = false,
         .Some(price) => r.usage.cost = price.of(r.usage),
     }
@@ -473,17 +473,22 @@ pub fn Draft.bytes(mut d: Draft, src: [u8], mut show: Vec<Delta>) fails { Error 
     let at: u64 = 0
     while !d.is_done && d.sse.step(src, mut at) {
         let data = std.mem.take(mut d.sse.data)
-        if std.bytes.starts_with(data, "[DONE]") { continue }
-        try {
-            match d.reply.api {
-                .Anthropic => d.anthropic(data, mut show)?,
-                .OpenAi => d.openai(data, mut show)?,
-            }
-        } catch {
-            harness.json.Bad { .. } => fail Error { message: UNREADABLE },
-            _ => ?,
-        }
+        d.event(data, mut show)?
         d.sse.data = move data
+    }
+}
+
+/// One event of it.
+pub fn Draft.event(mut d: Draft, data: [u8], mut show: Vec<Delta>) fails { Error } {
+    if d.is_done || std.bytes.starts_with(data, "[DONE]") { return }
+    try {
+        match d.reply.api {
+            .Anthropic => d.anthropic(data, mut show)?,
+            .OpenAi => d.openai(data, mut show)?,
+        }
+    } catch {
+        harness.json.Bad { .. } => fail Error { message: UNREADABLE },
+        _ => ?,
     }
 }
 

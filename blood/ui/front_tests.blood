@@ -150,9 +150,9 @@ test "leaving in the middle of a reply is asked about" {
         let d = desk(110, 20)
         d.keys("one\r")
         d.keys("\x04")
-        assert d.f.quit is .None && d.last(2).contains("› keep it running in the background  /resume gets back to it")
+        assert d.f.at is .Here && d.last(2).contains("› keep it running in the background  /resume gets back to it")
         d.keys("\r")
-        assert d.f.quit == .Some(.Background)
+        assert d.f.at == .Left { background: true }
         d.f.end()
         d.look()
         assert d.all().contains("still running in the background")
@@ -165,7 +165,7 @@ test "whatever happens, the screen is what it would be painted anew" {
             let d = desk(20 + t.pick(50), 6 + t.pick(14))
             let ok = true
             for _ in 0..t.pick(50) {
-                if d.f.quit is .Some(_) { break }
+                if d.f.at is .Left { .. } { break }
                 let keys = ["a", "hello ", "é漢", "\r", "\r", "\x1b", "\x1b[A", "\x1b[B", "/m", "/effort\r", "/model\r", "/usage\r", "\x04", "\x03", "\t", "\x12", "\x15", "\n"]
                 let text = harness.text.test_text(mut t, 6)
                 let nth = t.pick(2)
@@ -198,14 +198,14 @@ test "Ctrl+Z ends the input on an empty line, or stops the program where a shell
     provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 12)
         d.keys("kept\x1a")
-        assert d.f.quit is .None && !d.f.suspend
+        assert d.f.at is .Here
         d.f.jobs = true
         d.keys("\x1a")
-        assert d.f.suspend
+        assert d.f.at is .Stopped
         d.f.resumed()
         d.f.jobs = false
         d.keys("\x15\x1anever read")
-        assert d.f.quit == .Some(.Ask) && d.f.editor.buf.text.is_empty()
+        assert d.f.at == .Left { background: false } && d.f.editor.buf.text.is_empty()
     }
 }
 

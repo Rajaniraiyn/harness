@@ -15,12 +15,11 @@ pub bundle Disk = { harness.os.Files, std.sys.Clock }
 const IDLE: u64 = 10 * SECOND
 /// How long a new connection may take to say what it wants.
 const GREETING: u64 = 10 * SECOND
-/// How long the providers may take to list their models, and how much of a list is worth reading.
+/// How long a request beside the turn may take, and how much of what it gets, as of a list of models,
+/// is worth reading.
 const LISTING: u64 = 20 * SECOND
 const MAX_PAGES: u64 = 20
 const MAX_PAGE: u64 = 4 << 20
-/// The longest response to a prompt that is only kept warm.
-const MAX_WARMED: u64 = 1 << 20
 /// Bytes a viewer may be behind before the turn waits for it, as it would for a terminal of its own.
 const BEHIND: u64 = 1 << 20
 /// Bytes of the first message that name the session.
@@ -41,12 +40,13 @@ pub struct Conn {
     pub id: u64
     /// For it to read.
     pub out: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// Once that is sent, the connection closes.
+    /// It has yet to take what it was sent.
+    pub sending: bool = false
+    /// Once all is sent, the connection closes.
     pub closing: bool = false
     typed: harness.proto.Reader = harness.proto.Reader.new()
-    /// The session it watches, 0: none yet; and its number there.
+    /// The session it watches, 0: none yet.
     session: u64 = 0
-    viewer: u64 = 0
     /// When it connected.
     since: u64
     /// It waits for the models.
@@ -121,13 +121,11 @@ pub fn Hub.new(background: bool, move machine: harness.os.Machine, now: u64) -> 
 
 // ── from outside ────────────────────────────────────────────────────────────
 
-/// Somebody connected; the number of the connection.
-pub fn Hub.connect(mut h: Hub, now: u64) -> u64 needs { Disk } {
+/// Somebody connected.
+pub fn Hub.connect(mut h: Hub, conn: u64, now: u64) needs { Disk } {
     h.io.now = now
-    let id = h.io.id()
-    h.io.conns.push(Conn { id, since: now })
+    h.io.conns.push(Conn { id: conn, since: now })
     h.settle()
-    id
 }
 
 /// It sent this, cut anywhere.
@@ -224,7 +222,7 @@ fn Hub.settle(mut h: Hub) needs { Disk } {
         if h.sessions[i].works_for is .Some(_) { continue }
         h.sessions[i].save(mut h.io)
         let s = h.sessions[i].id
-        let keep = h.background && !h.sessions[i].quit && (h.sessions[i].is_busy() || !h.sessions[i].log.events.is_empty())
+        let keep = h.background && (h.sessions[i].is_busy() || !h.sessions[i].log.events.is_empty())
         if h.io.viewers(s) == 0 && !keep { h.end(s, true) }
     }
     let busy = !h.io.conns.is_empty()
@@ -251,8 +249,8 @@ fn Hub.pass_on(mut h: Hub, move n: News) needs { Disk } {
             h.next += 1
             let s = h.sessions[i].another(h.next, move agent)
             s.works_for = .Some((by, nth))
-            s.queue.push((harness.proto.NOBODY, move task))
-            s.queue.push((harness.proto.NOBODY, REPORT.clone()))
+            s.agent.say(harness.proto.NOBODY, task)
+            s.agent.say(harness.proto.NOBODY, REPORT)
             h.sessions.push(move s)
         }
         .Line { to, nth, text } => if h.find(to) is .Some(i) { h.sessions[i].tell(.Output { nth, text: move text }, mut h.io) },
@@ -275,26 +273,25 @@ fn Hub.pass_on(mut h: Hub, move n: News) needs { Disk } {
 fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { Disk } {
     let .Some(c) = h.io.at(conn) else { return }
     let at = h.find(h.io.conns[c].session)
-    match ask {
-        .Open(open) => {
-            if at is .Some(_) { return h.io.tell(conn, .Answer("already open")) }
-            let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(open.env)
-            match move config {
-                .Err(e) => h.refuse(conn, e.why),
-                .Ok(config) => h.open(conn, open, config),
-            }
+    if ask is .Open(open) {
+        if at is .Some(_) { return h.io.tell(conn, .Answer("already open")) }
+        let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(open.env)
+        return match move config {
+            .Err(e) => h.refuse(conn, e.why),
+            .Ok(config) => h.open(conn, open, config),
         }
+    }
+    let .Some(i) = at else { return h.refuse(conn, "the session has to be opened first") }
+    match ask {
         .Attach(which) => {
-            let .Some(from) = at else { return h.refuse(conn, "the session has to be opened first") }
             let to = match which { .Running(n) => h.find(n), .Saved(name) => h.sessions.find_index({ s => s.kept.name == name }) }
             // (Nobody has it already.)
-            if to is .None && which is .Saved(name) { to = h.resume(from, name) }
-            if to is .None || h.sessions[to ?? 0].works_for is .Some(_) || to == .Some(from) { return h.io.tell(conn, .Answer("no other session of that name")) }
+            if to is .None && which is .Saved(name) { to = h.resume(i, name) }
+            if to is .None || h.sessions[to ?? 0].works_for is .Some(_) || to == .Some(i) { return h.io.tell(conn, .Answer("no other session of that name")) }
             h.io.conns[c].wants = false
             h.join(to ?? 0, conn)
         }
         .Fork => {
-            let .Some(i) = at else { return h.refuse(conn, "the session has to be opened first") }
             if h.sessions[i].is_busy() { return h.io.tell(conn, .Answer("a reply is under way")) }
             h.next += 1
             let s = h.sessions[i].another(h.next, h.sessions[i].agent.fork(""))
@@ -307,14 +304,17 @@ fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { Disk } {
             h.join(h.sessions.len() - 1, conn)
             h.io.tell(conn, .Event(.Note("forked; /resume $from gets back")))
         }
-        .Sessions => {
-            let .Some(i) = at else { return h.refuse(conn, "the session has to be opened first") }
-            h.io.tell(conn, .Sessions(h.list(i)))
+        .Sessions => h.io.tell(conn, .Sessions(h.list(i))),
+        .Quit => {
+            h.io.conns[c].session = 0
+            h.io.conns[c].closing = true
+            let session = h.sessions[i].id
+            if h.io.viewers(session) == 0 {
+                h.sessions[i].save(mut h.io)
+                h.end(session, true)
+            }
         }
-        _ => {
-            let .Some(i) = at else { return h.refuse(conn, "the session has to be opened first") }
-            h.sessions[i].asked(conn, ask, mut h.io)
-        }
+        _ => h.sessions[i].asked(conn, ask, mut h.io),
     }
 }
 
@@ -351,8 +351,13 @@ fn Hub.resume(mut h: Hub, from: u64, name: str) -> Option<u64> needs { Disk } {
     let s = h.sessions[from].another(h.next, harness.agent.Agent.new(h.sessions[from].providers[0].clone(), h.prompt(old.log.cwd)))
     s.cwd = old.log.cwd.clone()
     s.title = old.about.title.clone()
+    let about = old.about.clone()
     s.load(move old)
-    if !s.has_model() && h.sessions[from].has_model() { let _ = try s.select(h.sessions[from].model().name, true, h.io) }
+    for i in 0..s.agent.log.len() { if s.agent.log[i] is .Assistant(r) { s.agent.total.add(r.usage) } }
+    if !about.model.is_empty() {
+        let (at, m) = s.resolve(about.model)
+        let _ = try s.set_model(h.sessions[from].providers[at], m, about.effort, true, h.io)
+    } else if h.sessions[from].has_model() { let _ = try s.select(h.sessions[from].model().name, true, h.io) }
     h.sessions.push(move s);
     .Some(h.sessions.len() - 1)
 }
@@ -360,14 +365,11 @@ fn Hub.resume(mut h: Hub, from: u64, name: str) -> Option<u64> needs { Disk } {
 /// Whoever comes is told the model and the log so far.
 fn Hub.join(mut h: Hub, i: u64, conn: u64) {
     let .Some(c) = h.io.at(conn) else { return }
-    h.sessions[i].next += 1
-    h.sessions[i].quit = false
     let session = h.sessions[i].id
     h.io.conns[c].session = session
-    h.io.conns[c].viewer = h.sessions[i].next
     let left: u64 = 0
     for s in h.sessions { if s.id != session && s.works_for is .None && s.cwd == h.sessions[i].cwd && h.io.viewers(s.id) == 0 { left += 1 } }
-    h.io.tell(conn, .Opened { viewer: h.sessions[i].next, background: h.background, left })
+    h.io.tell(conn, .Opened { viewer: conn, background: h.background, left })
     h.io.tell(conn, .Model(h.sessions[i].model()))
     for e in h.sessions[i].log.events { h.io.tell(conn, .Event(e.clone())) }
 }
@@ -393,12 +395,12 @@ fn Hub.list(h: Hub, at: u64) -> Vec<harness.proto.Info> needs { Disk } {
 pub fn Hub.is_sound(h: Hub) -> bool {
     for s in h.sessions {
         if !s.agent.is_sound() || !s.log.is_sound() { return false }
-        // What the turn has to take along is on record.
-        if s.agent.is_busy() && s.agent.said.len() != s.queue.len() { return false }
+        // Whatever a request took was shown.
+        if !s.agent.heard.is_empty() { return false }
         // A turn waits for something: a response, its commands, the time.
         let waited = s.hired > 0 || s.runs.any({ r => r.nth is .Some(_) })
         let waits = match s.agent.state { 
-            .Idle => s.fetch == 0 && !waited && s.retry == harness.os.NEVER && s.summing is .None,
+            .Idle => s.fetch == 0 && !waited && s.retry == harness.os.NEVER,
             .Calling(_) => s.fetch != 0,
             .Waiting(_) => s.retry != harness.os.NEVER,
             .Running => waited,

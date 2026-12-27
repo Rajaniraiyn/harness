@@ -26,8 +26,8 @@ conversations. The logic is pure and is told what happens; the system does what 
   a drive letter, or look for a shell or a home: they are told, and take paths apart with
   `harness.os.path`.
 - **A part is written per system only if Blood's `std` has none that is as good**, in size and in
-  speed. The clock, arguments and the environment are `std`'s. Files are ours on Windows: `std`'s
-  are 79 KB of the program there, ours a few; `Files.Std` puts the same service on `std`.
+  speed. The clock is `std`'s. Files, arguments and the environment are ours on Windows: `std`'s
+  are 95 KB of the program there, ours a few; `Files.Std` puts the same service on `std`.
 
 ## Layers and effects
 
@@ -40,6 +40,9 @@ conversations. The logic is pure and is told what happens; the system does what 
   an implementation or hold its state. `System` is a `linear` struct that only `main` opens and closes.
 - **What answers at once is a service**: `Files`, and Blood's own `Clock`. Code says in `needs` that it
   uses them, `main` picks the layers, tests put `Files.Std` on a file system in memory.
+- **A hub is always on the other side**, also where it is inside the program: what one side does
+  (`Send`, `Heard`, `Close`) is what the other is told (`Said`, `Sent`, `Gone`). `Server.near` turns one
+  into the other, and no front end can tell the difference.
 - **One loop, one place to wait.** `turn` waits on the queue the system has for that (Windows: a
   completion port, to which HTTP, pipes and jobs report by themselves). No file stays open, either.
   The loop owns all state: no locks, no channels, no thread per source. Idle, nothing wakes. Blood's

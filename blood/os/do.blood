@@ -3,7 +3,8 @@
 /// is to be done, waits until the clock says so much at most, and tells what came.
 namespace harness.os
 
-/// Nothing of it waits; what comes of it is an `Event`.
+/// Nothing of it waits; what comes of it is an `Event`. No two requests or commands ever have the same
+/// `id`.
 pub enum Do {
     /// Start a request: `Piece`s, then one `Ended`.
     Fetch { id: u64, request: harness.llm.Request }

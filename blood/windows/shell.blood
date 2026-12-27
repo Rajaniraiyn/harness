@@ -9,12 +9,10 @@ pub linear struct Programs {
     priv program: Vec<u16> = []
     priv line: Vec<u16> = []
     priv all: Vec<Program>
-    priv started: u64 = 0
 }
 
 linear struct Program {
     id: u64
-    key: u64
     life: harness.os.command.Life = harness.os.command.Life.new()
     pipe: harness.windows.Pipe
     job: harness.windows.Handle<harness.windows.Job>
@@ -89,7 +87,7 @@ priv fn Programs.find(ps: Programs, id: u64) -> Option<u64> { ps.all.find_index 
 /// Goes on with what the port told.
 pub fn Programs.took(mut ps: Programs, packet: harness.windows.Packet, mut out: Vec<harness.os.Event>) needs { harness.windows.Kernel, std.sys.Clock } {
     let key = harness.windows.nth(packet.key)
-    let .Some(i) = ps.all.find_index({ p => p.key == key / 2 }) else {
+    let .Some(i) = ps.all.find_index({ p => p.id == key / 2 }) else {
         if key % 2 == 0 { harness.windows.forget(packet) }
         return
     }
@@ -170,18 +168,16 @@ priv fn Programs.tell(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) 
 priv fn Programs.forget(mut ps: Programs, i: u64) needs { harness.windows.Kernel } { if ps.all.try_remove(i) is .Some(p) { p.close() } }
 
 priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, command: str, cwd: str, env: Vec<str>) needs { harness.windows.Kernel } fails { harness.windows.Refused } {
-    ps.started += 1
-    let key = ps.started
     let input = harness.windows.input("$command\n$AFTER")?
     defer input.close()
-    let (pipe, output) = harness.windows.output(key)?
+    let (pipe, output) = harness.windows.output(id)?
     defer output.close()
     errdefer pipe.close()
-    let job = harness.windows.job(port, harness.windows.key(PART, key * 2 + 1))?
+    let job = harness.windows.job(port, harness.windows.key(PART, id * 2 + 1))?
     errdefer job.close()
     let (process, pid) = harness.windows.start_command(ps.program, ps.line, variables(env), harness.windows.wide(cwd), input, output, job)?
-    pipe.tell(port, harness.windows.key(PART, key * 2))
-    ps.all.push_linear(Program { id, key, pipe: move pipe, job: move job, process: move process, pid })
+    pipe.tell(port, harness.windows.key(PART, id * 2))
+    ps.all.push_linear(Program { id, pipe: move pipe, job: move job, process: move process, pid })
 }
 
 /// As the system takes them: a zero after each and one after all.

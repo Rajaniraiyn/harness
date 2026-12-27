@@ -223,7 +223,7 @@ test "a line is told only what is new, if the server knows the rest" {
     // Not if anything before that changed.
     p.effort = "high"
     assert request(to(.OpenAi), p, log).follows_on() != first.says()
-    assert heard(r#"{"type":"response.completed","response":{}}"#) is .Known(_) && heard(r#"{"type":"response.created"}"#) is .More
+    assert heard(r#"{"type":"response.incomplete"}"#) is .End && heard(r#"{"type":"response.created"}"#) is .More
     assert heard(r#"{"type":"error","error":{"code":"previous_response_not_found"}}"#) is .Stale && heard(r#"{"type":"error","code":"x"}"#) is .End
 }
 

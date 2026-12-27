@@ -28,7 +28,7 @@ const REPLY: str = "event: message_start\ndata: {\"type\":\"message_start\",\"me
 priv fn ask(mut d: Desk, is_seen: bool) -> u8 needs { harness.hub.Disk } {
     let open = harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }
     let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "/tmp", cwd: "/work", env: [] }
-    let way = harness.loop.Way.new(.None, move machine, std.sys.Clock.now())
+    let way = harness.loop.Way.new(false, move machine, std.sys.Clock.now())
     harness.loop.answer(mut way, open, "2+2?", { move todo, _until => d.turn(move todo, is_seen) })
 }
 
@@ -39,5 +39,69 @@ test "a question on a pipe gets its answer, and the program ends" {
         assert d.shown == "four\n" && d.asked == 1
         // Nobody is there to read it.
         assert ask(mut d, false) == 1
+    }
+}
+
+/// Somebody at a terminal, who types a line whenever there is nothing else, and then closes it.
+struct Seat { keys: Vec<str>, shown: str = "", listed: u64 = 0, stopped: Vec<str> = [], is_lost: bool = false }
+
+priv fn Seat.turn(mut d: Seat, move todo: Vec<harness.os.Do>, until: u64) -> Vec<harness.os.Event> {
+    let out: Vec<harness.os.Event> = []
+    for x in move todo {
+        match move x {
+            .Fetch { id, .. } => {
+                d.listed += 1
+                out.push(.Ended { id, error: .Some(harness.llm.Error { message: "no list" }) })
+            }
+            .Show(text) => d.shown.push(text),
+            .Suspend => {
+                d.stopped.push(d.shown.clone())
+                out.push(.Resumed)
+            }
+            _ => {}
+        }
+    }
+    if d.is_lost { out.push(.Gone { conn: harness.os.HUB }) }
+    if out.is_empty() && until != 0 {
+        if d.keys.is_empty() { out.push(.Closed) } else {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(d.keys.try_remove(0) ?? "")
+            out.push(.Typed { bytes: move bytes })
+        }
+    }
+    out
+}
+
+priv fn sit(mut d: Seat) -> u8 needs { harness.hub.Disk } {
+    let open = harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }
+    let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "/tmp", cwd: "/work", env: [] }
+    let way = harness.loop.Way.new(d.is_lost, move machine, std.sys.Clock.now())
+    let front = harness.front.Front.new(harness.paint.Caps {}, harness.paint.Size { cols: 60, rows: 12 }, "/work", harness.edit.History.new())
+    front.jobs = true
+    harness.loop.talk(mut way, mut front, open, "", { _ => {} }, { move todo, until => d.turn(move todo, until) })
+}
+
+test "what a key asks of the hub is asked before the next key" {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Live } {
+        let d = Seat { keys: ["/model "] }
+        assert sit(mut d) == 0
+        assert d.listed == 1 && harness.text.has(d.shown, "no list")
+    }
+}
+
+test "Ctrl+Z leaves the screen to the shell, and all is there again behind it" {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Live } {
+        let d = Seat { keys: ["kept", "\u{1a}"] }
+        assert sit(mut d) == 0
+        assert d.stopped.len() == 1 && d.stopped[0].ends_with("\r\n\u{1b}[J")
+        assert harness.text.has(d.shown[d.stopped[0].len()..], "kept")
+    }
+}
+
+test "a hub that is gone is told, and is no success" {
+    provide { std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Live } {
+        let d = Seat { keys: [], is_lost: true }
+        assert sit(mut d) == 1
+        assert harness.text.has(d.shown, "the hub is gone")
     }
 }

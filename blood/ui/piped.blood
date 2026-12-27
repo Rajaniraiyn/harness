@@ -19,7 +19,6 @@ enum For {
 pub struct Piped {
     pub core: harness.front.Core = harness.front.Core.new()
     pub out: str = ""
-    priv heard: harness.proto.Reader = harness.proto.Reader.new()
     priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
     priv lines: Vec<str> = []
     priv at: For = .Nothing
@@ -98,16 +97,15 @@ priv fn Piped.state(mut p: Piped, id: harness.command.Id) {
     for l in harness.command.state(id, p.core.model, p.core.offers) { p.print(l) }
 }
 
-/// From the hub, cut anywhere. `false`: that made no sense.
-pub fn Piped.receive(mut p: Piped, bytes: [u8]) -> bool {
-    p.heard.push(bytes)
-    while p.heard.tell() is .Some(t) { p.told(t) }
+/// The hub says this.
+pub fn Piped.told(mut p: Piped, move tell: harness.proto.Tell) {
+    let t = move tell
+    let _ = p.core.heard(mut t)
+    p.hear(t)
     p.next()
-    !p.heard.is_bad()
 }
 
-priv fn Piped.told(mut p: Piped, tell: harness.proto.Tell) {
-    let _ = p.core.heard(tell)
+priv fn Piped.hear(mut p: Piped, tell: harness.proto.Tell) {
     match p.at {
         .Nothing => {},
         .Reply { heard, open } => if tell is .Event(e) { p.reply(e, heard, open) },

@@ -220,7 +220,7 @@ pub fn change_of(id: Id, argument: str) -> harness.proto.Change {
 }
 
 @derive(Eq)
-pub enum Picked { No, Bell, Changed, Closed, Chosen(str) }
+pub enum Picked { Stays, Bell, Closed, Chosen(str) }
 
 pub struct Picker {
     pub question: Question
@@ -262,18 +262,17 @@ priv fn Picker.narrow(mut p: Picker) {
 pub fn Picker.apply<L: harness.edit.Layout>(mut p: Picker, a: harness.edit.Action, mut rows: L) -> Picked {
     if a is .Dismiss | .Interrupt | .Eof { return .Closed }
     // One line, and no past.
-    if a is .Newline | .HistorySearch { return .No }
+    if a is .Newline | .HistorySearch { return .Stays }
     let todo: harness.edit.Action = if a is .Paste(t) { .Paste(harness.text.swap(t, "\n", " ")) } else { a.clone() }
     let sel = p.editor.menu.sel
     let pick = if todo is .Accept | .Complete && p.editor.menu.is_open() { p.editor.menu.items[sel].insert.clone() } else { "" }
     match p.editor.apply(todo, mut rows, 1) {
-        .Nothing => .No,
         .Completed => .Chosen(move pick),
         .Submit(text) => if p.question.free && !text.trim().is_empty() { .Chosen(text.trim().clone()) } else { .Bell },
         .Bell => .Bell,
         _ => {
             p.narrow();
-            .Changed
+            .Stays
         },
     }
 }

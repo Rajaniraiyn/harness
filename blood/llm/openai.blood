@@ -278,9 +278,7 @@ pub fn Request.message(r: Request, only_new: bool) -> std.bytes.Bytes {
 pub enum Heard {
     /// The reply goes on.
     More,
-    /// That was all, and the server remembers it by this name.
-    Known(str),
-    /// That was all, and it is not remembered.
+    /// It failed, and the server does not remember it.
     End,
     /// The line is too old, or the server has forgotten: nothing was done. Another line takes the
     /// whole request.
@@ -290,7 +288,6 @@ pub enum Heard {
 pub fn heard(message: [u8]) -> Heard {
     let all = Option<harness.json.Value>.Some(harness.json.Value.known(message))
     match harness.json.kind(all) {
-        "response.completed" => .Known(harness.json.Read.read(harness.json.member(harness.json.member(all, "response"), "id"))),
         "error" => {
             let all = harness.text.of(message)
             if harness.text.has(all, "previous_response_not_found") || harness.text.has(all, "websocket_connection_limit_reached") { .Stale } else { .End }

@@ -6,59 +6,56 @@ namespace harness.loop
 const SECOND: u64 = 1_000_000_000
 /// How long the hub may take to stop what a session runs.
 const GOODBYE: u64 = 2 * SECOND
-/// Bytes sent at once.
-const PIECE: u64 = 65_536
 
 // ── the way to a hub ────────────────────────────────────────────────────────
 
 pub struct Way {
-    /// To the user's hub; none: `own` is the hub, and ends with us.
-    far: Option<u64> = .None
+    /// The hub is the user's; else it is `own`, and ends with us.
+    is_far: bool
     own: harness.server.Server
-    /// In `own`.
-    conn: u64 = 0
     /// The connection has yet to take what it was given.
     sending: bool = false
     /// For the hub, and from it.
     asks: std.bytes.Bytes = std.bytes.Bytes.new()
-    tells: std.bytes.Bytes = std.bytes.Bytes.new()
+    tells: harness.proto.Reader = harness.proto.Reader.new()
     broken: bool = false
     /// For the system.
     todo: Vec<harness.os.Do> = []
 }
 
-pub fn Way.new(far: Option<u64>, move machine: harness.os.Machine, now: u64) -> Way needs { harness.hub.Disk } {
+pub fn Way.new(is_far: bool, move machine: harness.os.Machine, now: u64) -> Way needs { harness.hub.Disk } {
     let own = harness.server.Server.new(false, move machine, now)
-    let conn = if far is .None { own.hub.connect(now) } else { 0 }
-    Way { far, own: move own, conn }
+    if !is_far { own.hub.connect(harness.os.HUB, now) }
+    Way { is_far, own: move own }
 }
 
-/// Moves what there is.
-priv fn Way.work(mut w: Way, now: u64) needs { harness.hub.Disk } {
-    if w.far is .Some(conn) {
-        if !w.sending && !w.asks.is_empty() {
-            w.sending = true
-            w.todo.push(.Send { conn, bytes: std.mem.take(mut w.asks) })
-        }
-        return
+/// The next thing the hub says.
+priv fn Way.tell(mut w: Way) -> Option<harness.proto.Tell> {
+    let t = w.tells.tell()
+    if w.tells.is_bad() { w.broken = true }
+    t
+}
+
+/// What to ask of the hub, and to show.
+priv fn Way.give(mut w: Way, mut asks: Vec<harness.proto.Ask>, mut out: str) {
+    harness.proto.send(std.mem.take(mut asks), mut w.asks)
+    if !out.is_empty() { w.todo.push(.Show(std.mem.take(mut out))) }
+}
+
+priv fn Way.turn(mut w: Way, until: u64, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> Vec<harness.os.Event> needs { harness.hub.Disk } {
+    if !w.sending && !w.asks.is_empty() {
+        w.sending = true
+        w.todo.push(.Send { conn: harness.os.HUB, bytes: std.mem.take(mut w.asks) })
     }
-    if !w.asks.is_empty() {
-        w.own.hub.receive(w.conn, w.asks, now)
-        w.asks.clear()
-    }
-    w.own.work(mut w.todo)
-    for c in mut w.own.hub.io.conns {
-        if w.tells.is_empty() { std.mem.swap(mut w.tells, mut c.out) }
-        if c.closing { w.broken = true }
-    }
+    let todo = std.mem.take(mut w.todo)
+    if w.is_far { turn(move todo, until) } else { w.own.near(move todo, until, turn) }
 }
 
 /// An event, if it is of the hub; else it is given back.
-priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> needs { harness.hub.Disk } {
-    if w.far is .None { return w.own.heard(move event, now) }
+priv fn Way.heard(mut w: Way, move event: harness.os.Event) -> Option<harness.os.Event> {
     match move event {
         .Said { conn, bytes } => {
-            if w.tells.is_empty() { w.tells = move bytes } else { w.tells.push_bytes(bytes) }
+            w.tells.push(bytes)
             w.todo.push(.Heard(conn))
         }
         .Sent { .. } => w.sending = false,
@@ -68,24 +65,16 @@ priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<
     .None
 }
 
-priv fn Way.tick(mut w: Way, now: u64) needs { harness.hub.Disk } { if w.far is .None && now >= w.own.hub.deadline() { w.own.hub.tick(now) } }
-
-priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.hub.deadline() } else { harness.os.NEVER } }
-
-/// Everything asked for is on its way.
-priv fn Way.is_said(w: Way) -> bool { w.asks.is_empty() && !w.sending }
-
 /// Ends the session, or leaves it to the hub. `false`: nobody saw the last of it.
 priv fn Way.leave(mut w: Way, stop: bool, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> bool needs { harness.hub.Disk } {
     let is_seen = true
     if stop { harness.proto.send([.Quit], mut w.asks) }
     let end = std.sys.Clock.now() + GOODBYE
     loop {
-        w.work(std.sys.Clock.now())
-        w.tells.clear()
+        while w.tell() is .Some(_) {}
         // (The hub closes the connection of a session that quit.)
-        let is_over = w.broken || w.far is .None || (!stop && w.is_said()) || std.sys.Clock.now() >= end
-        for e in move turn(std.mem.take(mut w.todo), if is_over { 0 } else { end }) { if w.heard(move e, std.sys.Clock.now()) is .Some(.Unwanted) { is_seen = false } }
+        let is_over = w.broken || (!stop && w.asks.is_empty() && !w.sending) || std.sys.Clock.now() >= end
+        for e in move w.turn(if is_over { 0 } else { end }, turn) { if w.heard(move e) is .Some(.Unwanted) { is_seen = false } }
         if is_over { return is_seen }
     }
 }
@@ -98,32 +87,23 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
     let started = false
     loop {
         // Whatever is there already is one picture.
-        loop {
-            f.send(mut way.asks)
-            way.work(std.sys.Clock.now())
-            if way.tells.is_empty() { break }
-            if !f.receive(way.tells) { way.broken = true }
-            way.tells.clear()
-        }
+        while way.tell() is .Some(t) { f.told(move t) }
         if !started && f.core.me != 0 {
             started = true
             f.start(first)
-            continue
         }
         if !f.keep.is_empty() { keep(std.mem.take(mut f.keep)) }
-        if way.broken || f.quit is .Some(_) { break }
-        if started {
-            f.paint()
-            way.show(mut f)
-            if f.suspend { way.todo.push(.Suspend) }
-        }
+        if way.broken || f.at is .Left { .. } { break }
+        // (Who is about to stop has left the screen to the shell.)
+        if started && f.at is .Here { f.paint() }
+        way.give(mut f.core.asks, mut f.out)
+        if f.at is .Stopped { way.todo.push(.Suspend) }
 
-        let events = turn(std.mem.take(mut way.todo), std.num.min(f.deadline(), way.deadline()))
+        let events = way.turn(f.deadline(), turn)
         let now = std.sys.Clock.now()
-        way.tick(now)
         if now >= f.deadline() { f.bytes([], now) }
         for e in move events {
-            if way.heard(move e, now) is .Some(mine) {
+            if way.heard(move e) is .Some(mine) {
                 match mine {
                     .Typed { bytes } => f.bytes(bytes, now),
                     .Resized { cols, rows } => f.resize(harness.paint.Size { cols, rows }),
@@ -137,14 +117,13 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
             }
         }
     }
-    let stop = !(f.quit is .Some(.Background))
+    let is_lost = !(f.at is .Left { .. })
+    let stop = f.at != .Left { background: true }
     f.end()
-    way.show(mut f)
+    way.give(mut f.core.asks, mut f.out)
     let _ = way.leave(stop, turn)
-    if way.broken && !stop { 1 } else { 0 }
+    if is_lost || (way.broken && !stop) { 1 } else { 0 }
 }
-
-priv fn Way.show(mut w: Way, mut f: harness.front.Front) { if !f.out.is_empty() { w.todo.push(.Show(std.mem.take(mut f.out))) } }
 
 // ── a pipe ──────────────────────────────────────────────────────────────────
 
@@ -153,20 +132,11 @@ pub fn answer(mut way: Way, open: harness.proto.Open, first: str, turn: (move Ve
     let p = harness.piped.Piped.new()
     p.start(first)
     loop {
-        loop {
-            harness.proto.send(std.mem.take(mut p.core.asks), mut way.asks)
-            way.work(std.sys.Clock.now())
-            if way.tells.is_empty() { break }
-            if !p.receive(way.tells) { way.broken = true }
-            way.tells.clear()
-        }
-        if !p.out.is_empty() { way.todo.push(.Show(std.mem.take(mut p.out))) }
+        while way.tell() is .Some(t) { p.told(move t) }
+        way.give(mut p.core.asks, mut p.out)
         if p.over || way.broken { break }
-        let events = turn(std.mem.take(mut way.todo), way.deadline())
-        let now = std.sys.Clock.now()
-        way.tick(now)
-        for e in move events {
-            if way.heard(move e, now) is .Some(mine) {
+        for e in move way.turn(harness.os.NEVER, turn) {
+            if way.heard(move e) is .Some(mine) {
                 match mine {
                     .Typed { bytes } => p.bytes(bytes),
                     .Closed => p.bytes([]),
@@ -185,67 +155,17 @@ pub fn answer(mut way: Way, open: harness.proto.Open, first: str, turn: (move Ve
 
 // ── the hub ─────────────────────────────────────────────────────────────────
 
-/// The connections by the number they have here and in the hub, and whether one is being sent to.
-struct Seat { conn: u64, id: u64, sending: bool = false }
-
 /// Until nobody has needed it for a while. (Who comes from then on finds the way closed, and starts
 /// another.)
 pub fn serve(mut s: harness.server.Server, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) needs { harness.hub.Disk } {
-    let seats: Vec<Seat> = []
-    let todo: Vec<harness.os.Do> = []
     loop {
         let now = std.sys.Clock.now()
-        s.work(mut todo)
-        let over: Vec<u64> = []
-        for c in mut s.hub.io.conns {
-            let .Some(i) = seats.find_index { x => x.id == c.id } else { continue }
-            if seats[i].sending { continue }
-            if !c.out.is_empty() {
-                seats[i].sending = true
-                todo.push(.Send { conn: seats[i].conn, bytes: cut(mut c.out) })
-            } else if c.closing {
-                over.push(seats[i].conn)
-            }
-        }
-        for conn in over {
-            todo.push(.Close(conn))
-            gone(mut s, mut seats, conn, now)
-        }
+        let todo: Vec<harness.os.Do> = []
+        s.work(now, mut todo)
         let is_over = s.hub.is_over(now)
-        let events = turn(std.mem.take(mut todo), if is_over { 0 } else { s.hub.deadline() })
+        let events = turn(move todo, if is_over { 0 } else { s.hub.deadline() })
         if is_over { return }
-        let later = std.sys.Clock.now()
-        if later >= s.hub.deadline() { s.hub.tick(later) }
-        for e in move events {
-            if s.heard(move e, later) is .Some(mine) {
-                match mine {
-                    .Joined { conn } => seats.push(Seat { conn, id: s.hub.connect(later) }),
-                    .Said { conn, bytes } => {
-                        if seats.find_index({ x => x.conn == conn }) is .Some(i) { s.hub.receive(seats[i].id, bytes, later) }
-                        todo.push(.Heard(conn))
-                    }
-                    .Sent { conn } => for x in mut seats { if x.conn == conn { x.sending = false } },
-                    .Gone { conn } => gone(mut s, mut seats, conn, later),
-                    .Unwanted => return,
-                    _ => {}
-                }
-            }
-        }
+        for e in move events { if s.heard(move e, std.sys.Clock.now()) is .Some(.Unwanted) { return } }
+        s.tick(std.sys.Clock.now())
     }
-}
-
-priv fn gone(mut s: harness.server.Server, mut seats: Vec<Seat>, conn: u64, now: u64) needs { harness.hub.Disk } {
-    let .Some(i) = seats.find_index { x => x.conn == conn } else { return }
-    s.hub.gone(seats[i].id, now)
-    let _ = seats.try_remove(i)
-}
-
-/// What to send next of it: all, unless that is a lot.
-priv fn cut(mut out: std.bytes.Bytes) -> std.bytes.Bytes {
-    if out.len() <= PIECE { return std.mem.take(mut out) }
-    let all: [u8] = out
-    let some = std.bytes.Bytes.with_capacity(PIECE)
-    some.push_bytes(all[..PIECE])
-    out.consume(PIECE)
-    some
 }

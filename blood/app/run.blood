@@ -50,7 +50,7 @@ pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side
 
 /// Be it.
 pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine, size: (u64, u64), turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
-    let far: Option<u64> = if side is .Front(_) { .Some(harness.os.HUB) } else { .None }
+    let is_far = side is .Front(_)
     match j {
         .Serve => {
             let server = harness.server.Server.new(true, move machine, std.sys.Clock.now())
@@ -58,7 +58,7 @@ pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine, 
             0
         }
         .Answer { first, open } => {
-            let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
+            let way = harness.loop.Way.new(is_far, move machine, std.sys.Clock.now())
             harness.loop.answer(mut way, open, first, turn)
         }
         .Talk { first, open } => {
@@ -72,7 +72,7 @@ pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine, 
             if length > KEPT { let _ = try harness.os.Files.replace(file, history.write()) }
             let front = harness.front.Front.new(caps, harness.paint.Size { cols, rows }, open.cwd, move history)
             front.jobs = machine.jobs
-            let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
+            let way = harness.loop.Way.new(is_far, move machine, std.sys.Clock.now())
             // (Not to have it the next time is no reason to stop.)
             harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try harness.os.Files.append(file, end(file), text) } } }, turn)
         }

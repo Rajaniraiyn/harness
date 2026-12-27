@@ -58,8 +58,8 @@ priv enum A {
     Long,
     /// The reply is complete, without calls.
     End,
-    /// Complete, with two calls. The bits say which can be run.
-    Calls(u8),
+    /// Complete, with two calls.
+    Calls,
     Retry,
     Answer(u8),
 }
@@ -90,7 +90,7 @@ priv fn sum_up(s: S, sum: Sum) -> S { sent(S { sum, under: s.last, last: .User, 
 
 /// The turn is over; what was said of a reply stays, without its calls. `told`: with its usage.
 priv fn kept(s: S, told: bool) -> S {
-    let s = S { phase: .Idle, retries: 0, queued: 0, lengths: 0, ..s }
+    let s = S { phase: .Idle, retries: 0, lengths: 0, ..s }
     if !(s.sum is .No) { return unsummed(s) }
     said(s, told)
 }
@@ -105,8 +105,7 @@ impl verify.Model<S, A> for Turn {
 
     fn actions(_m: Self, _s: S, mut out: Vec<A>) {
         // All of them, always: `step` says which mean something.
-        for a in [A.Say, A.Cancel, A.Compact, A.Fill, A.Chunk, A.Cut, A.Fail, A.Length, A.Long, A.End, A.Retry] { out.push(a) }
-        for bits in 0u8..4u8 { out.push(.Calls(bits)) }
+        for a in [A.Say, A.Cancel, A.Compact, A.Fill, A.Chunk, A.Cut, A.Fail, A.Length, A.Long, A.End, A.Calls, A.Retry] { out.push(a) }
         for n in 0u8..2u8 { out.push(.Answer(n)) }
     }
 
@@ -116,7 +115,7 @@ impl verify.Model<S, A> for Turn {
             .Say => {
                 if s.says == 0 { return .None }
                 let s = S { says: s.says - 1, ..s };
-                .Some(if s.phase is .Idle { go_on(s, true) } else { S { queued: s.queued + 1, ..s } })
+                .Some(if s.phase is .Idle { go_on(S { queued: 0, ..s }, true) } else { S { queued: s.queued + 1, ..s } })
             }
             .Compact => if s.phase is .Idle && s.replied { .Some(sum_up(s, .Stop)) } else { .None },
             .Fill => if s.phase is .Idle && !s.full { .Some(S { full: true, ..s }) } else { .None },
@@ -124,7 +123,7 @@ impl verify.Model<S, A> for Turn {
                 .Idle => .None,
                 .Running => {
                     let last: Last = if m.fault is .CancelForgetsCalls { .Calls } else { .Tools };
-                    .Some(S { phase: .Idle, open: 0, queued: 0, ..with(s, last) })
+                    .Some(S { phase: .Idle, open: 0, ..with(s, last) })
                 }
                 _ => .Some(kept(s, false)),
             },
@@ -158,16 +157,15 @@ impl verify.Model<S, A> for Turn {
                 if s.sum is .No || !s.shown { return .Some(kept(s, true)) }
                 // All there is now is the summary, and what was to be said.
                 let next = S { phase: .Idle, retries: 0, shown: false, sum: .No, under: .Nothing, last: .User, many: false, replied: false, ..s }
-                if s.sum is .Stop { return .Some(S { queued: 0, lengths: 0, ..next }) }
+                if s.sum is .Stop { return .Some(S { lengths: 0, ..next }) }
                 .Some(sent(if m.fault is .ForgetsWhatWasSaid { S { last: .Nothing, ..next } } else { next }, 0))
             }
-            .Calls(bits) => {
+            .Calls => {
                 if !calling || s.rounds == 0 { return .None }
                 let s = S { rounds: s.rounds - 1, ..s }
                 // Nobody asked for calls.
                 if !(s.sum is .No) { return .Some(kept(s, true)) }
-                let s = S { phase: .Running, retries: 0, lengths: 0, shown: false, open: bits, replied: true, ..with(s, .Calls) };
-                .Some(if bits == 0 { go_on(with(s, .Tools), false) } else { s })
+                .Some(S { phase: .Running, retries: 0, lengths: 0, shown: false, open: 3, replied: true, ..with(s, .Calls) })
             }
             .Retry => {
                 if !(s.phase is .Waiting) { return .None };
@@ -214,7 +212,7 @@ impl verify.Temporal<S, A, Pred, Law> for Turn {
     fn holds(_m: Self, p: Pred, s: S) -> bool { match p { .Busy => !(s.phase is .Idle), .Idle => s.phase is .Idle } }
     fn law(_m: Self, a: A) -> Option<Law> {
         match a {
-            .Cut | .Fail | .Length | .Long | .End | .Calls(_) => .Some(.Server),
+            .Cut | .Fail | .Length | .Long | .End | .Calls => .Some(.Server),
             .Retry => .Some(.Clock),
             .Answer(_) => .Some(.Command),
             _ => .None,
@@ -288,6 +286,11 @@ pub fn test_end(api: harness.llm.Api, stop: str) -> str {
     }
 }
 
+priv fn Agent.begin(mut a: Agent, text: str) -> Step {
+    a.say(0, text)
+    a.start()
+}
+
 priv fn last_of(a: Agent, back: u64) -> Last {
     if a.log.len() < back { return .Nothing }
     match a.log[a.log.len() - back] {
@@ -314,7 +317,8 @@ priv fn Real.apply(mut r: Real, a: A) fails { verify.Refused } {
         .Say => {
             if r.says == 0 { fail verify.Refused {} }
             r.says -= 1
-            if r.agent.is_busy() { r.agent.steer("hello") } else { let _ = r.agent.start(["hello"]) }
+            r.agent.say(0, "hello")
+            if !r.agent.is_busy() { let _ = r.agent.start() }
         }
         .Compact => {
             if r.agent.is_busy() || !r.agent.has_replied() { fail verify.Refused {} }
@@ -328,14 +332,10 @@ priv fn Real.apply(mut r: Real, a: A) fails { verify.Refused } {
         .Long => { let _ = r.agent.ended(.Some(harness.llm.Error { message: "no", too_long: true })) }
         .Length => r.see(test_end(r.api, "max_tokens")),
         .End => r.see(test_end(r.api, "end_turn")),
-        .Calls(bits) => {
+        .Calls => {
             if r.rounds == 0 { fail verify.Refused {} }
             let before = r.agent.state is .Calling(_)
-            for n in 0u64..2u64 {
-                // One of an unknown tool, or one with an input that is no JSON.
-                let good = bits & (1u8 << n.to_u8()) != 0
-                r.see(test_call(r.api, n, if good || n == 1 { "bash" } else { "wish" }, if good { "ls" } else { "a\\\"" }))
-            }
+            for n in 0u64..2u64 { r.see(test_call(r.api, n, "bash", "ls")) }
             r.see(test_end(r.api, "tool_use"))
             if before { r.rounds -= 1 }
         }
@@ -389,7 +389,7 @@ test "bugs put into the model are found" {
 
 test "the same calls with the same answers: it is told, and then stopped" {
     let a = test_agent(.OpenAi)
-    let _ = a.start(["go"])
+    let _ = a.begin("go")
     let show: Vec<harness.llm.Delta> = []
     for n in 1..=10 {
         let _ = a.bytes(test_call(.OpenAi, 0, "bash", "ls"), mut show)
@@ -403,7 +403,7 @@ test "the same calls with the same answers: it is told, and then stopped" {
 test "what is too long to read is cut, then left out" {
     let a = test_agent(.Anthropic)
     a.history = "/s/1.jsonl"
-    let _ = a.start(["go"])
+    let _ = a.begin("go")
     let show: Vec<harness.llm.Delta> = []
     let _ = a.bytes(test_call(.Anthropic, 0, "bash", "ls"), mut show)
     let _ = a.bytes(test_end(.Anthropic, "tool_use"), mut show)
@@ -411,7 +411,7 @@ test "what is too long to read is cut, then left out" {
     let _ = a.answer(0, harness.llm.Answer { text: long })
     let had: Vec<u64> = []
     for _ in 0..3 {
-        assert a.ended(.Some(harness.llm.Error { message: "no", too_long: true })) is .Send
+        assert a.ended(.Some(harness.llm.Error { message: "no", too_long: true })) is .Send(_)
         had.push(body_of(a.request()).len())
     }
     assert had[0] < 10_000 && had[1] < 3_000 && a.log.len() == 1
@@ -427,18 +427,18 @@ test "what is too long to read is known where a reply says it too" {
         (.OpenAi, r#"{"type":"error","code":"context_length_exceeded","message":"no"}"#)
     ] {
         let a = test_agent(api)
-        let _ = a.start(["go"])
+        let _ = a.begin("go")
         let show: Vec<harness.llm.Delta> = []
         let _ = a.bytes(test_call(api, 0, "bash", "ls"), mut show)
         let _ = a.bytes(test_end(api, "tool_use"), mut show)
         let _ = a.answer(0, harness.llm.Answer { text: "é".repeat(50_000) })
-        assert a.bytes("data: $event\n\n", mut show) is .Send
+        assert a.bytes("data: $event\n\n", mut show) is .Send(_)
     }
 }
 
 test "a conversation goes on where another is or was" {
     let a = test_agent(.OpenAi)
-    let _ = a.start(["go"])
+    let _ = a.begin("go")
     let show: Vec<harness.llm.Delta> = []
     for n in 0u64..2u64 { let _ = a.bytes(test_call(.OpenAi, n, "bash", "ls"), mut show) }
     let _ = a.bytes(test_end(.OpenAi, "tool_use"), mut show)
@@ -451,7 +451,7 @@ test "a conversation goes on where another is or was" {
     // The program ended in the middle of it.
     let c = test_agent(.OpenAi)
     c.resume([m.clone() for m in a.log])
-    assert c.is_sound() && c.fresh() == (2, 3) && c.start(["on"]) is .Send
+    assert c.is_sound() && c.fresh() == (2, 3) && c.begin("on") is .Send(_)
 }
 
 test "a response that is over before it says so is cut, wherever that is" {
@@ -460,11 +460,39 @@ test "a response that is over before it says so is cut, wherever that is" {
         let whole: u64 = 0
         for n in 0..=all.len() {
             let a = test_agent(api)
-            let _ = a.start(["go"])
+            let _ = a.begin("go")
             let show: Vec<harness.llm.Delta> = []
             if a.bytes(all[..n], mut show) is .Go { assert a.ended(.None) is .Pause { .. } } else { whole += 1 }
         }
         // Only with the end of its last event it is whole.
         assert whole > 0 && whole <= 2
     }
+}
+
+/// It said something, after so many tokens.
+priv fn Agent.says(mut a: Agent, tokens: u64, stop: str) -> Step {
+    let show: Vec<harness.llm.Delta> = []
+    let model = a.prompt.model.clone()
+    let _ = a.bytes("data: {\"type\":\"message_start\",\"message\":{\"model\":\"$model\",\"usage\":{\"input_tokens\":$tokens,\"output_tokens\":1,\"cache_creation\":{\"ephemeral_5m_input_tokens\":9}}}}\n\n${test_text(.Anthropic, "hi")}", mut show)
+    a.bytes("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n", mut show)
+}
+
+test "too long even for a summary: what is left says how much there was" {
+    let a = test_agent(.Anthropic)
+    let _ = a.begin("go")
+    assert a.says(900_000, "end_turn") is .Done(.Finished)
+    assert a.begin("on") is .Send(.Shortens)
+    assert a.ended(.Some(harness.llm.Error { message: "no", too_long: true })) is .Send(.Shortened(n)) && n >= 900_000
+    assert a.heard == [(0, "go"), (0, "on")] && a.is_sound()
+}
+
+test "a reply costs what its own server takes, and its word on the cache is for that one only" {
+    let a = test_agent(.Anthropic)
+    let _ = a.begin("go")
+    a.provider = harness.llm.home(.OpenAi)
+    a.provider.keeps = 0
+    assert a.says(1000, "end_turn") is .Done(.Finished)
+    assert a.turn.priced && a.turn.cost > 0
+    assert a.log[1] is .Assistant(r) && r.keeps > 0
+    assert a.keeps() == 0
 }

@@ -127,7 +127,8 @@ priv fn Real.apply(mut r: Real, a: A) needs { Disk } {
             let i = i.to_u64()
             r.comes -= 1
             let there = if r.hub.sessions.is_empty() { 0 } else { r.hub.sessions[0].id }
-            r.eyes[i] = Eyes { conn: r.hub.connect(r.now) }
+            r.eyes[i] = Eyes { conn: 1 + r.comes.to_u64() }
+            r.hub.connect(r.eyes[i].conn, r.now)
             r.ask(i, .Open(harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_COMPACT=0"] }))
             if there != 0 { r.ask(i, .Attach(.Running(there))) }
         }
@@ -193,7 +194,7 @@ priv fn Real.observe(r: Real) -> S {
     let real = r.hub.sessions[0]
     let queued: [u8; 2] = [0, 0]
     let left: u8 = 0
-    for (by, _) in real.queue { if here[0] && by == r.eyes[0].viewer { queued[0] += 1 } else if here[1] && by == r.eyes[1].viewer { queued[1] += 1 } else { left += 1 } }
+    for (by, _) in real.agent.said { if here[0] && by == r.eyes[0].viewer { queued[0] += 1 } else if here[1] && by == r.eyes[1].viewer { queued[1] += 1 } else { left += 1 } }
     // An end follows something, and something is said before the next turn does anything.
     let ends = true
     let open = false

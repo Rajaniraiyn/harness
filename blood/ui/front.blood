@@ -37,11 +37,10 @@ pub struct Core {
 
 pub fn Core.new() -> Core { Core {} }
 
-/// What is to be shown of something the hub says: it, nothing, or that the turn was stopped.
-@derive(Eq)
-pub enum Show { All, Nothing, Stopped(harness.llm.Usage) }
-
-pub fn Core.heard(mut c: Core, tell: harness.proto.Tell) -> Show {
+/// The hub says this. Whether to show it: what still comes of a turn that was stopped is not.
+pub fn Core.heard(mut c: Core, mut tell: harness.proto.Tell) -> bool {
+    // It may have come to its end by itself just now.
+    if c.turn is .Stopping && tell is .Event(.Done { usage, .. }) { tell = .Event(.Cancelled(usage)) }
     if tell is .Answer(_) | .Sure { .. } | .Usage { .. } | .Opened { .. } | .Event(.Cleared) | .Event(.Compacting { .. }) { c.waiting = false }
     match tell {
         .Opened { viewer, background, left, .. } => {
@@ -59,28 +58,22 @@ pub fn Core.heard(mut c: Core, tell: harness.proto.Tell) -> Show {
         },
         .Event(e) => return c.event(e),
         _ => {},
-    };
-    .All
+    }
+    true
 }
 
-priv fn Core.event(mut c: Core, e: harness.proto.Event) -> Show {
+priv fn Core.event(mut c: Core, e: harness.proto.Event) -> bool {
     match e {
         .Cleared => c.forget(),
         .Said { by, .. } => {
             if by == c.me && !c.unheard.is_empty() { let _ = c.unheard.try_remove(0) }
             if c.turn is .Idle { c.turn = .Running }
         },
-        .Done { usage, .. } => {
-            // It may have come to its end by itself just now.
-            let stopped = c.turn is .Stopping
-            c.turn_over()
-            if stopped { return .Stopped(usage) }
-        },
-        .Cancelled(_) | .Compacted { .. } => c.turn_over(),
-        .Compacting { .. } => if c.turn is .Idle { c.turn = .Running } else if c.turn is .Stopping { return .Nothing },
-        _ => if c.turn is .Stopping { return .Nothing },
-    };
-    .All
+        .Done { .. } | .Cancelled(_) | .Compacted { .. } => c.turn_over(),
+        .Compacting { .. } if c.turn is .Idle => c.turn = .Running,
+        _ => return !(c.turn is .Stopping),
+    }
+    true
 }
 
 priv fn Core.turn_over(mut c: Core) { c.turn = if c.unheard.is_empty() { .Idle } else { .Running } }
@@ -111,10 +104,9 @@ pub fn Core.say(mut c: Core, text: str, shown: bool) {
     c.asks.push(.Say(text.clone()))
 }
 
-priv fn Core.cancel(mut c: Core) -> bool {
+priv fn Core.cancel(mut c: Core) {
     c.turn = .Stopping
     c.asks.push(.Cancel)
-    true
 }
 
 priv fn Core.discover(mut c: Core) {
@@ -164,7 +156,18 @@ pub fn Core.run(mut c: Core, cmd: harness.command.Command) -> Then {
     .Wait
 }
 
+/// Whether the front end has the terminal.
+@derive(Copy, Eq)
+pub enum At {
+    Here,
+    /// Ctrl+Z was pressed, where there are `jobs`: stop, and call `resumed` behind it.
+    Stopped,
+    /// For good; `background`: the hub goes on with the session.
+    Left { background: bool },
+}
+
 pub struct Front {
+    pub at: At = .Here
     pub core: Core = Core {}
     pub editor: harness.edit.Editor
     /// In the place of the input, with all its keys.
@@ -172,20 +175,15 @@ pub struct Front {
     pub rows: harness.paint.Rows
     pub mentions: harness.files.Mentions
     priv keys: harness.keys.Keys = harness.keys.Keys.new()
-    priv heard: harness.proto.Reader = harness.proto.Reader.new()
     priv transcript: harness.transcript.Transcript = harness.transcript.Transcript.new()
     /// Lines that wait for the end of the turn: commands, and what comes after them.
     pub queue: Vec<str> = []
     /// For the terminal.
     pub out: str = ""
-    priv dirty: bool = true
-    pub quit: Option<Exit> = .None
     /// What was typed and is in no history yet, as its file has it.
     pub keep: str = ""
     /// The shell can stop programs and let them go on.
     pub jobs: bool = false
-    /// Ctrl+Z was pressed, where there are `jobs`: stop, and call `resumed` behind it.
-    pub suspend: bool = false
 }
 
 pub fn Front.new(caps: harness.paint.Caps, size: harness.paint.Size, cwd: str, move history: harness.edit.History) -> Front {
@@ -208,7 +206,7 @@ pub fn Front.start(mut f: Front, first: str) {
 /// What was typed, in pieces cut anywhere.
 pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { harness.os.Files } {
     f.keys.push(bytes, now)
-    while f.quit is .None && !f.suspend {
+    while f.at is .Here {
         let .Some(a) = f.keys.next(now) else { return }
         f.key(a)
     }
@@ -222,53 +220,30 @@ pub fn Front.resize(mut f: Front, to: harness.paint.Size) {
     let size = harness.paint.fit(to)
     if size != f.rows.size { f.rows.painter.invalidate() }
     f.rows.size = size
-    f.dirty = true
 }
 
 /// Somebody else had the screen.
 pub fn Front.resumed(mut f: Front) {
-    f.suspend = false
+    if f.at is .Stopped { f.at = .Here }
     f.rows.painter.invalidate()
-    f.dirty = true
 }
 
 /// The terminal is gone, and nobody left to ask.
-pub fn Front.closed(mut f: Front) { f.quit = .Some(if f.core.can_go_on() { .Background } else { .Stop }) }
-
-/// What the keys are for now.
-@derive(Copy, Eq)
-enum Hears { Line, Menu, Search, Question }
-
-priv fn Front.hears(f: Front) -> Hears {
-    if f.picker is .Some(_) { .Question } else if f.editor.search is .Some(_) { .Search } else if f.editor.menu.is_open() { .Menu } else { .Line }
-}
+pub fn Front.closed(mut f: Front) { f.at = .Left { background: f.core.can_go_on() } }
 
 @inline(never)
 priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.os.Files } {
-    let hears = f.hears()
-    let running = f.core.turn is .Running
-    let is_done = match hears {
-        .Question => {
-            f.pick(a)
-            true
-        }
-        .Search | .Menu => running && a is .Interrupt && f.core.cancel()
-        .Line => (running && a is .Interrupt | .Dismiss && f.core.cancel()) || (a is .Up && f.unsay())
-    }
-    if is_done { return }
+    if f.picker is .Some(_) { return f.pick(a) }
+    let is_plain = f.editor.search is .None && !f.editor.menu.is_open()
+    if f.core.turn is .Running && (a is .Interrupt || (is_plain && a is .Dismiss)) { return f.core.cancel() }
+    if is_plain && a is .Up && f.unsay() { return }
     if a is .Up | .Down | .Complete | .CompletePrev | .Accept | .Dismiss | .HistoryPrev | .HistoryNext { f.suggest() }
     let pick = if f.editor.menu.is_open() { f.editor.menu.items[f.editor.menu.sel].insert.clone() } else { "" }
     let page = harness.paint.page(f.rows.size)
-    let out = f.editor.apply(a, mut f.rows, page)
-    // (A key that leaves the search may do nothing else.)
-    if hears is .Search && f.editor.search is .None { f.dirty = true }
-    match out {
-        .Nothing => {},
+    match f.editor.apply(a, mut f.rows, page) {
+        .Changed => {},
         .Bell => f.out.push("\u{7}"),
-        .Completed => {
-            f.mentions.taken(pick)
-            f.dirty = true
-        },
+        .Completed => f.mentions.taken(pick),
         .Submit(text) => f.submit(text),
         .Interrupt => {
             f.leave()
@@ -277,13 +252,12 @@ priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.os.Files
         .Eof => f.leave_with(.Ask),
         .Suspend => f.stop_here(),
         .ClearScreen => f.clear_screen(),
-        _ => f.dirty = true,
     }
 }
 
 /// Leaves; or asks how, where that makes a difference.
 priv fn Front.leave_with(mut f: Front, how: Exit) {
-    if how is .Ask && f.core.can_go_on() { f.ask(.Exit) } else { f.quit = .Some(how) }
+    if how is .Ask && f.core.can_go_on() { f.ask(.Exit) } else { f.at = .Left { background: how is .Background } }
 }
 
 /// Ctrl+Z. Without `jobs` it ends the input on an empty line, as on a console.
@@ -293,7 +267,7 @@ priv fn Front.stop_here(mut f: Front) {
         return
     }
     f.leave()
-    f.suspend = true
+    f.at = .Stopped
 }
 
 /// On the first row: what waits goes back into the input. `false`: nothing does.
@@ -314,14 +288,12 @@ priv fn Front.edit_queue(mut f: Front, lines: Vec<str>) {
     if !f.editor.buf.text.is_empty() { all.push("") }
     let text = harness.text.join(all, "\n")
     for a in [harness.edit.Action.BufStart, .Paste(text), .BufEnd] { let _ = f.editor.apply(a, mut f.rows, 1) }
-    f.dirty = true
 }
 
 // ── choosing ────────────────────────────────────────────────────────────────
 
 priv fn Front.ask(mut f: Front, id: harness.command.Id) {
     f.picker = .Some(harness.command.Picker.new(harness.command.question(id, f.core.model, f.core.offers, .None)))
-    f.dirty = true
 }
 
 /// What the question is about is known better now.
@@ -330,7 +302,6 @@ priv fn Front.ask_again(mut f: Front, id: harness.command.Id, listed: Option<har
         let q = move p
         if q.question.about == .Command(id) { q.ask(harness.command.question(id, f.core.model, f.core.offers, listed)) }
         f.picker = .Some(move q)
-        f.dirty = true
     }
 }
 
@@ -348,7 +319,6 @@ priv fn Front.pick(mut f: Front, a: harness.edit.Action) {
     f.rows.prompt = q.question.prompt.clone()
     let picked = q.apply(a, mut f.rows)
     f.rows.prompt = harness.command.PROMPT.clone()
-    f.dirty = f.dirty || !(picked is .No | .Bell)
     match picked {
         .Bell => f.out.push("\u{7}"),
         .Closed => {
@@ -367,7 +337,7 @@ priv fn Front.pick(mut f: Front, a: harness.edit.Action) {
             }
             return
         },
-        _ => {},
+        .Stays => {},
     }
     f.picker = .Some(move q)
 }
@@ -386,7 +356,6 @@ priv fn Front.submit(mut f: Front, text: str) {
         f.editor.new_line()
         f.queue.push(text.clone())
         f.next_line()
-        f.dirty = true
         return
     }
     f.finish()
@@ -399,7 +368,6 @@ priv fn Front.run_line(mut f: Front, line: str) {
         f.core.say(line, true)
         return
     }
-    f.dirty = true
     match f.core.run(cmd) {
         .Failed(why) => {
             f.failed(why)
@@ -428,7 +396,7 @@ priv fn Front.failed(mut f: Front, why: str) {
 /// Lines that wait, in order, until one has to go on waiting. (Messages do not: the model hears
 /// them in the middle of a turn.)
 priv fn Front.next_line(mut f: Front) {
-    while !f.core.waiting && f.quit is .None && f.picker is .None && !f.queue.is_empty() {
+    while !f.core.waiting && !(f.at is .Left { .. }) && f.picker is .None && !f.queue.is_empty() {
         let line = f.queue[0].trim().clone()
         let is_command = harness.command.parse(line) is .Some(_)
         if is_command && !(f.core.turn is .Idle) { return }
@@ -445,12 +413,7 @@ priv fn Front.next_line(mut f: Front) {
 @inline(never)
 pub fn Front.told(mut f: Front, move tell: harness.proto.Tell) {
     let t = move tell
-    match f.core.heard(t) {
-        .All => {},
-        .Nothing => return,
-        .Stopped(usage) => t = .Event(.Cancelled(usage)),
-    }
-    f.dirty = true
+    if !f.core.heard(mut t) { return }
     match t {
         .Event(e) => f.event(e),
         .Model(_) => f.ask_again(.Effort, .None),
@@ -529,32 +492,20 @@ priv fn Front.end_turn(mut f: Front, status: u8, usage: harness.llm.Usage) {
     f.next_line()
 }
 
-/// What to send to the hub, a line each.
-pub fn Front.send(mut f: Front, mut to: std.bytes.Bytes) { harness.proto.send(std.mem.take(mut f.core.asks), mut to) }
-
-/// What it sent, cut anywhere. `false`: that made no sense.
-pub fn Front.receive(mut f: Front, bytes: [u8]) -> bool {
-    f.heard.push(bytes)
-    while f.heard.tell() is .Some(t) { f.told(t.clone()) }
-    !f.heard.is_bad()
-}
-
 /// The hub is gone, or was left: what there is of the reply gets printed.
 pub fn Front.end(mut f: Front) {
     f.picker = .None
     if !(f.core.turn is .Idle) {
         f.transcript.stop(mut f.rows.painter)
-        if f.quit == .Some(.Background) { f.say("still running in the background: /resume gets back to it", DIM) }
+        if f.at == (.Left { background: true }) { f.say("still running in the background: /resume gets back to it", DIM) }
     }
+    if !(f.at is .Left { .. }) { f.say("the hub is gone: start again, and /resume has what was saved", harness.transcript.ERROR) }
     f.finish()
 }
 
 // ── painting ────────────────────────────────────────────────────────────────
 
-priv fn Front.say(mut f: Front, text: str, style: str) {
-    f.rows.painter.say(text, style)
-    f.dirty = true
-}
+priv fn Front.say(mut f: Front, text: str, style: str) { f.rows.painter.say(text, style) }
 
 priv fn Front.echo(mut f: Front, text: str) {
     let start: u64 = 0
@@ -575,7 +526,6 @@ priv fn Front.suggest(mut f: Front) needs { harness.os.Files } {
     if found is .None { found = f.mentions.suggest(text[..at]) }
     if text.starts_with("/model ") { f.core.discover() }
     if move found is .Some((start, items)) { f.editor.suggest(start, move items) } else { f.editor.suggest(0, []) }
-    f.dirty = true
 }
 
 /// The first line of `text`, marked if there are more.
@@ -605,8 +555,6 @@ priv fn Front.notes(f: Front) -> Vec<harness.paint.Note> {
 /// Brings the screen up to date, if anything is different.
 pub fn Front.paint(mut f: Front) needs { harness.os.Files } {
     if f.picker is .None { f.suggest() }
-    if !f.dirty { return }
-    f.dirty = false
     let v = bare()
     v.notes = f.notes()
     v.live = f.transcript.live()
@@ -631,7 +579,6 @@ priv fn bare() -> harness.paint.View { harness.paint.View { prompt: harness.comm
 
 priv fn Front.finish(mut f: Front) {
     f.rows.painter.finish(f.editor, bare(), f.rows.size, mut f.out)
-    f.dirty = true
 }
 
 /// The cursor goes below the region, which stays.
@@ -639,11 +586,9 @@ priv fn Front.leave(mut f: Front) {
     f.editor.menu.close()
     f.rows.painter.frame(f.editor, bare(), f.rows.size, mut f.out)
     f.rows.painter.leave(mut f.out)
-    f.dirty = true
 }
 
 priv fn Front.clear_screen(mut f: Front) {
     f.rows.painter.frame(f.editor, bare(), f.rows.size, mut f.out)
     f.rows.painter.clear(mut f.out)
-    f.dirty = true
 }

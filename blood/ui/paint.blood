@@ -213,9 +213,8 @@ pub struct Painter {
     priv cursor: Pos = Pos {}
     /// The first row of the input that is shown.
     priv top: u64 = 0
-    priv shown: u64 = 0
-    priv print: u64 = 0
-    priv force: bool = true
+    /// Of what is on the screen; none: it cannot be relied on.
+    priv print: Option<u64> = .None
     /// The region as it was last written: what a terminal wraps anew when its size changes.
     priv body: str = ""
     priv body_end: u64 = 0
@@ -279,14 +278,12 @@ pub fn page(size: Size) -> u64 {
 pub fn fit(size: Size) -> Size { Size { cols: if size.cols == 0 { 80 } else { size.cols }, rows: if size.rows == 0 { 24 } else { size.rows } } }
 
 /// Start over: after a new size, or when somebody else had the screen.
-pub fn Painter.invalidate(mut p: Painter) { p.force = true }
+pub fn Painter.invalidate(mut p: Painter) { p.print = .None }
 
 /// The command that was typed is done (OSC 133).
 pub fn Painter.done(mut p: Painter, status: Option<u8>) {
     if !p.running { return }
     p.running = false
-    p.force = true
-    if !p.caps.marks { return }
     p.above.push("\u{1b}]133;D")
     if status is .Some(n) { p.above.push(";$n") }
     p.above.push("\u{7}")
@@ -324,7 +321,6 @@ priv fn Painter.forget(mut p: Painter) {
     p.alive = false
     p.fresh = false
     p.cursor = Pos {}
-    p.force = true
 }
 
 /// Puts the cursor below the region, which stays without its suggestions.
@@ -339,7 +335,6 @@ pub fn Painter.leave(mut p: Painter, mut out: str) {
 pub fn Painter.clear(mut p: Painter, mut out: str) {
     p.leave(mut out)
     out.push("\u{1b}[H\u{1b}[2J")
-    p.force = true
 }
 
 /// Where row `i` of the text starts: behind the prompt, or as far in.
@@ -440,7 +435,7 @@ priv fn Painter.resized(mut p: Painter, d: Size) {
     p.fresh = row >= d.rows || std.num.max(top_new, row + 1) > d.rows
     p.cursor = Pos { row: std.num.min(row, d.rows - 1), col: std.num.min(p.cursor.col, d.cols - 1) }
     p.dim = d
-    p.force = true
+    p.print = .None
 }
 
 /// We write only `CSI … m` and `OSC … BEL`.
@@ -509,8 +504,8 @@ priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, 
     }
     let over = tail.rows + notes
     let target = Pos { row: over + cur - top, col: pos.col }
-    let print = p.fingerprint(e, v)
-    if !finish && p.alive && !p.force && p.above.is_empty() && print == p.print && top == p.top && end - top == p.shown && p.extend(was, tail, v.live.style, mut out) {
+    let print = mix(p.fingerprint(e, v) ^ top ^ (end << 32), "")
+    if !finish && p.alive && p.above.is_empty() && p.print == .Some(print) && p.extend(was, tail, v.live.style, mut out) {
         if target != p.cursor {
             move_rows(mut out, p.cursor.row, target.row)
             csi(mut out, target.col + 1, "G")
@@ -552,7 +547,6 @@ priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, 
         p.forget()
         p.top = 0
         p.goal = .None
-        p.shown = 0
         return
     }
     move_rows(mut out, last + menu, target.row)
@@ -562,9 +556,7 @@ priv fn Painter.paint(mut p: Painter, e: harness.edit.Editor, v: View, d: Size, 
     p.cursor = target
     p.body_end = last
     p.top = top
-    p.print = print
-    p.force = false
-    p.shown = end - top
+    p.print = .Some(print)
 }
 
 /// The last rows of `text` there is room for. It is `live` from now on.

@@ -302,11 +302,6 @@ pub fn put(mut w: std.bytes.Bytes, key: str, value: str) {
 }
 
 /// `,"key":1`
-pub fn put_u64(mut w: std.bytes.Bytes, key: str, value: u64) {
-    put_key(mut w, key)
-    w.push_str("$value")
-}
-
 pub fn put_key(mut w: std.bytes.Bytes, key: str) {
     comma(mut w)
     w.push_byte('"')

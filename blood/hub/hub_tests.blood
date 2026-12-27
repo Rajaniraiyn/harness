@@ -16,7 +16,8 @@ const HOME: str = "/work"
 priv fn desk() -> Desk needs { Disk } {
     let machine = harness.os.Machine { name: "test", shell: "sh", state: .Some("/state"), scratch: "/scratch", cwd: "/work", env: [] }
     let hub = Hub.new(true, move machine, SECOND)
-    let conn = hub.connect(SECOND)
+    let conn: u64 = 1
+    hub.connect(conn, SECOND)
     let d = Desk { hub: move hub, conn }
     d.ask(.Open(harness.proto.Open { cwd: HOME, env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }))
     d
@@ -230,7 +231,7 @@ test "over a line only what is new is said" (seed: u64) {
         assert d.todo[d.todo.len() - 1] is .Open { id, .. } && id == line
         for m in ["{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6\"}}", "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\"}}", "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"1\"}", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"1\"}]}}", "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}"] { d.hub.piece(line, m, d.now) }
         d.see()
-        assert !d.hub.sessions[0].is_busy() && d.hub.sessions[0].line.knows == "r1"
+        assert !d.hub.sessions[0].is_busy() && d.hub.sessions[0].line.id == line
         d.ask(.Say("two"))
         assert d.todo[d.todo.len() - 1] is .Say { id, text } && id == line && harness.text.of(text).starts_with("{\"type\":\"response.create\",\"previous_response_id\":\"r1\",")
         // It has forgotten: all of it, over another.

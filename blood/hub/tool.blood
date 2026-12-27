@@ -70,9 +70,9 @@ pub fn read(name: str, input: str) -> Option<Call> {
 /// Seconds it is waited for.
 pub fn Shell.limit(s: Shell) -> u64 { if s.background ?? false { START } else { std.num.max(s.timeout ?? TIMEOUT, 1) } }
 
-/// What a call is about, for the user.
-pub fn title(name: str, input: str) -> str {
-    match read(name, input) {
+/// What a call is about, for the user. (`name`, `input`: if it cannot be read.)
+pub fn title(call: Option<Call>, name: str, input: str) -> str {
+    match call {
         .Some(.Shell(s)) => "$$ ${harness.text.swap(s.command.trim(), "\n", " ⏎ ")}",
         .Some(.Edit(e)) => "edit ${e.path}",
         .Some(.Agent(a)) => "agent: ${harness.text.line(a.task, 200)}",

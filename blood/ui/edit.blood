@@ -9,7 +9,7 @@ namespace harness.edit
 pub struct Token { pub start: u64, pub end: u64, pub label: str }
 
 @derive(Eq)
-struct Splice { at: u64, removed: str, inserted: str }
+struct Splice { at: u64 = 0, removed: str = "", inserted: str = "" }
 
 pub struct Buf {
     pub text: str = ""
@@ -19,8 +19,8 @@ pub struct Buf {
     pub tokens: Vec<Token> = []
     /// Another one for every change of text or tokens.
     pub rev: u64 = 0
-    /// What was done since it was last asked for.
-    priv journal: Vec<Splice> = []
+    /// The last change, until it is asked for.
+    priv splice: Splice = Splice {}
 }
 
 /// An odd number of `\` at the end: Enter goes on in a new line.
@@ -77,7 +77,7 @@ priv fn Buf.splice(mut b: Buf, from: u64, to: u64, with: str) requires from <= t
         next.push(b.text[..from])
         next.push(new)
         next.push(b.text[to..])
-        b.journal.push(Splice { at: from, removed: b.text[from..to].clone(), inserted: move new })
+        b.splice = Splice { at: from, removed: b.text[from..to].clone(), inserted: move new }
         b.text = move next
         let kept: Vec<Token> = []
         for old in b.tokens {
@@ -168,64 +168,52 @@ priv fn Buf.transpose(mut b: Buf) {
 const UNDO_GROUPS: u64 = 1000
 const UNDO_BYTES: u64 = 2_097_152
 
+/// One step.
 struct Group {
-    /// A run of letters, which the next one joins.
-    word: bool
-    splices: Vec<Splice> = []
+    splice: Splice
     /// The tokens before and after.
     was: Vec<Token>
-    is_now: Vec<Token> = []
+    is_now: Vec<Token>
     before: u64
-    after: u64 = 0
-    /// About what it takes.
-    bytes: u64 = 64
+    after: u64
 }
 
 struct Undo {
     /// Oldest first.
     done: Vec<Group> = []
     undone: Vec<Group> = []
-    /// A letter may still join the last one.
+    /// The last one is a run of letters, and another may still join it.
     open: bool = false
-    bytes: u64 = 0
 }
 
-priv fn Group.add(mut g: Group, move s: Splice) {
-    g.bytes += s.removed.len() + s.inserted.len()
-    let n = g.splices.len()
-    if n > 0 && s.removed.is_empty() && g.splices[n - 1].at + g.splices[n - 1].inserted.len() == s.at {
-        g.splices[n - 1].inserted.push(s.inserted)
-    } else { g.splices.push(move s) }
-}
+/// About what it takes.
+priv fn Group.size(g: Group) -> u64 { 64 + g.splice.removed.len() + g.splice.inserted.len() }
 
-priv fn Undo.record(mut u: Undo, word: bool, move splices: Vec<Splice>, move was: Vec<Token>, b: Buf, before: u64) {
-    for g in u.undone { u.bytes -= g.bytes }
+/// `was`, `before`: the tokens and the cursor before it. An empty `s`: only a token went.
+priv fn Undo.record(mut u: Undo, word: bool, move s: Splice, move was: Vec<Token>, b: Buf, before: u64) {
     u.undone.clear()
+    let is_open = std.mem.replace(mut u.open, word)
     let n = u.done.len()
-    if !(u.open && word && n > 0 && u.done[n - 1].word && u.done[n - 1].after == before) {
-        u.done.push(Group { word, was: move was, before })
-        u.bytes += u.done[n].bytes
-        n += 1
+    if n > 0 && is_open && word && u.done[n - 1].splice.at + u.done[n - 1].splice.inserted.len() == s.at {
+        u.done[n - 1].splice.inserted.push(s.inserted)
+        u.done[n - 1].is_now = b.tokens.clone()
+        u.done[n - 1].after = b.at
+        return
     }
-    u.open = word
-    u.bytes -= u.done[n - 1].bytes
-    for s in move splices { u.done[n - 1].add(move s) }
-    u.done[n - 1].is_now = b.tokens.clone()
-    u.done[n - 1].after = b.at
-    u.bytes += u.done[n - 1].bytes
-    while u.done.len() > 1 && (u.done.len() > UNDO_GROUPS || u.bytes > UNDO_BYTES) {
-        u.bytes -= u.done[0].bytes
+    u.done.push(Group { splice: move s, was: move was, is_now: b.tokens.clone(), before, after: b.at })
+    let bytes: u64 = 0
+    for g in u.done { bytes += g.size() }
+    while u.done.len() > 1 && (u.done.len() > UNDO_GROUPS || bytes > UNDO_BYTES) {
+        bytes -= u.done[0].size()
         let _ = u.done.try_remove(0)
     }
 }
 
 /// Does `g` again, or takes it back.
 priv fn Buf.replay(mut b: Buf, g: Group, forward: bool) {
-    for i in 0..g.splices.len() {
-        let s = g.splices[if forward { i } else { g.splices.len() - 1 - i }]
-        let old = if forward { s.removed.len() } else { s.inserted.len() }
-        b.text = "${b.text[..s.at]}${if forward { s.inserted[..] } else { s.removed[..] }}${b.text[s.at + old..]}"
-    }
+    let s = g.splice
+    let old = if forward { s.removed.len() } else { s.inserted.len() }
+    b.text = "${b.text[..s.at]}${if forward { s.inserted[..] } else { s.removed[..] }}${b.text[s.at + old..]}"
     b.tokens = if forward { g.is_now.clone() } else { g.was.clone() }
     b.at = if forward { g.after } else { g.before }
     b.rev += 1
@@ -462,9 +450,7 @@ pub enum Action {
 
 @derive(Eq)
 pub enum Outcome {
-    Nothing,
-    /// Only the cursor.
-    Moved,
+    /// The line, or nothing: whoever paints it sees.
     Changed,
     Bell,
     /// A suggestion was taken.
@@ -538,11 +524,10 @@ pub trait Layout { fn vertical(mut l: Self, b: Buf, n: u64, up: bool) -> Option<
 
 pub fn Editor.apply<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64) -> Outcome {
     if !typed_word(a) { e.undo.open = false }
-    let was_open = e.menu.is_open()
     let last = std.mem.replace(mut e.last, .Other)
     let out = if e.search is .Some(_) { e.searching(a, mut rows, page, last) } else { e.act(a, mut rows, page, last) }
     if e.menu.is_open() && e.menu.key != e.key() { e.menu.close() }
-    if was_open && !e.menu.is_open() && out is .Nothing | .Moved { .Changed } else { out }
+    out
 }
 
 priv fn typed_word(a: Action) -> bool { if a is .Insert(s) { s.len() > 0 && is_word(s, 0) } else { false } }
@@ -565,10 +550,7 @@ priv fn Editor.searching<L: Layout>(mut e: Editor, a: Action, mut rows: L, page:
             s.failed = false
             if s.query.len() > 0 { s.look(e.history, n) }
         },
-        .Ignore => {
-            e.search = .Some(move s)
-            return .Nothing
-        },
+        .Ignore => {},
         _ => {
             // Leaving it: only what gives it up, and undo, leave the text as it was.
             let load = !(a is .Dismiss | .Interrupt | .Undo | .Redo)
@@ -579,8 +561,7 @@ priv fn Editor.searching<L: Layout>(mut e: Editor, a: Action, mut rows: L, page:
                 let _ = e.edit(.Set(e.history.get(i)))
             }
             if a is .Dismiss | .Accept { return .Changed }
-            let out = e.act(a, mut rows, page, .Other)
-            return if load && out is .Nothing | .Moved { .Changed } else { out }
+            return e.act(a, mut rows, page, .Other)
         },
     }
     e.search = .Some(move s);
@@ -590,7 +571,7 @@ priv fn Editor.searching<L: Layout>(mut e: Editor, a: Action, mut rows: L, page:
 /// What can be undone.
 enum Edit { Type(str), Insert(str), Set(str), Left, Right, Transpose, Continue, Cut(u64, u64), Take(u64, u64, str, Option<str>) }
 
-/// Remembers it for undo. Whether anything is different.
+/// Remembers it for undo.
 priv fn Editor.edit(mut e: Editor, what: Edit) -> Outcome {
     let b = std.mem.replace(mut e.buf, Buf {})
     let (rev, at) = (b.rev, b.at)
@@ -610,22 +591,19 @@ priv fn Editor.edit(mut e: Editor, what: Edit) -> Outcome {
         .Cut(from, to) => { let _ = b.delete(from, to) },
         .Take(from, to, s, label) => { let _ = b.replace(from, to, s, label) },
     }
-    let done = std.mem.take(mut b.journal)
-    let changed = b.rev != rev
-    if changed { e.undo.record(word, move done, move tokens, b, at) }
-    let moved = b.at != at
-    e.buf = move b
-    if changed { .Changed } else if moved { .Moved } else { .Nothing }
+    let done = std.mem.replace(mut b.splice, Splice {})
+    if b.rev != rev { e.undo.record(word, move done, move tokens, b, at) }
+    e.buf = move b;
+    .Changed
 }
 
 priv fn Editor.go(mut e: Editor, to: u64) -> Outcome {
-    let was = e.buf.at
-    e.buf.at = to
-    if was == to { .Nothing } else { .Moved }
+    e.buf.at = to;
+    .Changed
 }
 
 priv fn Editor.kill(mut e: Editor, from: u64, to: u64, last: Last) -> Outcome {
-    if from >= to { return .Nothing }
+    if from >= to { return .Changed }
     let left = to == e.buf.at
     e.kills.add(e.buf.text[from..to].clone(), left, last is .Kill)
     e.last = .Kill
@@ -633,7 +611,7 @@ priv fn Editor.kill(mut e: Editor, from: u64, to: u64, last: Last) -> Outcome {
 }
 
 priv fn Editor.recall(mut e: Editor, up: bool) -> Outcome {
-    if e.history.step(up, e.buf.text) is .Some(s) { e.edit(.Set(s)) } else { .Nothing }
+    if e.history.step(up, e.buf.text) is .Some(s) { e.edit(.Set(s)) } else { .Changed }
 }
 
 priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, last: Last) -> Outcome {
@@ -687,9 +665,9 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
             let up = a is .Up | .PageUp
             let one = a is .Up | .Down
             if rows.vertical(b, if one { 1 } else { std.num.max(page, 1) }, up) is .Some(to) {
-                e.buf.set_cursor(to)
-                if e.buf.at == at { .Nothing } else { .Moved }
-            } else if one { e.recall(up) } else { .Nothing }
+                e.buf.set_cursor(to);
+                .Changed
+            } else if one { e.recall(up) } else { .Changed }
         },
         .HistoryPrev => e.recall(true),
         .HistoryNext => e.recall(false),
@@ -718,8 +696,9 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
         .Undo => e.rewind(false),
         .Redo => e.rewind(true),
         .Transpose => {
+            let rev = e.buf.rev
             let out = e.edit(.Transpose)
-            if out is .Nothing { .Bell } else { out }
+            if e.buf.rev == rev { .Bell } else { out }
         },
         .HistorySearch => {
             e.menu.close()
@@ -730,9 +709,9 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
         .Dismiss => {
             // Those that are still being looked for are not wanted either.
             e.dismissed = .Some(e.buf.rev);
-            .Nothing
+            .Changed
         },
-        .CompletePrev | .Ignore => .Nothing,
+        .CompletePrev | .Ignore => .Changed,
     }
 }
 
