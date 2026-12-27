@@ -335,7 +335,7 @@ impl Reply {
 
     /// Whether `to` said it: only that server knows its ids, signatures and
     /// sealed reasoning.
-    pub(crate) fn is_from(&self, to: &Provider) -> bool {
+    pub fn is_from(&self, to: &Provider) -> bool {
         self.protocol == to.protocol.about().name && self.server == to.base
     }
 

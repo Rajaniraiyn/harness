@@ -317,10 +317,9 @@ impl Chat {
         Some(self.world.sent? + self.keeps()?)
     }
 
-    /// How long it keeps that: as a reply said, else as is known.
+    /// How long it keeps that: as a reply of its own said, else as is known.
     fn keeps(&self) -> Option<Duration> {
-        let said = self.replies().rev().find_map(|r| r.usage.keeps);
-        said.or(self.agent.as_ref()?.model().provider.keeps)
+        keeps(self.replies(), &self.agent.as_ref()?.model().provider)
     }
 
     /// The part of the log the model gets to see.
@@ -336,7 +335,10 @@ impl Chat {
         if gone || self.world.sent.is_none() {
             return 0;
         }
+        // (What another provider had is of no use to this one.)
+        let to = self.agent.as_ref().map(|a| &a.model().provider);
         let last = self.replies().next_back();
+        let last = last.filter(|r| to.is_some_and(|to| r.is_from(to)));
         let cached = last.map_or(0, |r| r.usage.cached + r.usage.written);
         if cached < LEAST { 0 } else { cached }
     }
@@ -746,6 +748,16 @@ pub(crate) fn sum(a: Usage, b: Usage) -> Usage {
     }
 }
 
+/// How long `to` keeps a prompt in its cache: as the last of its `replies`
+/// that said so, else as is known.
+fn keeps<'a>(
+    replies: impl DoubleEndedIterator<Item = &'a Reply>,
+    to: &llm::Provider,
+) -> Option<Duration> {
+    let said = replies.rev().filter(|r| r.is_from(to));
+    said.into_iter().find_map(|r| r.usage.keeps).or(to.keeps)
+}
+
 pub(crate) fn add(total: &mut Usage, usage: llm::Usage) {
     total.input += usage.input;
     total.cached += usage.cached;
@@ -772,4 +784,27 @@ fn verdict(outcome: &Outcome) -> Option<String> {
         Outcome::Stopped(why) => format!("stopped: {why}"),
         Outcome::Failed(error) => format!("error: {error}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm::Provider;
+
+    #[test]
+    fn what_a_provider_says_of_its_cache_is_its_own() {
+        let hour = Duration::from_hours(1);
+        let (claude, gpt) = (Provider::anthropic("k"), Provider::openai("k"));
+        let mut reply = Reply {
+            protocol: claude.protocol.about().name,
+            server: claude.base.clone(),
+            ..Reply::default()
+        };
+        reply.usage.keeps = Some(hour);
+        let silent = Reply::default();
+        let all = [reply, silent];
+        assert_eq!(keeps(all.iter(), &claude), Some(hour));
+        assert_eq!(keeps(all.iter(), &gpt), gpt.keeps);
+        assert_ne!(gpt.keeps, Some(hour));
+    }
 }
