@@ -35,17 +35,39 @@ pub fn job(words: Vec<str>, machine: harness.os.Machine, is_terminal: bool) -> J
     }
 }
 
-/// The ends of the hub's connection to try as a front end, one after the other. `place`: where the
-/// user's hub is, if there can be one.
-pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side> {
-    if j is .Talk { .. } && place is .Some(p) { [.Front(p.clone()), .Alone] } else { [.Alone] }
+/// The status to end with, if there was only something to say.
+pub fn Job.said(j: Job) -> Option<u8> needs { std.sys.Stdio } {
+    match j {
+        .Print(text) => .Some(if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 })
+        .Refuse { why, status } => {
+            std.sys.Stdio.eprintln("harness: $why")
+            .Some(status)
+        }
+        .Answer { .. } | .Talk { .. } | .Serve => .None
+    }
 }
 
-/// Be a front end.
+/// The ends of the hub's connection to try, one after the other. `place`: where the user's hub is, if
+/// there can be one.
+pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side> {
+    let .Some(p) = place else { return if j is .Serve { [] } else { [.Alone] } }
+    match j {
+        .Serve => [.Hub(p.clone())]
+        .Talk { .. } => [.Front(p.clone()), .Alone]
+        _ => [.Alone]
+    }
+}
+
+/// Be it.
 pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine) -> u8 needs { harness.loop.Hands, harness.os.Link, harness.os.Console, harness.hub.Disk } {
     let far: Option<u64> = if side is .Front(_) { .Some(harness.os.HUB) } else { .None }
     match j {
-        .Print(_) | .Refuse { .. } | .Serve => 0,
+        .Print(_) | .Refuse { .. } => 0,
+        .Serve => {
+            let server = harness.server.Server.new(true, move machine, std.sys.Clock.now())
+            harness.loop.serve(mut server)
+            0
+        }
         .Answer { first, open } => {
             let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
             harness.loop.answer(mut way, open, first)
@@ -57,16 +79,10 @@ pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine) 
             let before = std.bytes.Bytes.new()
             let _ = try harness.os.Files.read(file, 0, KEPT, mut before)
             let front = harness.front.Front.new(caps, harness.paint.Size { cols, rows }, open.cwd, harness.edit.History.read(before))
+            front.jobs = machine.jobs
             let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
             // (Not to have it the next time is no reason to stop.)
             harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try harness.os.Files.replace(file, text) } } })
         }
     }
-}
-
-/// Be the hub. (It has no terminal, and cannot name one.)
-pub fn serve(move machine: harness.os.Machine) -> u8 needs { harness.loop.Hands, harness.os.Link, harness.hub.Disk } {
-    let server = harness.server.Server.new(true, move machine, std.sys.Clock.now())
-    harness.loop.serve(mut server)
-    0
 }

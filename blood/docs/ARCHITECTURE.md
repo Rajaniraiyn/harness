@@ -9,7 +9,8 @@ conversations. The logic is pure and is told what happens; the system is behind 
   ├ hub      sessions, tools, commands, the protocol between hub and front ends       pure
   │  └ llm   the conversation, the agent loop, each provider's API                    pure
   ├ os       the contract: Events · Http · Socket · Programs · Link · Console · Files  pure
-  └ windows  its layers for Windows. Another system: another package beside it
+  ├ windows  its layers for Windows
+  └ unix     its layers for Linux and macOS (compiled; not yet run on either)
 ```
 
 ## Systems

@@ -1,0 +1,182 @@
+/// The model's commands: a shell for each, in a session of its own, whose output is told while it
+/// runs.
+namespace harness.unix.shell
+
+/// All that run, and what they left running.
+pub linear struct Programs {
+    /// The shell, once there is a command.
+    priv program: str = ""
+    priv all: Vec<Program>
+}
+
+linear struct Program {
+    id: u64
+    life: harness.command.Life = harness.command.Life.new()
+    output: std.os.Fd
+    /// Of the shell, and of the group of all that it started.
+    pid: i32
+    code: i64 = 0
+    /// Then the grace is over.
+    until: Option<u64> = .None
+}
+
+/// bash if it is there: that is what models write.
+pub fn find() -> str needs { std.sys.Env, std.os.Libc } {
+    for folder in std.text.split(std.sys.Env.var("PATH") ?? "/usr/bin:/bin", ":") {
+        let is = std.sys.zero_stat()
+        if folder.starts_with("/") && std.os.lstat_code("$folder/bash", mut is) == 0 { return "$folder/bash" }
+    }
+    "/bin/sh"
+}
+
+/// How long what a command left running may still add to its output.
+const GRACE: u64 = 100_000_000
+/// As much as a pipe holds.
+const PIECE: u64 = 65_536
+
+pub bundle Calls = { harness.unix.C, std.os.Libc, std.sys.ProcSys, std.sys.Env }
+
+pub fn Programs.new() -> Programs { Programs { all: Vec.new_linear() } }
+
+/// Ends them all, but for what a command that is over left running.
+pub fn Programs.close(move ps: Programs) needs { Calls } {
+    let Programs { all, .. } = move ps
+    all.drain_with { move p =>
+        if !(p.life is .Left) { harness.unix.end_all(p.pid) }
+        p.close()
+    }
+}
+
+priv fn Program.close(move p: Program) needs { std.os.Libc } {
+    let Program { output, .. } = move p
+    std.os.close_quiet(move output)
+}
+
+pub fn Programs.start(mut ps: Programs, id: u64, command: str, cwd: str, env: Vec<str>, mut out: Vec<harness.os.Event>) needs { Calls } {
+    if ps.program.is_empty() { ps.program = find() }
+    let why = match (try ps.begin(id, command, cwd, env)) {
+        .Ok(_) => return
+        .Err(harness.unix.Refused { code }) => match code {
+            harness.unix.NO_FOLDER => "there is no directory $cwd"
+            // `ENOENT` and `E2BIG`, everywhere.
+            2 => "there is no shell"
+            7 => "it is too long"
+            _ => "error $code"
+        }
+    }
+    harness.command.did_not_start(id, why, mut out)
+}
+
+priv fn Programs.begin(mut ps: Programs, id: u64, command: str, cwd: str, env: Vec<str>) needs { Calls } fails { harness.unix.Refused } {
+    let (output, end) = harness.unix.pipe()?
+    let all = harness.command.variables(env, false)
+    let own = harness.unix.raw(end)
+    let started = try harness.unix.start(ps.program, [ps.program.clone(), "-c", command.clone()], all, cwd, [-1, own, own])
+    std.os.close_quiet(move end)
+    match started {
+        .Ok(pid) => ps.all.push_linear(Program { id, output: move output, pid })
+        .Err(e) => {
+            std.os.close_quiet(move output)
+            fail e
+        }
+    }
+}
+
+/// It ends, with all it started, and that is told as any end.
+pub fn Programs.kill(ps: Programs, id: u64) needs { Calls } { if ps.find(id) is .Some(i) { harness.unix.end_all(ps.all[i].pid) } }
+
+pub fn Programs.seen(mut ps: Programs, id: u64, mut out: Vec<harness.os.Event>) needs { Calls } {
+    if ps.find(id) is .Some(i) { ps.hears(i, .Seen, mut out) }
+}
+
+/// The one the loop calls `id`, unless that is over.
+priv fn Programs.find(ps: Programs, id: u64) -> Option<u64> { ps.all.find_index { p => p.id == id && !(p.life is .Left) } }
+
+/// What to wait for: one for each, in their order.
+pub fn Programs.waits(ps: Programs, mut all: Vec<harness.unix.Wait>) {
+    for p in ps.all {
+        let listens = p.life is .Runs(.Waits) | .Ends(.Waits) | .Left
+        all.push(harness.unix.Wait { fd: if listens { harness.unix.raw(p.output) } else { -1 } })
+    }
+}
+
+/// Goes on with what there is: `all` as `waits` had it.
+pub fn Programs.took(mut ps: Programs, all: [harness.unix.Wait], mut out: Vec<harness.os.Event>) needs { Calls } {
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].ready != 0 { ps.read(i, mut out) }
+    }
+}
+
+/// A process of ours has ended.
+pub fn Programs.ended(mut ps: Programs, mut out: Vec<harness.os.Event>) needs { Calls, std.sys.Clock } {
+    let i = ps.all.len()
+    while i > 0 {
+        i -= 1
+        if ps.all[i].life is .Runs(_) && harness.unix.ended(ps.all[i].pid) is .Some(code) {
+            ps.all[i].code = code
+            ps.all[i].until = .Some(std.sys.Clock.now() + GRACE)
+            ps.hears(i, .Exit, mut out)
+        }
+    }
+}
+
+/// When it wants to hear that nothing came. `NEVER`: not at all.
+pub fn Programs.deadline(ps: Programs) -> u64 {
+    let first = harness.os.NEVER
+    for p in ps.all { if p.until is .Some(t) { first = std.num.min(first, t) } }
+    first
+}
+
+/// All that was said by `now` is dealt with.
+pub fn Programs.late(mut ps: Programs, now: u64, mut out: Vec<harness.os.Event>) needs { Calls } {
+    let i = ps.all.len()
+    while i > 0 {
+        i -= 1
+        if ps.all[i].until is .Some(t) && t <= now {
+            ps.all[i].until = .None
+            ps.hears(i, .Late, mut out)
+        }
+    }
+}
+
+priv fn Programs.read(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) needs { Calls } {
+    let piece = std.bytes.Bytes.new()
+    let heard = match harness.unix.read(ps.all[i].output, mut piece, PIECE) { .Some => harness.command.Heard.Output, .Later => harness.command.Heard.Empty, .Over => harness.command.Heard.End }
+    let id = ps.all[i].id
+    match ps.all[i].life.hears(heard) {
+        .Pass => out.push(.Printed { id, bytes: move piece })
+        .PassAndTell => {
+            out.push(.Printed { id, bytes: move piece })
+            ps.tell(i, mut out)
+        }
+        todo => ps.follow(i, todo, mut out)
+    }
+}
+
+priv fn Programs.hears(mut ps: Programs, i: u64, heard: harness.command.Heard, mut out: Vec<harness.os.Event>) needs { Calls } {
+    let todo = ps.all[i].life.hears(heard)
+    ps.follow(i, todo, mut out)
+}
+
+priv fn Programs.follow(mut ps: Programs, i: u64, todo: harness.command.Do, mut out: Vec<harness.os.Event>) needs { Calls } {
+    match todo {
+        // Otherwise the next `waits` asks for more.
+        .Wait => if ps.all[i].life is .Late { ps.read(i, mut out) }
+        .Tell => ps.tell(i, mut out)
+        .Finish => {
+            ps.tell(i, mut out)
+            ps.forget(i)
+        }
+        .Close => ps.forget(i)
+        .Nothing | .Drop | .Pass | .PassAndTell => {}
+    }
+}
+
+priv fn Programs.tell(mut ps: Programs, i: u64, mut out: Vec<harness.os.Event>) {
+    ps.all[i].until = .None
+    out.push(.Exited { id: ps.all[i].id, code: ps.all[i].code })
+}
+
+priv fn Programs.forget(mut ps: Programs, i: u64) needs { std.os.Libc } { if ps.all.try_remove(i) is .Some(p) { p.close() } }

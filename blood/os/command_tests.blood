@@ -190,3 +190,10 @@ test "the model sees what is lost if the grace ends too soon" {
     let hasty = verify.spec<Lives, World, Act>(Lives { is_hasty: true }).try_explore(.{ name: "hasty", max_states: .Some(200_000) }).verdict
     verify.assert_all_break([verify.breaks("hasty", hasty, op: .Some("output"))])
 }
+
+test "ours stand in for the same variables of the user" {
+    let env: Vec<str> = ["HOME=/home/a", "pager=less", "PAGER=less", "TERMINAL=x", "TERM", "=C:=C:\\"]
+    let ours = harness.command.variables([], false)
+    assert harness.command.variables(env, false)[ours.len()..] == ["HOME=/home/a", "pager=less", "TERMINAL=x", "TERM", "=C:=C:\\"]
+    assert harness.command.variables(env, true)[ours.len()..] == ["HOME=/home/a", "TERMINAL=x", "TERM", "=C:=C:\\"]
+}

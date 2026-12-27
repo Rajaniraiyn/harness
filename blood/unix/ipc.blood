@@ -1,0 +1,244 @@
+/// The way between the hub and its front ends: a socket in a folder that only this user can open.
+///
+/// The program is its own daemon: a front end that finds no hub starts this program again as one
+/// (see `harness.finding`). The name of a socket outlives whoever made it, so it is not the socket
+/// that says who the hub is but a lock beside it, which the system takes from a process that is gone.
+/// The front end that gets the lock makes the socket, and hands both to the hub.
+namespace harness.unix.ipc
+
+/// A process is called so. Not `harness`: whoever ends the programs of that name (an agent that works
+/// on this one, say) does not mean the hub, and every session in it.
+const NAME: str = "agent-hub"
+
+pub bundle Calls = { harness.unix.C, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Env }
+
+/// The hub of this user that speaks `version`.
+pub fn place(version: u64, argument: str, dir: str) -> harness.os.Place needs { std.os.Libc, std.sys.Env } {
+    // (Where a system has a folder for this, it is gone with the user's last session.)
+    let run = if std.os.target() is .MacOs { Option<str>.None } else { harness.unix.folder("XDG_RUNTIME_DIR") }
+    harness.os.Place {
+        name: if run is .Some(own) { "$own/harness/hub-$version" } else { "$dir/run/hub-$version" },
+        // (Linux: this very program, even if there is another one in its place by now.)
+        program: if std.os.target() is .MacOs { std.os.self_path() ?? "" } else { "/proc/self/exe" },
+        argument: argument.clone(), dir: dir.clone(),
+    }
+}
+
+/// The connections. The numbers count from `harness.os.HUB`.
+pub linear struct Link {
+    priv all: Vec<Conn>
+    /// The hub's.
+    priv door: Option<Door> = .None
+    priv last: u64 = 0
+}
+
+/// The socket that others connect to, and the lock.
+linear struct Door { socket: std.os.Fd, lock: std.os.Fd, name: str }
+
+linear struct Conn {
+    id: u64
+    socket: std.os.Fd
+    /// The loop has yet to deal with what was said.
+    is_held: bool = false
+    /// What is on its way out.
+    out: Option<std.bytes.Bytes> = .None
+}
+
+/// How long a hub may take to answer.
+const PATIENCE: u64 = 10_000_000_000
+const PIECE: u64 = 65_536
+
+pub fn Link.new(side: harness.os.Side) -> Link needs { Calls } fails { harness.os.Unreachable } {
+    match side {
+        .Alone => Link { all: Vec.new_linear() }
+        .Front(place) => {
+            let socket = find(place)?
+            let l = Link { all: Vec.new_linear() }
+            l.add(move socket)
+            l
+        }
+        .Hub(place) => {
+            let door = inherited(place)?
+            Link { all: Vec.new_linear(), door: .Some(move door) }
+        }
+    }
+}
+
+/// Ends all connections. A front end that came too late for the loop looks for another hub.
+pub fn Link.close(move l: Link) needs { std.os.Libc } {
+    let Link { all, door, .. } = move l
+    all.drain_with { move c => c.free() }
+    if move door is .Some(Door { socket, lock, name }) {
+        // In this order: while the lock is ours the name is too.
+        let _ = std.os.Libc.unlink(name) ?? 0
+        std.os.close_quiet(move socket)
+        std.os.close_quiet(move lock)
+    }
+}
+
+priv fn Conn.free(move c: Conn) needs { std.os.Libc } {
+    let Conn { socket, .. } = move c
+    std.os.close_quiet(move socket)
+}
+
+priv fn Link.add(mut l: Link, move socket: std.os.Fd) {
+    l.last += 1
+    l.all.push_linear(Conn { id: l.last, socket: move socket })
+}
+
+priv fn Link.find(l: Link, conn: u64) -> Option<u64> { l.all.find_index { c => c.id == conn } }
+
+/// `Sent` follows, unless the other side goes.
+pub fn Link.send(mut l: Link, conn: u64, move bytes: std.bytes.Bytes, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    let .Some(i) = l.find(conn) else { return }
+    assert l.all[i].out is .None
+    l.all[i].out = .Some(move bytes)
+    l.flush(i, mut out)
+}
+
+/// Writes what is taken now.
+priv fn Link.flush(mut l: Link, i: u64, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    let .Some(rest) = std.mem.take(mut l.all[i].out) else { return }
+    // (Who is gone will be heard to be, after what it said before.)
+    if !harness.unix.write(l.all[i].socket, mut rest) { return }
+    if rest.is_empty() { out.push(.Sent { conn: l.all[i].id }) } else { l.all[i].out = .Some(move rest) }
+}
+
+/// Nothing more is heard of it.
+pub fn Link.end(mut l: Link, conn: u64) needs { std.os.Libc } { if l.find(conn) is .Some(i) && l.all.try_remove(i) is .Some(c) { c.free() } }
+
+pub fn Link.seen(mut l: Link, conn: u64) { if l.find(conn) is .Some(i) { l.all[i].is_held = false } }
+
+/// What to wait for: one for each in their order, and one for the next front end.
+pub fn Link.waits(l: Link, mut all: Vec<harness.unix.Wait>) {
+    for c in l.all {
+        let events = (if c.is_held { 0 } else { harness.unix.IN }) | (if c.out is .Some(_) { harness.unix.OUT } else { 0 })
+        // (Who is gone is told of whatever was asked for, again and again.)
+        all.push(harness.unix.Wait { fd: if events == 0 { -1 } else { harness.unix.raw(c.socket) }, events })
+    }
+    all.push(harness.unix.Wait { fd: if l.door is .Some(d) { harness.unix.raw(d.socket) } else { -1 } })
+}
+
+/// Goes on with what there is: `all` as `waits` had it.
+pub fn Link.took(mut l: Link, all: [harness.unix.Wait], mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    let i = all.len() - 1
+    let somebody_comes = all[i].ready != 0
+    while i > 0 {
+        i -= 1
+        if all[i].ready == 0 { continue }
+        if all[i].ready & harness.unix.OUT != 0 { l.flush(i, mut out) }
+        if all[i].events & harness.unix.IN != 0 { l.hear(i, mut out) }
+    }
+    if somebody_comes { l.accept(mut out) }
+}
+
+priv fn Link.hear(mut l: Link, i: u64, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    let conn = l.all[i].id
+    let bytes = std.bytes.Bytes.new()
+    match harness.unix.read(l.all[i].socket, mut bytes, PIECE) {
+        .Some => {
+            l.all[i].is_held = true
+            out.push(.Said { conn, bytes: move bytes })
+        }
+        .Later => {}
+        .Over => {
+            out.push(.Gone { conn })
+            l.end(conn)
+        }
+    }
+}
+
+priv fn Link.accept(mut l: Link, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    let came: Result<std.os.Fd, std.os.Errno> = match l.door { .Some(d) => try std.os.unix_accept(d.socket), .None => return }
+    // (It may be gone again already.)
+    if move came is .Ok(socket) {
+        let _ = try std.os.set_nonblocking(socket)
+        // The loop hears of it before it can decide to leave: now that one is in. (One byte has room
+        // in any new socket.)
+        let hello = std.bytes.Bytes.new()
+        hello.push_str("!")
+        let _ = harness.unix.write(socket, mut hello)
+        l.add(move socket)
+        out.push(.Joined { conn: l.last })
+    }
+}
+
+// ── the way to the hub ──────────────────────────────────────────────────────
+
+priv fn find(place: harness.os.Place) -> std.os.Fd needs { Calls } fails { harness.os.Unreachable } {
+    harness.unix.make_folders(place.dir, 0o700)
+    if !harness.unix.private(std.path.parent(place.name) ?? "/") { fail .Foreign }
+    let end = std.sys.Clock.now() + PATIENCE
+    loop (step: harness.finding.Step = harness.finding.Step.new()) {
+        if std.sys.Clock.now() >= end { fail .Silent }
+        let met = match step {
+            .Look { .. } => match move (try std.os.unix_connect_nonblocking(place.name)) {
+                .Ok(socket) => {
+                    let greeted = is_greeted(socket, end)
+                    if greeted == .Some(true) { return move socket }
+                    std.os.close_quiet(move socket)
+                    if greeted is .None { fail .Silent }
+                    continue(step.meets(.Yes).meets(.Nobody))
+                }
+                .Err(std.os.Errno { code }) => if code == std.os.ENOENT || code == std.os.ECONNREFUSED { harness.finding.Met.Nobody } else if code == std.os.EAGAIN { harness.finding.Met.Busy } else { fail .Refused(code.to_u32()) }
+            }
+            // (No system tells when it can.)
+            .Wait { .. } => {
+                pause()
+                harness.finding.Met.Yes
+            }
+            .Make { .. } => if make(place)? { harness.finding.Met.Yes } else {
+                // Its hub is about to come, or to go.
+                pause()
+                harness.finding.Met.Busy
+            }
+            _ => fail .Dead
+        }
+        continue(step.meets(met))
+    }
+}
+
+priv fn pause() needs { harness.unix.C } { let _ = harness.unix.wait(-1, 0, 10) }
+
+/// Whether the hub's loop says that it knows of us; none: it says nothing.
+priv fn is_greeted(socket: std.os.Fd, end: u64) -> Option<bool> needs { Calls } {
+    let ms = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    if !harness.unix.wait(harness.unix.raw(socket), harness.unix.IN, ms.to_i32()) { return .None }
+    let hello = std.bytes.Bytes.new()
+    .Some(harness.unix.read(socket, mut hello, 1) == .Some)
+}
+
+/// `false`: somebody else did.
+priv fn make(place: harness.os.Place) -> bool needs { Calls } fails { harness.os.Unreachable } {
+    let lock = std.os.from_raw(std.os.Libc.open("${place.name}.lock", std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) catch { std.os.Errno { code } => fail .Refused(code.to_u32()) })
+    // (Its hub has it too, and the socket.)
+    defer std.os.close_quiet(move lock)
+    let _ = std.os.Libc.flock(harness.unix.raw(lock), std.os.LOCK_EX | std.os.LOCK_NB) catch { std.os.Errno { code } => if code == std.os.EAGAIN { return false } else { fail .Refused(code.to_u32()) } }
+    // What a hub left that did not end by itself.
+    let _ = std.os.Libc.unlink(place.name) ?? 0
+    let socket = std.os.unix_listen(place.name, 128) catch { std.os.Errno { code } => fail .Refused(code.to_u32()) }
+    defer std.os.close_quiet(move socket)
+    let program = place.program.clone()
+    if std.os.target() is .MacOs {
+        // A process is called what its file is.
+        let second = "${place.dir}/$NAME"
+        let _ = std.os.Libc.unlink(second) ?? 0
+        if (try std.os.link(place.program, second)) is .Ok(_) { program = move second }
+    }
+    let env: Vec<str> = std.sys.inherited_env()
+    let _ = harness.unix.start(program, [NAME.clone(), place.argument.clone()], env, "/", [harness.unix.raw(socket), harness.unix.raw(lock), -1]) catch {
+        harness.unix.Refused { code } => fail .Refused(code.to_u32())
+    }
+    true
+}
+
+/// What `make` gave to the hub that we are.
+priv fn inherited(place: harness.os.Place) -> Door needs { Calls } fails { harness.os.Unreachable } {
+    let .Some(socket) = harness.unix.take_over(0) else { fail .NoHub }
+    errdefer std.os.close_quiet(move socket)
+    if harness.unix.socket_path(socket) != place.name { fail .NoHub }
+    let .Some(lock) = harness.unix.take_over(1) else { fail .NoHub }
+    let _ = try std.os.set_nonblocking(socket)
+    harness.unix.call_ourselves(c"agent-hub")
+    Door { socket: move socket, lock: move lock, name: place.name.clone() }
+}

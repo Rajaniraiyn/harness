@@ -2,6 +2,31 @@
 /// `command_tests` takes it through everything that can happen.
 namespace harness.command
 
+/// Its output is read by a model: no colors, no pagers, no editors.
+const VARS: [str; 5] = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true"]
+
+/// Its environment: ours, and of `env` what is not the same variable. `any_case`: `Path` is `PATH`.
+pub fn variables(env: Vec<str>, any_case: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    for v in VARS { all.push(v.clone()) }
+    for v in env { if !VARS.any({ ours => is_same_name(ours, v, any_case) }) { all.push(v.clone()) } }
+    all
+}
+
+/// Whether two `NAME=value` have one name.
+priv fn is_same_name(a: str, b: str, any_case: bool) -> bool {
+    let n = a.find("=") ?? a.len()
+    b.len() > n && b.byte(n) == '=' && (b[..n] == a[..n] || (any_case && b[..n].eq_ignore_ascii_case(a[..n])))
+}
+
+/// What the loop hears of one that could not be started.
+pub fn did_not_start(id: u64, why: str, mut out: Vec<harness.os.Event>) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("could not run it: $why")
+    out.push(.Printed { id, bytes: move text })
+    out.push(.Exited { id, code: -1 })
+}
+
 /// Its output.
 @derive(Copy, Eq, Hash, Show)
 pub enum Output {

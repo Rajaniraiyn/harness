@@ -1,0 +1,304 @@
+/// What Linux and macOS have in common, and of it what Blood's std has no name for: waiting for many
+/// descriptors, signals, and starting a program. Every number and layout that a system decides is
+/// here or in `harness.unix.curl`, and nowhere else.
+///
+/// Numbers were read in the headers of glibc, musl, Linux and xnu; those that are not the same on
+/// both systems say so with `std.os.target()`.
+namespace harness.unix
+
+pub extern service C {
+    // (A `[T]` is a pointer and its length. `nfds_t` is an `unsigned int` on macOS: the upper half of
+    // the register is not looked at.)
+    fn poll(mut fds: [Wait], timeout_ms: i32) -> i32 = "poll"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn getcwd(@ptr mut into: [u8], count: u64) -> u64 = "getcwd"
+    // (Into 4096 bytes, which is enough on both.)
+    fn realpath(path: std.ffi.CStr, @ptr mut into: [u8]) -> u64 = "realpath"
+    fn fchown(fd: i32, user: u32, group: u32) -> i32 = "fchown"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn geteuid() -> u32 = "geteuid"
+    fn getpid() -> i32 = "getpid"
+    fn getpgrp() -> i32 = "getpgrp"
+    fn getsid(pid: i32) -> i32 = "getsid"
+    fn raise(signal: i32) -> i32 = "raise"
+    fn socket_name(fd: i32, mut name: SocketName, mut len: Int) -> i32 = "getsockname"
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "linux")
+    fn prctl(option: i32, ...value: u64) -> i32 = "prctl"
+    // (`close_range` itself is younger than the glibc of some.)
+    @target(os: "linux")
+    fn close_range(call: i64, ...from: u64, to: u64, flags: u64) -> i64 = "syscall"
+    @c_symbol("harness_on_signal") fn on_signal() -> std.ffi.CFn<fn(i32) -> ()>
+}
+
+/// All that this package calls.
+pub bundle Calls = { C, Tell, harness.unix.curl.Curl, harness.unix.curl.Memory, std.os.Libc, std.sys.ProcSys }
+
+@repr(C) @derive(Copy) pub struct Int { pub value: i32 = 0 }
+
+/// `struct pollfd`, which is curl's `struct curl_waitfd` too. (One with a negative `fd` is left out.)
+@repr(C) @derive(Copy)
+pub struct Wait { pub fd: i32 = -1, pub events: i16 = IN, pub ready: i16 = 0 }
+
+pub const IN: i16 = std.os.POLLIN
+pub const OUT: i16 = std.os.POLLOUT
+
+/// `struct sockaddr_un`, and what `getsockname` may add. The path begins at byte 2 on both.
+@repr(C) @derive(Copy)
+pub struct SocketName { bytes: [u8; 128] }
+
+/// `fcntl`: a second name for a descriptor, not for the programs we start.
+const F_DUPFD_CLOEXEC: i32 = if std.os.target() is .MacOs { 67 } else { 1030 }
+/// Linux: `__NR_close_range` on every processor, and to close at the next `exec`.
+const CLOSE_RANGE: i64 = 436
+const CLOSE_RANGE_CLOEXEC: u64 = 4
+/// macOS: the program gets nothing but what it is given.
+const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000
+const PR_SET_NAME: i32 = 15
+
+pub struct Refused { pub code: i32 }
+
+// ── descriptors ─────────────────────────────────────────────────────────────
+
+/// What a read came to.
+@derive(Copy, Eq)
+pub enum Got { Some, Later, Over }
+
+/// Reads once, `most` at most.
+pub fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, most: u64) -> Got needs { std.os.Libc } {
+    match (try into.read_from_fd_upto(fd, most)) {
+        .Ok(n) => if n == 0 { .Over } else { .Some }
+        .Err(std.os.Errno { code }) => if code == std.os.EAGAIN { .Later } else { .Over }
+    }
+}
+
+/// Writes what is taken now of `from`, and takes that away. `false`: nobody takes any.
+pub fn write(fd: std.os.Fd, mut from: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let done: u64 = 0
+    let there = loop {
+        if done == from.len() { break true }
+        match (try put(raw(fd), from, done)) {
+            .Ok(n) => done += n.to_u64()
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR { break code == std.os.EAGAIN }
+        }
+    }
+    from.consume(done)
+    there
+}
+
+pub fn put(fd: i32, all: [u8], from: u64) -> i64 needs { std.os.Libc } fails { std.os.Errno } { std.os.Libc.write(fd, all[from..])? }
+
+pub fn raw(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
+
+/// Waits until it can be read (or written, with `OUT`), or `ms` have passed: then `false`.
+pub fn wait(fd: i32, events: i16, ms: i32) -> bool needs { C } {
+    let one = [Wait { fd, events }]
+    C.poll(mut one, ms) > 0
+}
+
+/// The descriptor with this number that we were started with, and nothing in its place.
+pub fn take_over(number: i32) -> Option<std.os.Fd> needs { C, std.os.Libc } {
+    let own = std.os.Libc.fcntl(number, F_DUPFD_CLOEXEC, 3) ?? return .None
+    let nothing = std.os.from_raw(std.os.Libc.open("/dev/null", std.os.O_RDWR | std.os.O_CLOEXEC, 0) ?? -1)
+    let _ = C.dup2(raw(nothing), number)
+    std.os.close_quiet(move nothing)
+    .Some(std.os.from_raw(own))
+}
+
+/// The file of this socket.
+pub fn socket_path(fd: std.os.Fd) -> str needs { C } {
+    let name = SocketName { bytes: [0; 128] }
+    let len = Int { value: 128 }
+    if C.socket_name(raw(fd), mut name, mut len) != 0 { return "" }
+    let end: u64 = 2
+    while end < 128 && name.bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(name.bytes[2..end])
+}
+
+/// Makes what is not there of this path.
+pub fn make_folders(path: str, mode: u32) needs { std.os.Libc } {
+    for i in 1..path.len() { if path.byte(i) == '/' { let _ = try std.os.mkdir(path[..i].clone(), mode) } }
+    let _ = try std.os.mkdir(path, mode)
+}
+
+/// Makes this folder if it is not there. `false`: others can look into it, or it is theirs.
+pub fn private(folder: str) -> bool needs { C, std.os.Libc } {
+    make_folders(folder, 0o700)
+    let is = std.sys.zero_stat()
+    // (Not what a link points to.)
+    std.os.lstat_code(folder, mut is) == 0 && std.sys.stat_uid(is) == C.geteuid() && std.sys.stat_mode(is) & 0o170077 == 0o040000
+}
+
+/// Linux: what this process is called. (On macOS that is its file's name.)
+pub fn call_ourselves(name: std.ffi.CStr) needs { C } { if std.os.target() is .Linux { let _ = C.prctl(PR_SET_NAME, name.as_ptr()) } }
+
+// ── signals ─────────────────────────────────────────────────────────────────
+
+/// The only thing that a handler may do here: say so on a pipe that the loop waits on. It finds the
+/// pipe by its number, since there is nothing else that a handler could look into.
+pub extern service Tell { fn tell(fd: i32, @ptr what: [u8], count: u64) -> i64 = "write" }
+
+const TOLD: i32 = 200
+
+@c_fn("harness_on_signal", signal_safe: true)
+pub fn on_signal(signal: i32) needs { Tell } {
+    let byte: [u8; 1] = [(signal & 0x7F).to_u8()]
+    let _ = Tell.tell(TOLD, byte, 1)
+}
+
+/// The signals of this process, one after the other.
+pub linear struct Signals {
+    pipe: std.os.Fd
+    /// What asked us to end.
+    pub ends_by: Option<i32> = .None
+}
+
+/// Those that ask a program to end; and: a command has ended, the terminal has another size.
+const ENDING: [i32; 3] = [std.os.SIGHUP, std.os.SIGINT, std.os.SIGTERM]
+const TELLING: [i32; 2] = [std.os.SIGCHLD, std.os.SIGWINCH]
+
+pub fn Signals.new() -> Signals needs { C, std.os.Libc, std.sys.ProcSys } fails { Refused } {
+    let (read, write) = pipe()?
+    let _ = C.dup2(raw(write), TOLD)
+    let _ = std.os.Libc.fcntl(TOLD, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0
+    let _ = std.os.Libc.fcntl(TOLD, std.os.F_SETFL, std.os.O_NONBLOCK) ?? 0
+    std.os.close_quiet(move write)
+    // (Whoever stops reading is noticed by the write that fails.)
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    for s in TELLING { let _ = std.sys.ProcSys.signal(s, C.on_signal().raw()) }
+    for s in ENDING {
+        // (Who started us with `nohup` meant it.)
+        if std.sys.ProcSys.signal(s, C.on_signal().raw()) == std.os.SIG_IGN { let _ = std.sys.ProcSys.signal(s, std.os.SIG_IGN) }
+    }
+    Signals { pipe: move read }
+}
+
+pub fn Signals.wait(s: Signals) -> Wait { Wait { fd: raw(s.pipe) } }
+
+/// Those that came, a byte each.
+pub fn Signals.take(mut s: Signals) -> std.bytes.Bytes needs { std.os.Libc } {
+    let all = std.bytes.Bytes.new()
+    let _ = read(s.pipe, mut all, 64)
+    for b in all.view_of() { if ENDING.any({ s => s == b.to_i32() }) { s.ends_by = .Some(b.to_i32()) } }
+    all
+}
+
+/// Ends the process if a signal asked for it, as whoever sent it expects.
+pub fn Signals.close(move s: Signals) needs { C, std.os.Libc, std.sys.ProcSys } {
+    let Signals { pipe, ends_by } = move s
+    for s in TELLING { let _ = std.sys.ProcSys.signal(s, std.os.SIG_DFL) }
+    for s in ENDING { if std.sys.ProcSys.signal(s, std.os.SIG_DFL) == std.os.SIG_IGN { let _ = std.sys.ProcSys.signal(s, std.os.SIG_IGN) } }
+    std.os.close_quiet(move pipe)
+    std.os.close_quiet(std.os.from_raw(TOLD))
+    if ends_by is .Some(signal) { let _ = C.raise(signal) }
+}
+
+// ── programs ────────────────────────────────────────────────────────────────
+
+/// Its two ends, not for the programs we start. Reading does not wait.
+pub fn pipe() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, std.sys.ProcSys } fails { Refused } {
+    let both = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut both) catch { std.os.Errno { code } => fail Refused { code } }
+    for fd in [both.read, both.write] { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0 }
+    let _ = std.os.Libc.fcntl(both.read, std.os.F_SETFL, std.os.O_NONBLOCK) ?? 0
+    (std.os.from_raw(both.read), std.os.from_raw(both.write))
+}
+
+/// Starts a program in a session of its own, without a terminal, and tells its number, which is that
+/// of its group too. `files`: its input, output and errors; a negative one is nothing.
+pub fn start(path: str, args: Vec<str>, env: Vec<str>, cwd: str, files: [i32; 3]) -> i32 needs { C, std.os.Libc, std.sys.ProcSys } fails { Refused } {
+    // Nothing else that is open is for it. (curl does not see to that everywhere.)
+    if std.os.target() is .Linux { let _ = C.close_range(CLOSE_RANGE, 3, 0xFFFF_FFFF, CLOSE_RANGE_CLOEXEC) }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    for i in 0..3 {
+        let fd = files[i]
+        let _ = if fd < 0 { std.sys.ProcSys.actions_open(mut actions, i.to_i32(), "/dev/null", std.os.O_RDWR, 0) } else { std.sys.ProcSys.actions_dup(mut actions, fd, i.to_i32()) }
+    }
+    let flags = std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF | (if std.os.target() is .MacOs { POSIX_SPAWN_CLOEXEC_DEFAULT } else { 0 })
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    let usual = std.sys.SigSet { words: [0; 16] }
+    usual.words[0] = 1 << (std.os.SIGPIPE - 1).to_u64()
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut usual)
+    let pid = std.sys.SpawnPid { value: 0 }
+    // It starts where we are. (Nothing of ours depends on that.)
+    let code = if !go_to(cwd) { NO_FOLDER } else {
+        std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), args, env) catch { std.os.Errno { code } => code }
+    }
+    let _ = go_to("/")
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    if code != 0 { fail Refused { code } }
+    pid.value
+}
+
+/// (No path has a NUL.)
+priv fn go_to(folder: str) -> bool needs { C } { provide { std.mem.Arena } { C.chdir(std.ffi.CStr.from_str(folder) ?? c"") == 0 } }
+
+/// There is no folder to start it in. (No error of a system has so high a number.)
+pub const NO_FOLDER: i32 = 1_000_000
+
+/// How process `pid` ended, if it did; as a shell would tell it.
+pub fn ended(pid: i32) -> Option<i64> needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    if (std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) ?? 0) != pid { return .None }
+    .Some(match std.sys.wait_exit(status.value) { .Code { code } => code.to_i64(), .Signal { number } => 128 + number.to_i64(), .Unknown => -1 })
+}
+
+/// Ends that program and all of its group.
+pub fn end_all(pid: i32) needs { std.sys.ProcSys } { let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL) }
+
+// ── the machine ─────────────────────────────────────────────────────────────
+
+pub fn machine() -> harness.os.Machine needs { C, std.os.Libc, std.sys.Env } {
+    let state: Option<str> = if std.os.target() is .MacOs {
+        if folder("HOME") is .Some(home) { .Some("$home/Library/Application Support/harness") } else { .None }
+    } else if folder("XDG_STATE_HOME") is .Some(own) { .Some("$own/harness") } else if folder("HOME") is .Some(home) { .Some("$home/.local/state/harness") } else { .None }
+    // Of the folder that all share, what nobody else can look into.
+    let scratch = "${folder("TMPDIR") ?? "/tmp"}/harness-${C.geteuid()}"
+    if !private(scratch) && state is .Some(own) { scratch = "$own/output" }
+    let processor = match std.os.host_arch_raw() { .Some(.X86_64) => "x86_64", .Some(.Aarch64) => "arm64", .None => "" }
+    harness.os.Machine {
+        name: "${if std.os.target() is .MacOs { "macos" } else { "linux" }} $processor",
+        shell: if harness.unix.shell.find().ends_with("bash") { "bash" } else { "sh" },
+        state, scratch, cwd: cwd(), env: environment(),
+        // (The first program of a terminal has no shell that would let it go on again.)
+        jobs: C.getpgrp() != C.getsid(0),
+    }
+}
+
+/// Where we were started.
+pub fn cwd() -> str needs { C } {
+    let b: [u8; 4096] = [0; 4096]
+    if C.getcwd(mut b, 4096) == 0 { return "/" }
+    text(b)
+}
+
+/// Where a link ends.
+pub fn real(path: str) -> str needs { C } {
+    let b: [u8; 4096] = [0; 4096]
+    let at = provide { std.mem.Arena } { C.realpath(std.ffi.CStr.from_str(path) ?? c"", mut b) }
+    if at == 0 { path.clone() } else { text(b) }
+}
+
+/// Up to the 0.
+priv fn text(b: [u8]) -> str {
+    let end: u64 = 0
+    while b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[..end])
+}
+
+/// What this variable says, if it is a whole path.
+pub fn folder(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)?
+    if v.starts_with("/") { .Some(v) } else { .None }
+}
+
+priv fn environment() -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() { all.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+    all
+}

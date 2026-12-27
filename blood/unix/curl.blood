@@ -1,0 +1,236 @@
+/// The system's libcurl, which is loaded with the first request: whoever sends none does not pay for
+/// it, and where there is none everything else goes on. Its numbers do not change (curl/curl.h,
+/// curl/multi.h, curl/websockets.h of 8.11).
+namespace harness.unix.curl
+
+pub extern service Curl {
+    @indirect fn make(f: u64) -> u64
+    @indirect fn drop(f: u64, h: u64)
+    @indirect fn with(f: u64, multi: u64, h: u64) -> i32
+    @indirect fn perform(f: u64, multi: u64, mut running: harness.unix.Int) -> i32
+    @indirect fn poll(f: u64, multi: u64, mut fds: [harness.unix.Wait], timeout_ms: i32, mut ready: harness.unix.Int) -> i32
+    @indirect fn news(f: u64, multi: u64, mut left: harness.unix.Int) -> u64
+    @indirect fn pause(f: u64, h: u64, how: i32) -> i32
+    @indirect fn append(f: u64, list: u64, line: std.ffi.CStr) -> u64
+    @indirect fn version(f: u64, age: i32) -> u64
+    @indirect fn say(f: u64, h: u64, @ptr text: [u8], count: u64, mut sent: Count, fragment: i64, flags: u32) -> i32
+    @indirect fn hear(f: u64, h: u64, @ptr mut to: [u8], count: u64, mut got: Count, mut frame: Count) -> i32
+    // `curl_easy_setopt` and `curl_easy_getinfo` have `...` for their last argument, which `@indirect`
+    // does not know. On Linux it is passed like any third one. On Apple's arm64 it goes on the stack,
+    // where the ninth of these goes: so it is given twice, and curl finds it at both.
+    @indirect fn call(f: u64, h: u64, what: i32, value: u64, _4: u64, _5: u64, _6: u64, _7: u64, _8: u64, again: u64) -> i32
+    @indirect fn call_with(f: u64, h: u64, what: i32, @ptr value: [u8], _4: u64, _5: u64, _6: u64, _7: u64, _8: u64, @ptr again: [u8]) -> i32
+    @c_symbol("harness_on_body") fn on_body() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+}
+
+/// C's memory, and what curl has there, by where it is.
+pub extern service Memory {
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(at: u64) = "free"
+    fn copy(to: u64, from: u64, n: u64) -> u64 = "memcpy"
+    fn load(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn news_at(mut to: News, from: u64, n: u64) -> u64 = "memcpy"
+    fn version_at(mut to: Version, from: u64, n: u64) -> u64 = "memcpy"
+    fn frame_at(mut to: Frame, from: u64, n: u64) -> u64 = "memcpy"
+    fn box_at(mut to: Box, from: u64, n: u64) -> u64 = "memcpy"
+    fn put_box(to: u64, from: Box, n: u64) -> u64 = "memcpy"
+}
+
+pub bundle Calls = { Curl, Memory, harness.unix.C }
+
+@repr(C) @derive(Copy) pub struct Count { pub value: u64 = 0 }
+/// `struct CURLMsg`: of a transfer that is over.
+@repr(C) @derive(Copy) pub struct News { what: i32 = 0, pub handle: u64 = 0, pub code: i32 = 0 }
+/// `struct curl_version_info_data`, the first of it.
+@repr(C) @derive(Copy) pub struct Version { age: i32 = 0, text: u64 = 0, pub number: u32 = 0, host: u64 = 0, pub features: i32 = 0 }
+/// `struct curl_ws_frame`
+@repr(C) @derive(Copy) pub struct Frame { age: i32 = 0, pub flags: i32 = 0, offset: i64 = 0, pub left: i64 = 0, len: u64 = 0 }
+
+pub const POST: i32 = 47
+pub const HTTP_VERSION: i32 = 84
+pub const NOSIGNAL: i32 = 99
+pub const CONNECT_ONLY: i32 = 141
+pub const CONNECTTIMEOUT_MS: i32 = 156
+pub const TCP_KEEPALIVE: i32 = 213
+pub const WRITEDATA: i32 = 10_001
+pub const URL: i32 = 10_002
+pub const HTTPHEADER: i32 = 10_023
+pub const ACCEPT_ENCODING: i32 = 10_102
+pub const COPYPOSTFIELDS: i32 = 10_165
+pub const WRITEFUNCTION: i32 = 20_011
+pub const POSTFIELDSIZE_LARGE: i32 = 30_120
+pub const RESPONSE_CODE: i32 = 0x20_0002
+pub const ACTIVESOCKET: i32 = 0x50_002C
+pub const RETRY_AFTER: i32 = 0x60_0039
+const WRITEFUNC_PAUSE: u64 = 0x1000_0001
+/// `CURL_HTTP_VERSION_3`: or 2 or 1.1, whichever answers first.
+pub const HTTP3: u64 = 30
+/// Of the version: before 7.88 there was no such race, and who asked for 3 got nothing else.
+pub const RACES: u32 = 0x07_5800
+pub const HAS_HTTP3: i32 = 0x200_0000
+/// `CURLE_AGAIN`: nothing for now.
+pub const AGAIN: i32 = 81
+pub const TEXT: i32 = 1
+pub const CONT: i32 = 4
+pub const CLOSE: i32 = 8
+/// Those that curl deals with itself.
+pub const PINGS: i32 = 16 | 64
+
+/// Where its functions are.
+@derive(Copy)
+pub struct Library {
+    pub init: u64, pub cleanup: u64, pub setopt: u64, pub getinfo: u64, pub pause: u64
+    pub append: u64, pub free_all: u64, pub version: u64
+    pub multi_init: u64, pub multi_cleanup: u64, pub add: u64, pub remove: u64, pub perform: u64, pub poll: u64, pub over: u64
+    /// 0: this curl is too old for WebSockets.
+    pub ws_send: u64, pub ws_recv: u64
+    /// All transfers together.
+    pub multi: u64 = 0
+    pub http3: bool = false
+}
+
+/// None: this system has none that is not older than 7.66, of 2019.
+pub fn load() -> Option<Library> needs { Calls } {
+    let names = if std.os.target() is .MacOs { [c"/usr/lib/libcurl.4.dylib", c"libcurl.4.dylib", c"libcurl.dylib"] } else { [c"libcurl.so.4", c"libcurl-gnutls.so.4", c"libcurl.so"] }
+    for name in names {
+        // RTLD_NOW, on both.
+        let lib = harness.unix.C.dlopen(name, 2)
+        if lib == 0 { continue }
+        let l = Library {
+            init: harness.unix.C.dlsym(lib, c"curl_easy_init"), cleanup: harness.unix.C.dlsym(lib, c"curl_easy_cleanup"), setopt: harness.unix.C.dlsym(lib, c"curl_easy_setopt"), getinfo: harness.unix.C.dlsym(lib, c"curl_easy_getinfo"), pause: harness.unix.C.dlsym(lib, c"curl_easy_pause"),
+            append: harness.unix.C.dlsym(lib, c"curl_slist_append"), free_all: harness.unix.C.dlsym(lib, c"curl_slist_free_all"), version: harness.unix.C.dlsym(lib, c"curl_version_info"),
+            multi_init: harness.unix.C.dlsym(lib, c"curl_multi_init"), multi_cleanup: harness.unix.C.dlsym(lib, c"curl_multi_cleanup"), add: harness.unix.C.dlsym(lib, c"curl_multi_add_handle"), remove: harness.unix.C.dlsym(lib, c"curl_multi_remove_handle"),
+            perform: harness.unix.C.dlsym(lib, c"curl_multi_perform"), poll: harness.unix.C.dlsym(lib, c"curl_multi_poll"), over: harness.unix.C.dlsym(lib, c"curl_multi_info_read"),
+            ws_send: harness.unix.C.dlsym(lib, c"curl_ws_send"), ws_recv: harness.unix.C.dlsym(lib, c"curl_ws_recv"),
+        }
+        if l.poll == 0 { continue }
+        l.multi = Curl.make(l.multi_init)
+        // (`CURLVERSION_FIRST`: what comes later is not for us.)
+        let ours = Version {}
+        let _ = Memory.version_at(mut ours, Curl.version(l.version, 0), std.mem.size_of<Version>())
+        l.http3 = ours.number >= RACES && (ours.features & HAS_HTTP3) != 0
+        return .Some(l)
+    }
+    .None
+}
+
+pub fn Library.set(l: Library, h: u64, option: i32, value: u64) -> i32 needs { Curl } { Curl.call(l.setopt, h, option, value, 0, 0, 0, 0, 0, value) }
+
+/// A transfer that is over.
+pub fn Library.news(l: Library) -> Option<News> needs { Calls } {
+    let left = harness.unix.Int {}
+    let at = Curl.news(l.over, l.multi, mut left)
+    if at == 0 { return .None }
+    let news = News {}
+    let _ = Memory.news_at(mut news, at, std.mem.size_of<News>())
+    // (There is but one kind of it: `CURLMSG_DONE`.)
+    .Some(news)
+}
+
+pub fn Frame.at(at: u64) -> Frame needs { Memory } {
+    let frame = Frame {}
+    let _ = Memory.frame_at(mut frame, at, std.mem.size_of<Frame>())
+    frame
+}
+
+/// (What has a NUL in it is no URL, and nothing else that we send with one.)
+pub fn Library.set_text(l: Library, h: u64, option: i32, value: str) needs { Curl } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(value) ?? c""
+        let _ = l.set(h, option, text.as_ptr())
+    }
+}
+
+// ── the body ────────────────────────────────────────────────────────────────
+
+/// What curl writes a body to, in memory of C's; `ROOM` bytes follow it. When they are full curl has
+/// to wait, and with it the server.
+@repr(C) @derive(Copy)
+pub struct Box {
+    len: u64 = 0
+    is_full: u64 = 0
+    /// Where `curl_easy_getinfo` puts what it says.
+    answer: u64 = 0
+}
+
+const ROOM: u64 = 65_536
+const HEAD: u64 = 24
+
+/// curl has `size * count` bytes for `to`. (16 KB at most.)
+@c_fn("harness_on_body")
+pub fn on_body(from: u64, size: u64, count: u64, to: u64) -> u64 {
+    let n = size * count
+    provide { Memory } {
+        let b = Box.at(to)
+        if n > ROOM - b.len {
+            Box { is_full: 1, ..b }.put(to)
+            return WRITEFUNC_PAUSE
+        }
+        let _ = Memory.copy(to + HEAD + b.len, from, n)
+        Box { len: b.len + n, ..b }.put(to)
+    }
+    n
+}
+
+priv fn Box.at(at: u64) -> Box needs { Memory } {
+    let b = Box {}
+    let _ = Memory.box_at(mut b, at, HEAD)
+    b
+}
+
+priv fn Box.put(b: Box, at: u64) needs { Memory } { let _ = Memory.put_box(at, b, HEAD) }
+
+/// One request at curl's, with its headers and its `Box`.
+pub linear struct Easy { pub handle: u64, headers: u64, box: u64 }
+
+pub fn Easy.new(l: Library, headers: Vec<str>) -> Easy needs { Calls } {
+    let list: u64 = 0
+    provide { std.mem.Arena } {
+        // (`Expect`: without it curl asks first whether a large body is welcome, and waits.)
+        for line in headers { list = Curl.append(l.append, list, std.ffi.CStr.from_str(line) ?? c"") }
+        for line in [c"user-agent: harness/0.1.0", c"Expect:"] { list = Curl.append(l.append, list, line) }
+    }
+    let e = Easy { handle: Curl.make(l.init), headers: list, box: Memory.malloc(HEAD + ROOM) }
+    Box {}.put(e.box)
+    let _ = l.set(e.handle, HTTPHEADER, list)
+    let _ = l.set(e.handle, WRITEDATA, e.box)
+    let _ = l.set(e.handle, WRITEFUNCTION, Curl.on_body().raw())
+    // (Its timeouts are not to be made of signals.)
+    let _ = l.set(e.handle, NOSIGNAL, 1)
+    let _ = l.set(e.handle, TCP_KEEPALIVE, 1)
+    let _ = l.set(e.handle, CONNECTTIMEOUT_MS, harness.http.CONNECT_MS.to_u64())
+    e
+}
+
+/// (Without a library there is no request.)
+pub fn Easy.close(move e: Easy, library: Option<Library>) needs { Calls } {
+    let Easy { handle, headers, box } = move e
+    let .Some(l) = library else { return }
+    let _ = Curl.with(l.remove, l.multi, handle)
+    Curl.drop(l.cleanup, handle)
+    Curl.drop(l.free_all, headers)
+    Memory.free(box)
+}
+
+pub fn Easy.has_some(e: Easy) -> bool needs { Memory } { Box.at(e.box).len > 0 }
+
+/// What curl wrote. `true`: it had to wait and goes on now, once it is let to `perform`.
+pub fn Easy.take(e: Easy, l: Library, mut into: std.bytes.Bytes) -> bool needs { Calls } {
+    let b = Box.at(e.box)
+    let had = into.len()
+    into.resize(had + b.len, 0)
+    let _ = Memory.load(mut into.slice_mut(had, had + b.len), e.box + HEAD, b.len)
+    Box {}.put(e.box)
+    if b.is_full != 0 { let _ = Curl.pause(l.pause, e.handle, 0) }
+    b.is_full != 0
+}
+
+/// A number that curl knows of it; 0: it does not.
+pub fn Easy.ask(e: Easy, l: Library, what: i32) -> u64 needs { Calls } {
+    // (`answer`; a `long`, a `curl_off_t` or, for a socket, an `int`.)
+    Box { answer: 0, ..Box.at(e.box) }.put(e.box)
+    let at = e.box + 16
+    let ok = Curl.call(l.getinfo, e.handle, what, at, 0, 0, 0, 0, 0, at) == 0
+    let answer = Box.at(e.box).answer
+    if ok && answer < 0x8000_0000 { answer } else { 0 }
+}

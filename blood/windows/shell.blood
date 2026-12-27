@@ -41,8 +41,6 @@ pub fn find() -> str needs { harness.windows.Kernel, std.sys.Env } {
 const READ: str = r#"-NoLogo -NoProfile -NonInteractive -Command "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; . ([scriptblock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput()).ReadToEnd()))""#
 /// It ends as it would in a shell elsewhere: with what its last program ended with.
 const AFTER: str = r"if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }"
-/// Its output is read by a model: no colors, no pagers, no editors.
-const VARS: [str; 5] = ["TERM=dumb", "NO_COLOR=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true"]
 
 /// How long what a command left running may still add to its output.
 const GRACE: u64 = 100_000_000
@@ -73,10 +71,7 @@ pub fn Programs.start(mut ps: Programs, port: harness.windows.Port, id: u64, com
         .Ok(_) => return ps.wait(ps.all.len() - 1, mut out),
         .Err(harness.windows.Refused { code }) => match code { 267 => "there is no directory $cwd", 2 | 3 => "there is no shell", _ => "error $code" },
     }
-    let text = std.bytes.Bytes.new()
-    text.push_str("could not run it: $why")
-    out.push(.Printed { id, bytes: move text })
-    out.push(.Exited { id, code: -1 })
+    harness.command.did_not_start(id, why, mut out)
 }
 
 /// It ends, with all it started, and that is told as any end.
@@ -192,19 +187,10 @@ priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, co
 /// As the system takes them: a zero after each and one after all.
 priv fn variables(env: Vec<str>) -> Vec<u16> {
     let block: Vec<u16> = []
-    for v in VARS { add(mut block, v) }
-    for v in env { if !VARS.any({ ours => is_same_name(ours, v) }) { add(mut block, v) } }
+    for v in harness.command.variables(env, true) {
+        std.utf16.utf8_to_utf16_into(v, mut block)
+        block.push(0)
+    }
     block.push(0)
     block
-}
-
-priv fn add(mut block: Vec<u16>, v: str) {
-    std.utf16.utf8_to_utf16_into(v, mut block)
-    block.push(0)
-}
-
-/// Whether two `NAME=value` have one name, for which case does not count.
-priv fn is_same_name(a: str, b: str) -> bool {
-    let n = a.find("=") ?? a.len()
-    b.len() > n && b.byte(n) == '=' && b[..n].eq_ignore_ascii_case(a[..n])
 }

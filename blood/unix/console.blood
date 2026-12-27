@@ -1,0 +1,102 @@
+/// The terminal, or a pipe in its place. Blood's own guard takes it and gives it back: also when a
+/// signal, a trap or a crash ends the program, and around Ctrl+Z.
+namespace harness.unix.console
+
+const IN: i32 = 0
+const OUT: i32 = 1
+/// Marks around a paste, and keys that say more, where the terminal knows how (kitty's protocol).
+const ENTER: str = "\u{1b}[?2004h\u{1b}[>1u"
+/// And back, with what a frame may have left behind.
+const LEAVE: str = "\u{1b}[<u\u{1b}[?2004l\u{1b}[?2026l\u{1b}[m\u{1b}[?25h"
+const PIECE: u64 = 65_536
+
+pub struct Console {
+    is_terminal: bool
+    size: (u64, u64)
+    /// There is nothing more to read.
+    is_over: bool = false
+}
+
+/// Takes the terminal, if there is one.
+pub fn Console.new() -> Console needs { std.os.Libc } {
+    let c = Console { is_terminal: std.os.term_exit_enter_raw(IN, OUT) == 0, size: (0, 0) }
+    if c.is_terminal {
+        let _ = std.os.term_exit_step_for(OUT, 1, ENTER, LEAVE)
+        c.size = size_now()
+    }
+    c
+}
+
+pub fn Console.close(c: Console) needs { std.os.Libc } { if c.is_terminal { let _ = std.os.term_exit_finish_for(OUT, 1) } }
+
+/// Columns and rows; of a pipe, none.
+pub fn Console.size(c: Console) -> (u64, u64) { c.size }
+
+priv fn size_now() -> (u64, u64) needs { std.os.Libc } {
+    let is = std.os.term_winsize(OUT) catch { std.os.Errno { .. } => return (80, 24) }
+    // (Some do not know.)
+    if is.cols == 0 || is.rows == 0 { (80, 24) } else { (is.cols.to_u64(), is.rows.to_u64()) }
+}
+
+/// `false`: nobody is there to see it.
+pub fn Console.write(c: Console, bytes: [u8]) -> bool needs { harness.unix.C, std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let code = if c.is_terminal {
+            // (So that nothing follows what an exit writes.)
+            let (n, _) = std.os.term_exit_write_owned_once(OUT, bytes[at..])
+            if n > 0 {
+                at += n.to_u64()
+                continue
+            }
+            (-n).to_i32()
+        } else {
+            match (try harness.unix.put(OUT, bytes, at)) {
+                .Ok(n) => {
+                    at += n.to_u64()
+                    continue
+                }
+                .Err(std.os.Errno { code }) => code
+            }
+        }
+        if code == std.os.EAGAIN { let _ = harness.unix.wait(OUT, harness.unix.OUT, -1) } else if code != std.os.EINTR { return false }
+    }
+    true
+}
+
+/// Stops the program, and all that the shell started along with it, until the shell lets it go on.
+pub fn Console.suspend(c: Console) needs { std.os.Libc, std.sys.ProcSys } {
+    if !c.is_terminal { return }
+    let _ = std.sys.ProcSys.kill(0, std.os.SIGTSTP)
+    let _ = std.os.term_exit_take_resumed()
+}
+
+pub fn Console.wait(c: Console) -> harness.unix.Wait { harness.unix.Wait { fd: if c.is_over { -1 } else { IN } } }
+
+/// There is input.
+pub fn Console.took(mut c: Console, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    let input = std.os.from_raw(IN)
+    let got = harness.unix.read(input, mut bytes, PIECE)
+    // (It is not ours to close.)
+    let _ = std.os.into_raw(move input)
+    match got {
+        .Some => out.push(.Typed { bytes: move bytes })
+        .Later => {}
+        .Over => {
+            c.is_over = true
+            out.push(.Closed)
+        }
+    }
+}
+
+/// The terminal has another size, or is ours again after somebody else stopped us.
+pub fn Console.changed(mut c: Console, mut out: Vec<harness.os.Event>) needs { std.os.Libc } {
+    if !c.is_terminal { return }
+    if std.os.term_exit_take_resumed() != 0 { out.push(.Resumed) }
+    let is = size_now()
+    if is != c.size {
+        c.size = is
+        out.push(.Resized { cols: is.0, rows: is.1 })
+    }
+}

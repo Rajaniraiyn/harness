@@ -17,5 +17,9 @@ pub enum Event {
     /// Of the terminal, or of a pipe in its place.
     Typed { bytes: std.bytes.Bytes }
     Resized { cols: u64, rows: u64 }
+    /// Somebody stopped the program and let it go on, and may have had the screen.
+    Resumed
     Closed
+    /// The user or the system wants the program to end.
+    Unwanted
 }

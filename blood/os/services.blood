@@ -48,4 +48,11 @@ pub service Console {
     fn size() -> (u64, u64)
     /// `false`: nobody is there to see it.
     fn write(bytes: [u8]) -> bool
+    /// Stops the program until the shell lets it go on, and only then returns. (Where
+    /// `Machine.jobs` says that it can.)
+    fn suspend()
 }
+
+/// Where a system keeps its parts, for its own layers only. (An operation of a layer cannot change
+/// what the layer holds, so that is in one of `std.hot`'s boxes, which traps if it is opened twice.)
+pub service System { fn at() -> u64 }

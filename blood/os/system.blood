@@ -16,6 +16,8 @@ pub struct Machine {
     pub cwd: str
     /// `NAME=value`.
     pub env: Vec<str>
+    /// A shell can stop programs here and let them go on.
+    pub jobs: bool = false
 }
 
 /// Where the hub is, and how this program becomes one.

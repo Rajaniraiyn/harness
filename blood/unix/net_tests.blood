@@ -1,0 +1,225 @@
+/// The system's own libcurl, with a server that is here too: it answers when the test says so, and
+/// nothing needs a second thread.
+namespace harness.unix.net
+
+const SECOND: u64 = 1_000_000_000
+
+priv linear struct Desk { net: Net, listener: std.os.Fd, at: str }
+
+priv fn Desk.new() -> Desk needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let at = "127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}"
+    Desk { net: Net.new(), listener: move listener, at }
+}
+
+priv fn Desk.close(move d: Desk) needs { Calls, std.sys.Net } {
+    let Desk { net, listener, .. } = move d
+    net.close()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// What the loop gets within `ns`.
+priv fn Desk.next(mut d: Desk, ns: u64) -> Option<harness.os.Event> needs { Calls } {
+    let until = std.sys.Clock.now() + ns
+    let out: Vec<harness.os.Event> = []
+    let all: Vec<harness.unix.Wait> = []
+    while std.sys.Clock.now() < until {
+        all.clear()
+        d.net.wait(mut all, 20)
+        d.net.work(mut out)
+        if out.try_remove(0) is .Some(e) {
+            assert out.is_empty()
+            return .Some(move e)
+        }
+    }
+    .None
+}
+
+/// The next connection, and what it said first, up to `end`.
+priv fn Desk.hear(mut d: Desk, end: str) -> (std.os.Fd, str) needs { Calls, std.sys.Net } fails { std.sys.IoError } {
+    // (curl has to be let to say it.)
+    let _ = d.next(SECOND / 5)
+    let c = std.sys.Net.accept(d.listener)?
+    errdefer std.sys.Net.close_quiet(move c)
+    let _ = d.next(SECOND / 5)
+    let b = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(b).contains(end) { if std.sys.Net.recv(c, mut b)? == 0 { break } }
+    (move c, std.text.from_utf8_lossy(b))
+}
+
+priv fn Desk.get(d: Desk, path: str) -> harness.llm.Request {
+    harness.llm.Request { url: "http://${d.at}$path", headers: ["x-key: secret"], body: .None }
+}
+
+/// (What does not arrive is missed below.)
+priv fn tell(c: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send(c, bytes) ?? () }
+
+const CHUNKED: str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+
+test "pieces come as they are sent, the next when the last was seen, and then the end" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } { provide { harness.unix.C, harness.unix.curl.Curl, harness.unix.curl.Memory } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/a?b"))
+        let (c, head) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c)
+        assert head.starts_with("GET /a?b HTTP/1.1\r\n") && head.contains("x-key: secret\r\n") && head.contains("user-agent: harness/0.1.0\r\n")
+        tell(c, std.bytes.of_str("${CHUNKED}3\r\none\r\n"))
+        assert d.next(5 * SECOND) is .Some(.Piece { id: 1, bytes }) && bytes.view_of().eq(b"one")
+        tell(c, b"3\r\ntwo\r\n")
+        assert d.next(SECOND / 10) is .None
+        d.net.seen(1)
+        assert d.next(5 * SECOND) is .Some(.Piece { bytes, .. }) && bytes.view_of().eq(b"two")
+        d.net.seen(1)
+        tell(c, b"0\r\n\r\n")
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 1, error: .None })
+        assert d.net.transfers.is_empty_linear()
+    } }
+}
+
+test "a loop that does not keep up holds the server back, and gets all of it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } { provide { harness.unix.C, harness.unix.curl.Curl, harness.unix.curl.Memory } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/"))
+        let (c, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c)
+        tell(c, b"HTTP/1.1 200 OK\r\ncontent-length: 3000000\r\n\r\n")
+        let some = Vec.filled<u8>(10_000, 'x')
+        let (sent, got): (u64, u64) = (0, 0)
+        loop {
+            // (As much as is surely taken at once.)
+            for _ in 0..3 { if sent < 3_000_000 {
+                tell(c, some)
+                sent += 10_000
+            } }
+            match move d.next(5 * SECOND) {
+                .Some(.Piece { bytes, .. }) => got += bytes.len()
+                .Some(.Ended { error, .. }) => {
+                    assert error is .None
+                    break
+                }
+                _ => break
+            }
+            d.net.seen(1)
+        }
+        assert got == 3_000_000
+    } }
+}
+
+test "a refusal is one error, with what the server said and how long to wait" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } { provide { harness.unix.C, harness.unix.curl.Curl, harness.unix.curl.Memory } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/"))
+        let (c, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c)
+        tell(c, b"HTTP/1.1 429 No\r\nretry-after: 7\r\ncontent-length: 34\r\n\r\n{\"error\":{\"message\":\"slow down\"}}\n")
+        let e = d.next(5 * SECOND)
+        assert e is .Some(.Ended { id: 1, error: .Some(x) }) && x.transient && x.wait_ms == 7000 && x.message.contains("slow down")
+    } }
+}
+
+test "what breaks off is an error, and what was dropped is silent" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } { provide { harness.unix.C, harness.unix.curl.Curl, harness.unix.curl.Memory } {
+        let d = Desk.new()?
+        defer d.close()
+        d.net.send(1, d.get("/"))
+        let (c, _) = d.hear("\r\n\r\n")?
+        tell(c, std.bytes.of_str("${CHUNKED}3\r\none\r\n"))
+        assert d.next(5 * SECOND) is .Some(.Piece { .. })
+        d.net.seen(1)
+        std.sys.Net.close_quiet(move c)
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 1, error: .Some(x) }) && x.transient
+
+        d.net.send(2, d.get("/"))
+        let (c2, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c2)
+        tell(c2, std.bytes.of_str("${CHUNKED}3\r\none\r\n"))
+        d.net.drop(2)
+        d.net.seen(2)
+        assert d.next(SECOND / 5) is .None && d.net.transfers.is_empty_linear()
+
+        // A server that says nothing for too long.
+        d.net.send(3, d.get("/"))
+        let (c3, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c3)
+        assert d.net.deadline() > std.sys.Clock.now() + 200 * SECOND
+        d.net.transfers[0].until = 0
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 3, error: .Some(x) }) && x.transient && x.message == "the server says nothing"
+
+        d.net.send(4, harness.llm.Request { url: "http://", headers: [], body: .None })
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 4, error: .Some(x) }) && !x.transient
+    } }
+}
+
+test "a long body goes compressed, and once more plain to a server that cannot read it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } { provide { harness.unix.C, harness.unix.curl.Curl, harness.unix.curl.Memory } {
+        let d = Desk.new()?
+        defer d.close()
+        let r = d.get("/")
+        r.gzip = true
+        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(harness.http.PACK, 'a')))
+        d.net.send(1, move r)
+        let (c, first) = d.hear("\r\n\r\n")?
+        assert first.starts_with("POST ") && first.contains("content-encoding: gzip\r\n") && !first.contains("Expect")
+        tell(c, b"HTTP/1.1 415 No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        assert d.next(SECOND / 5) is .None
+        std.sys.Net.close_quiet(move c)
+        let (c2, second) = d.hear("aaaa")?
+        defer std.sys.Net.close_quiet(move c2)
+        assert !second.contains("content-encoding") && second.contains("Content-Length: 16384\r\n")
+        tell(c2, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 1, error: .None })
+    } }
+}
+
+test "a socket says and hears whole messages, one at a time, and tells its end" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } { provide { harness.unix.C, harness.unix.curl.Curl, harness.unix.curl.Memory } {
+        let d = Desk.new()?
+        defer d.close()
+        let r = d.get("/ws")
+        r.body = .Some(std.bytes.Bytes.from_vec(Vec.filled<u8>(5, 'a')))
+        d.net.open(1, move r)
+        let (c, head) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c)
+        assert head.starts_with("GET /ws HTTP/1.1\r\n") && head.contains("Upgrade: websocket") && head.contains("x-key: secret\r\n")
+        // (curl does not look at the answer to its key.)
+        tell(c, b"HTTP/1.1 101 Go\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: x\r\n\r\n\x81\x03one\x89\x01p\x01\x02tw\x80\x01o")
+        assert d.next(5 * SECOND) is .Some(.Piece { id: 1, bytes }) && bytes.view_of().eq(b"one")
+        assert heard(c)? == "aaaaa"
+        assert d.next(SECOND / 10) is .None
+        d.net.seen(1)
+        // (A ping, which is curl's to answer, and a message in two parts.)
+        assert d.next(5 * SECOND) is .Some(.Piece { bytes, .. }) && bytes.view_of().eq(b"two")
+        assert heard(c)? == "p"
+        d.net.say(1, b"more")
+        d.net.seen(1)
+        assert d.next(SECOND / 10) is .None
+        assert heard(c)? == "more"
+        assert d.net.deadline() == harness.os.NEVER
+        tell(c, b"\x88\x02\x03\xe8")
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 1, error: .None })
+
+        d.net.open(2, d.get("/"))
+        let (c2, _) = d.hear("\r\n\r\n")?
+        defer std.sys.Net.close_quiet(move c2)
+        tell(c2, b"HTTP/1.1 426 No\r\ncontent-length: 0\r\n\r\n")
+        assert d.next(5 * SECOND) is .Some(.Ended { id: 2, error: .Some(_) })
+    } }
+}
+
+/// The next short frame of the client's, unmasked.
+priv fn heard(c: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 6 || b.len() < 6 + (b.byte(1) & 0x7F).to_u64() { if std.sys.Net.recv(c, mut b)? == 0 { return "" } }
+    let text = std.bytes.Bytes.new()
+    for i in 6..b.len() { text.push_byte(b.byte(i) ^ b.byte(2 + (i - 6) % 4)) }
+    std.text.from_utf8_lossy(text)
+}

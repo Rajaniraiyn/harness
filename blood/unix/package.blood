@@ -1,0 +1,17 @@
+/// Linux and macOS behind the services of `harness.os`: libcurl, process groups, a socket of the
+/// file system, the terminal. The only package that calls them, and `app/main.blood` the only file
+/// that names this package.
+Package {
+    name: "harness.unix"
+    src: "."
+    caps: [.Clock, .Env, .Process, .Stdio, .Tty]
+    test_caps: [.Net]
+    deps: [Dep { name: "harness.llm" }, Dep { name: "harness.os" }]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "harness_*"
+            "chdir", "dlopen", "dlsym", "dup2", "fchown", "free", "getcwd", "getpgrp", "getpid", "getsid", "getsockname", "geteuid",
+            "malloc", "memcpy", "poll", "prctl", "raise", "realpath", "syscall", "write"
+        ]
+    }
+}

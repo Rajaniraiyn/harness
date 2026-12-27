@@ -15,22 +15,28 @@ pub fn main() -> u8 {
                 let machine = harness.windows.machine()
                 let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.ipc.place(harness.proto.VERSION, HUB, dir)) } else { .None }
                 let job = harness.run.job(words, machine, is_terminal)
-                if job is .Print(text) { return if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 } }
-                if job is .Refuse { why, status } {
-                    std.sys.Stdio.eprintln("harness: $why")
-                    return status
-                }
-                if job is .Serve {
-                    let .Some(p) = place else { return 1 }
-                    return try {
-                        provide { harness.os.System.Windows(.Hub(p)), harness.os.Windows } { harness.run.serve(move machine) }
-                    } catch { _ => 1 }
-                }
+                if job.said() is .Some(status) { return status }
                 for side in job.sides(place) {
                     let ran: Result<u8, harness.os.Unreachable> = try {
-                        provide { harness.os.System.Windows(side), harness.os.Windows, harness.os.Console.Windows } { job.run(side, machine.clone()) }
+                        provide { harness.os.System.Windows(side), harness.os.Windows, harness.os.Console.Windows(side) } { job.run(side, machine.clone()) }
                     }
                     if ran is .Ok(status) { return status }
+                }
+            }
+        } else {
+            // (curl is called by where its functions are.)
+            provide { std.Unsafe } {
+                provide { harness.unix.C, harness.unix.Tell, harness.unix.curl.Curl, harness.unix.curl.Memory, std.os.Libc, std.sys.ProcSys } {
+                    let machine = harness.unix.machine()
+                    let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.unix.ipc.place(harness.proto.VERSION, HUB, dir)) } else { .None }
+                    let job = harness.run.job(words, machine, is_terminal)
+                    if job.said() is .Some(status) { return status }
+                    for side in job.sides(place) {
+                        let ran: Result<u8, harness.os.Unreachable> = try {
+                            provide { harness.os.System.Unix(side), harness.os.Files.Unix(machine.state.clone()), harness.os.Unix, harness.os.Console.Unix(side) } { job.run(side, machine.clone()) }
+                        }
+                        if ran is .Ok(status) { return status }
+                    }
                 }
             }
         }

@@ -2,10 +2,6 @@
 /// port has something for. `main` provides `System.Windows(..)`, and `Windows` above it.
 namespace harness.os
 
-/// Where the parts are. (An operation of a layer cannot change what the layer holds, so that is in
-/// one of `std.hot`'s boxes, which traps if it is opened twice.)
-pub service System { fn at() -> u64 }
-
 pub linear struct Parts {
     port: harness.windows.Port
     /// What came and was not asked for yet.
@@ -124,15 +120,18 @@ pub layer Link.Windows: Link needs { System, harness.windows.Kernel } {
 
 /// Takes the terminal, or the pipe in its place, and gives it back. Not for a hub: its input is the
 /// way to a front end.
-pub layer Console.Windows: Console needs { System, harness.windows.Kernel, std.os.Libc } {
-    let _taken: () = take_console()
+pub layer Console.Windows(side: harness.os.Side): Console needs { System, harness.windows.Kernel, std.os.Libc } {
+    let _taken: () = take_console(side)
     defer give_console_back()
 
     fn size() -> (u64, u64) { with { mut p => if p.console is .Some(c) { c.size() } else { (0, 0) } } }
     fn write(bytes: [u8]) -> bool { with { mut p => if p.console is .Some(c) { c.write(bytes) } else { false } } }
+    fn suspend() {}
 }
 
-priv fn take_console() needs { System, harness.windows.Kernel, std.os.Libc } { with { mut p => p.console = .Some(harness.console.Console.new(p.port.raw())) } }
+priv fn take_console(side: harness.os.Side) needs { System, harness.windows.Kernel, std.os.Libc } {
+    if !(side is .Hub(_)) { with { mut p => p.console = .Some(harness.console.Console.new(p.port.raw())) } }
+}
 
 priv fn give_console_back() needs { System, harness.windows.Kernel, std.os.Libc } {
     with { mut p => if std.mem.take(mut p.console) is .Some(c) { c.close() } }

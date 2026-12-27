@@ -117,6 +117,12 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
         if started {
             f.paint()
             if !show(mut f) { f.closed() }
+            if f.suspend {
+                harness.os.Console.suspend()
+                f.resumed()
+                f.bytes([], std.sys.Clock.now())
+                continue
+            }
         }
 
         let event = harness.os.Events.next(std.num.min(f.deadline(), way.deadline()))
@@ -128,7 +134,8 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
                 match mine {
                     .Typed { bytes } => f.bytes(bytes, now),
                     .Resized { cols, rows } => f.resize(harness.paint.Size { cols, rows }),
-                    .Closed => f.closed(),
+                    .Resumed => f.resumed(),
+                    .Closed | .Unwanted => f.closed(),
                     _ => {}
                 }
             }
@@ -180,6 +187,10 @@ pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
                 match mine {
                     .Typed { bytes } => p.bytes(bytes),
                     .Closed => p.bytes([]),
+                    .Unwanted => {
+                        p.failed = true
+                        p.over = true
+                    }
                     _ => {}
                 }
             }
@@ -234,6 +245,7 @@ pub fn serve(mut s: harness.server.Server)
                     }
                     .Sent { conn } => for x in mut seats { if x.conn == conn { x.sending = false } },
                     .Gone { conn } => gone(mut s, mut seats, conn, later),
+                    .Unwanted => return,
                     _ => {}
                 }
             }
