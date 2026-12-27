@@ -6,6 +6,8 @@ lockfile = true
 # Blood hands LLVM IR to Clang and links with lld.
 "conda:clang" = "22.1.8"
 "conda:lld" = "22.1.8"
+# Keeps API keys and hands them to a command. Installed when it is first called.
+fnox = { version = "1.55.0", lazy = true, lazy_bins = ["fnox"] }
 
 [env]
 # What Blood fetches and keeps. It refuses a cache inside the checkout.
