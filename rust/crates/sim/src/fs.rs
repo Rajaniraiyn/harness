@@ -298,6 +298,29 @@ impl os::Fs for SimFs {
             Ok(())
         })
     }
+
+    fn append<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let d = self.fault(path, true)?;
+            delay(d).await;
+            let p = norm(path);
+            let mut t = self.lock();
+            if matches!(t.nodes.get(&p), Some(Node::Dir)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "sim: is a directory",
+                ));
+            }
+            let mut all = match t.nodes.get(&p) {
+                Some(Node::File { bytes, .. }) => bytes.clone(),
+                _ => Vec::new(),
+            };
+            all.extend(bytes);
+            put(&mut t, &p, all);
+            t.writes += 1;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

@@ -258,4 +258,9 @@ impl os::Fs for MemFs {
         self.insert(path, bytes);
         Box::pin(std::future::ready(Ok(())))
     }
+
+    fn append<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>> {
+        let before = self.get(path).unwrap_or_default();
+        self.write_atomic(path, [before, bytes].concat())
+    }
 }

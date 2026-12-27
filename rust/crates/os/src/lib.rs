@@ -136,6 +136,9 @@ pub trait Fs: Send + Sync {
     /// Replace a file atomically (temporary file in the same directory, then
     /// rename). On Unix the new file is readable by its owner only.
     fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>>;
+    /// Add to the end of a file. It may be new, and so may its directory; on
+    /// Unix a new one is readable by its owner only.
+    fn append<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>>;
 }
 
 /// One end of a byte stream to another part of the program, maybe in another

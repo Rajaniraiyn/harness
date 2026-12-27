@@ -127,6 +127,10 @@ mod tests {
         ) -> os::BoxFuture<'a, io::Result<()>> {
             unreachable!("it only looks")
         }
+
+        fn append<'a>(&'a self, _: &'a Path, _: Vec<u8>) -> os::BoxFuture<'a, io::Result<()>> {
+            unreachable!("it only looks")
+        }
     }
 
     fn discover(dir: &Path, tree: &Tree) -> Option<Repo> {

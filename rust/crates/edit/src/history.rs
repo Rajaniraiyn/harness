@@ -76,11 +76,11 @@ impl History {
 
     /// Remember a submitted line, unless empty or a repeat of the newest; the
     /// oldest go once over [`MAX_ENTRIES`] or [`MAX_BYTES`]. Line ends are
-    /// normalized to `\n`.
-    pub fn push(&mut self, line: &str) {
+    /// normalized to `\n`. The entry it made, if it did.
+    pub fn push(&mut self, line: &str) -> Option<&str> {
         let line = one_break(line);
         if line.is_empty() || self.entries.back().is_some_and(|last| *last == *line) {
-            return;
+            return None;
         }
         let at_draft = self.at >= self.entries.len();
         self.bytes += line.len();
@@ -98,6 +98,7 @@ impl History {
         } else {
             self.at.saturating_sub(dropped)
         };
+        self.entries.back().map(String::as_str)
     }
 
     /// The entry one step older (`up`) or newer from the one shown; `None`

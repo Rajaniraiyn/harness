@@ -470,6 +470,36 @@ fn history_is_recalled_from_the_state_dir() {
     );
 }
 
+/// The file is added to, not written anew: what is in it stays as it is.
+#[test]
+fn what_is_entered_is_added_to_the_history() {
+    let entered = |before: Option<&str>| {
+        let fs = Arc::new(MemFs::new());
+        if let Some(before) = before {
+            fs.insert("/state/harness/history", before);
+        }
+        let term = ScriptTerm::new(60, 10)
+            .typed(5 * MS, "one\r")
+            .typed(Duration::from_secs(1), "one\r")
+            .typed(Duration::from_secs(1), "a\\b\r")
+            .bytes(Duration::from_secs(1), b"\x04");
+        session(1, term, Arc::clone(&fs), &Arc::default(), config());
+        String::from_utf8(fs.get("/state/harness/history").unwrap()).unwrap()
+    };
+    let new = "one\na\\\\b\n";
+    assert_eq!(entered(None), format!("{}{new}", edit::HISTORY_HEADER));
+    // Another program's line, and one that was cut short.
+    for (before, between) in [("# mine\nold\n", ""), ("old\ncu", "\n")] {
+        assert_eq!(entered(Some(before)), format!("{before}{between}{new}"));
+    }
+    // One that got too long loses what is forgotten.
+    let long = "# x\n".repeat(600_000);
+    assert_eq!(
+        entered(Some(&long)),
+        format!("{}{new}", edit::HISTORY_HEADER)
+    );
+}
+
 #[test]
 fn first_message_and_typing_during_the_reply() {
     let long = "one two three four five six seven eight nine ten";

@@ -28,6 +28,11 @@ impl Fs for RealFs {
         let path = path.to_path_buf();
         Box::pin(rt::spawn_blocking(move || write_atomic(&path, &bytes)))
     }
+
+    fn append<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>> {
+        let path = path.to_path_buf();
+        Box::pin(rt::spawn_blocking(move || append(&path, &bytes)))
+    }
 }
 
 fn meta(m: &std::fs::Metadata) -> Meta {
@@ -85,6 +90,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     r
 }
 
+/// In one write, so that two processes never mix their bytes.
+fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = match options.open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path.parent().unwrap_or(Path::new("")))?;
+            options.open(path)
+        }
+        opened => opened,
+    };
+    file?.write_all(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::RealFs;
@@ -126,9 +147,16 @@ mod tests {
             assert_eq!(fs.read(&file).await.unwrap(), b"one");
             fs.write_atomic(&file, b"second".to_vec()).await.unwrap();
             assert_eq!(fs.read(&file).await.unwrap(), b"second");
+            fs.append(&file, b" and".to_vec()).await.unwrap();
+            assert_eq!(fs.read(&file).await.unwrap(), b"second and");
+            let new = dir.join("new").join("log");
+            for more in ["a", "b"] {
+                fs.append(&new, more.into()).await.unwrap();
+            }
+            assert_eq!(fs.read(&new).await.unwrap(), b"ab");
             let m = fs.metadata(&file).await.unwrap();
             assert!(!m.is_dir);
-            assert_eq!(m.len, 6);
+            assert_eq!(m.len, 10);
             assert!(m.modified_ns.is_some());
             assert!(fs.metadata(&dir).await.unwrap().is_dir);
             assert_eq!(
