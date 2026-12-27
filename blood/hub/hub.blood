@@ -37,24 +37,6 @@ pub const NEVER: u64 = std.u64.MAX
 /// Behind the task of an agent that works for another.
 const REPORT: str = "Nobody can answer questions. Whoever asked reads your last reply and nothing else: report what you found or did, and what did not work."
 
-/// What the hub wants done. Whatever has an `id` is reported with it.
-pub enum Do {
-    /// Send this; report with `piece` and `ended`.
-    Fetch { id: u64, request: harness.llm.Request },
-    /// Nobody waits for the response any more.
-    Drop(u64),
-    /// The same over a connection that stays: each message is a `piece`, and `ended` is its end.
-    Open { id: u64, request: harness.llm.Request },
-    /// Say this over it.
-    Say { id: u64, text: std.bytes.Bytes },
-    /// Run this; report with `output` and `finished`.
-    Run { id: u64, command: str, cwd: str, env: Vec<str> },
-    /// Stop it and all it started; it is `finished` then.
-    Kill(u64),
-    /// A request will come soon: load what it takes.
-    Prepare,
-}
-
 /// A front end.
 pub struct Conn {
     pub id: u64
@@ -85,7 +67,7 @@ enum News {
 /// What the sessions share.
 pub struct Io {
     pub conns: Vec<Conn> = []
-    pub todo: Vec<Do> = []
+    pub todo: Vec<harness.os.Do> = []
     ids: u64 = 0
     /// What sessions want of others.
     news: Vec<News> = []

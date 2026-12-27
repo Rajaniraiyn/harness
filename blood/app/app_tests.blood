@@ -1,74 +1,43 @@
-/// The loops with layers that answer from a script: no system, no network.
+/// The loops with a system that answers from a script: no network, no processes.
 namespace harness.app
 
-priv fn let_go(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.release_mutex(move desk) }
+/// A provider that says one thing at once, and whoever sees what is written.
+struct Desk { shown: str = "", asked: u64 = 0 }
 
-/// What the layers tell the loop, and what it wrote.
-struct Desk { events: std.VecDeque<harness.os.Event> = std.VecDeque.new(), shown: str = "" }
-
-layer harness.os.Events.Script(move desk: std.sync.Shared<std.sync.Mutex<Desk>>): harness.os.Events {
-    defer let_go(move desk)
-    /// (Nothing left to come: a test that waits for more is stuck.)
-    fn next(_until: u64) -> Option<harness.os.Event> { std.sync.Shared.with_mutex(desk, { mut d => d.events.pop_front() }) }
-}
-
-/// A provider that says one thing, at once.
-layer harness.os.Http.Script(move desk: std.sync.Shared<std.sync.Mutex<Desk>>, move reply: str): harness.os.Http {
-    defer let_go(move desk)
-    fn send(id: u64, move _request: harness.llm.Request) {
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_str(reply)
-        std.sync.Shared.with_mutex(desk, { mut d =>
-            d.events.push_back(.Piece { id, bytes: bytes.clone() })
-            d.events.push_back(.Ended { id, error: .None })
-        })
+/// (Nothing left to come: a test that waits for more is stuck.)
+priv fn Desk.turn(mut d: Desk, move todo: Vec<harness.os.Do>, is_seen: bool) -> Vec<harness.os.Event> {
+    let out: Vec<harness.os.Event> = []
+    for x in move todo {
+        match move x {
+            .Fetch { id, .. } => {
+                d.asked += 1
+                let bytes = std.bytes.Bytes.new()
+                bytes.push_str(REPLY)
+                out.push(.Piece { id, bytes: move bytes })
+                out.push(.Ended { id, error: .None })
+            }
+            .Show(text) => if is_seen { d.shown.push(text) } else { out.push(.Unwanted) }
+            _ => {}
+        }
     }
-    fn drop(_id: u64) {}
-    fn seen(_id: u64) {}
-}
-
-layer harness.os.Socket.None: harness.os.Socket {
-    fn open(_id: u64, move _request: harness.llm.Request) {}
-    fn say(_id: u64, _text: [u8]) {}
-}
-
-layer harness.os.Programs.None: harness.os.Programs {
-    fn start(_id: u64, _command: str, _cwd: str, _env: Vec<str>) {}
-    fn kill(_id: u64) {}
-    fn seen(_id: u64) {}
-}
-
-layer harness.os.Link.None: harness.os.Link {
-    fn send(_conn: u64, move _bytes: std.bytes.Bytes) {}
-    fn close(_conn: u64) {}
-    fn seen(_conn: u64) {}
-}
-
-layer harness.os.Console.Told(move desk: std.sync.Shared<std.sync.Mutex<Desk>>): harness.os.Console {
-    defer let_go(move desk)
-    fn size() -> (u64, u64) { (80, 24) }
-    fn write(bytes: [u8]) -> bool {
-        std.sync.Shared.with_mutex(desk, { mut d => d.shown.push(std.text.from_utf8_lossy(bytes)) })
-        true
-    }
-    fn suspend() { std.sync.Shared.with_mutex(desk, { mut d => d.shown.push("[stopped]") }) }
+    out
 }
 
 const REPLY: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"four\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 
+priv fn ask(mut d: Desk, is_seen: bool) -> u8 needs { harness.hub.Disk } {
+    let open = harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }
+    let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "/tmp", cwd: "/work", env: [] }
+    let way = harness.loop.Way.new(.None, move machine, std.sys.Clock.now())
+    harness.loop.answer(mut way, open, "2+2?", { move todo, _until => d.turn(move todo, is_seen) })
+}
+
 test "a question on a pipe gets its answer, and the program ends" {
-    let desk = std.sync.Shared.new_mutex(Desk {})
-    let status: u8 = provide {
-        harness.os.Events.Script(desk.share()), harness.os.Http.Script(desk.share(), REPLY.clone()), harness.os.Socket.None, harness.os.Programs.None, harness.os.Link.None
-        harness.os.Console.Told(desk.share()), std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Live
-    } {
-        let open = harness.proto.Open { cwd: "/work", env: ["ANTHROPIC_API_KEY=k", "HARNESS_MODEL=claude-opus-5-6"] }
-        let machine = harness.os.Machine { name: "test", shell: "sh", state: .None, scratch: "/tmp", cwd: "/work", env: [] }
-        let way = harness.loop.Way.new(.None, move machine, std.sys.Clock.now())
-        harness.loop.answer(mut way, open, "2+2?")
+    provide { std.sys.Fs.Empty, harness.os.Files.Std, std.sys.Clock.Live } {
+        let d = Desk {}
+        assert ask(mut d, true) == 0
+        assert d.shown == "four\n" && d.asked == 1
+        // Nobody is there to read it.
+        assert ask(mut d, false) == 1
     }
-    let shown = std.sync.Shared.with_mutex(desk, { d => d.shown.clone() })
-    let_go(move desk)
-    assert shown == "four\n"
-    assert status == 0
 }

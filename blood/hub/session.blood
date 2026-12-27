@@ -248,7 +248,6 @@ fn Session.asked(mut s: Session, conn: u64, ask: harness.proto.Ask, mut io: Io) 
         }
         .Rewind(at) => s.rewind(conn, at, mut io),
         .Usage => io.tell(conn, .Usage { context: s.agent.context(), usage: s.agent.total }),
-        .Warm => io.todo.push(.Prepare),
         .Quit => {
             io.conns[c].session = 0
             io.conns[c].closing = true

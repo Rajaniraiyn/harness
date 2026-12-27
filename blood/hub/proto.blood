@@ -5,7 +5,7 @@
 namespace harness.proto
 
 /// Both sides have to have the same.
-pub const VERSION: u64 = 2
+pub const VERSION: u64 = 3
 
 /// Who says that a command in the background ended, and who said what is on disk.
 pub const NOBODY: u64 = 0
@@ -47,8 +47,6 @@ pub enum Ask {
     /// Which sessions there are.
     Sessions,
     Usage,
-    /// The user is up to something: get ready.
-    Warm,
     /// End the session, unless others watch it.
     Quit,
 }

@@ -59,30 +59,30 @@ pub fn Job.sides(j: Job, place: Option<harness.os.Place>) -> Vec<harness.os.Side
 }
 
 /// Be it.
-pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine) -> u8 needs { harness.loop.Hands, harness.os.Link, harness.os.Console, harness.hub.Disk } {
+pub fn Job.run(j: Job, side: harness.os.Side, move machine: harness.os.Machine, size: (u64, u64), turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
     let far: Option<u64> = if side is .Front(_) { .Some(harness.os.HUB) } else { .None }
     match j {
         .Print(_) | .Refuse { .. } => 0,
         .Serve => {
             let server = harness.server.Server.new(true, move machine, std.sys.Clock.now())
-            harness.loop.serve(mut server)
+            harness.loop.serve(mut server, turn)
             0
         }
         .Answer { first, open } => {
             let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
-            harness.loop.answer(mut way, open, first)
+            harness.loop.answer(mut way, open, first, turn)
         }
         .Talk { first, open } => {
             let file = if machine.state is .Some(dir) { "$dir/history" } else { "" }
             let caps = harness.paint.Caps.of(harness.config.var(open.env, "TERM"), harness.config.var(open.env, "NO_COLOR"))
-            let (cols, rows) = harness.os.Console.size()
+            let (cols, rows) = size
             let before = std.bytes.Bytes.new()
             let _ = try harness.os.Files.read(file, 0, KEPT, mut before)
             let front = harness.front.Front.new(caps, harness.paint.Size { cols, rows }, open.cwd, harness.edit.History.read(before))
             front.jobs = machine.jobs
             let way = harness.loop.Way.new(far, move machine, std.sys.Clock.now())
             // (Not to have it the next time is no reason to stop.)
-            harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try harness.os.Files.replace(file, text) } } })
+            harness.loop.talk(mut way, mut front, open, first, { text => { if !file.is_empty() { let _ = try harness.os.Files.replace(file, text) } } }, turn)
         }
     }
 }

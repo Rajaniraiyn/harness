@@ -45,8 +45,6 @@ priv fn mode(h: u64) -> Option<u32> needs { harness.windows.Kernel } {
     if harness.windows.Kernel.console_mode(h, mut m) == 0 { .None } else { .Some(m[0]) }
 }
 
-/// Somebody is there: input and output are both a terminal.
-pub fn is_terminal() -> bool needs { harness.windows.Kernel } { mode(harness.windows.Kernel.standard(IN)) is .Some(_) && mode(harness.windows.Kernel.standard(OUT)) is .Some(_) }
 
 /// Takes the terminal, if there is one.
 pub fn Console.new(port: u64) -> Console needs { harness.windows.Kernel, std.os.Libc } {

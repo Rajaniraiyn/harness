@@ -1,44 +1,21 @@
-/// The hub's hands: it does what the hub wants done and tells it what comes of that. The same for a
-/// hub of its own process and for one inside a front end.
+/// A hub, and what it wants done. The same for a hub of its own process and for one inside a front
+/// end.
 namespace harness.server
-
-/// Whom to tell that its piece was dealt with.
-@derive(Copy)
-enum Source { Request(u64), Command(u64) }
 
 pub struct Server {
     pub hub: harness.hub.Hub
-    /// They have more than a front end can take, and wait.
-    priv held: Vec<Source> = []
+    /// Requests and commands that have more than a front end can take, and wait.
+    priv held: Vec<u64> = []
 }
 
 pub fn Server.new(background: bool, move machine: harness.os.Machine, now: u64) -> Server { Server { hub: harness.hub.Hub.new(background, move machine, now) } }
 
-/// Does what is to be done.
-pub fn Server.work(mut s: Server) needs { harness.os.Http, harness.os.Socket, harness.os.Programs } {
-    let todo = std.mem.take(mut s.hub.io.todo)
-    for d in move todo {
-        match move d {
-            .Fetch { id, request } => harness.os.Http.send(id, move request),
-            .Drop(id) => harness.os.Http.drop(id),
-            .Open { id, request } => harness.os.Socket.open(id, request),
-            .Say { id, text } => harness.os.Socket.say(id, text),
-            .Run { id, command, cwd, env } => harness.os.Programs.start(id, command, cwd, env),
-            .Kill(id) => harness.os.Programs.kill(id),
-            .Prepare => {}
-        }
-    }
-    s.held.retain { h =>
-        let wait = s.hub.is_behind(match h { .Request(id) => id, .Command(id) => id })
-        if !wait { h.seen() }
+pub fn Server.work(mut s: Server, mut todo: Vec<harness.os.Do>) {
+    todo.append_move(std.mem.take(mut s.hub.io.todo))
+    s.held.retain { id =>
+        let wait = s.hub.is_behind(id)
+        if !wait { todo.push(.Seen(id)) }
         wait
-    }
-}
-
-priv fn Source.seen(s: Source) needs { harness.os.Http, harness.os.Programs } {
-    match s {
-        .Request(id) => harness.os.Http.seen(id),
-        .Command(id) => harness.os.Programs.seen(id),
     }
 }
 
@@ -47,12 +24,12 @@ pub fn Server.heard(mut s: Server, move event: harness.os.Event, now: u64) -> Op
     match move event {
         .Piece { id, bytes } => {
             s.hub.piece(id, bytes, now)
-            s.held.push(.Request(id))
+            s.held.push(id)
         }
         .Ended { id, error } => s.hub.ended(id, move error, now),
         .Printed { id, bytes } => {
             s.hub.output(id, bytes, now)
-            s.held.push(.Command(id))
+            s.held.push(id)
         }
         .Exited { id, code } => s.hub.finished(id, code, now),
         other => return .Some(move other),

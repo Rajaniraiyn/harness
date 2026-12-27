@@ -8,7 +8,7 @@ struct Desk {
     heard: harness.proto.Reader = harness.proto.Reader.new()
     tells: Vec<harness.proto.Tell> = []
     /// What the hub wants done and was not done yet.
-    todo: Vec<Do> = []
+    todo: Vec<harness.os.Do> = []
 }
 
 const HOME: str = "/work"
@@ -156,6 +156,11 @@ test "a session is saved as it goes, and comes back; its past can be gone back t
         // A copy goes its own way; what it began with is in the other file.
         e.ask(.Fork)
         assert e.shown().ends_with("(forked; /resume 2 gets back)")
+        // It can be gone back in before anything is said in it, and a copy of it is saved like any other.
+        e.ask(.Points)
+        assert e.tells[e.tells.len() - 1] is .Points(p) && p.len() == 2
+        assert e.hub.sessions[e.hub.sessions.len() - 1].kept.fork().state() is .Some(_)
+        let _ = e.shown()
         e.ask(.Say("four"))
         e.reply("4", [])
         e.ask(.Points)

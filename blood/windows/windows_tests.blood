@@ -1,17 +1,42 @@
 /// What only shows with real handles.
 namespace harness.windows
 
+/// The bundle a test here needs.
+pub bundle Real = { std.sys.Clock.Live, std.sys.SystemEnv, harness.winhttp.WinHttp, Kernel, std.os.Libc }
+
+/// The system without a loop: one thing asked, one event at a time.
+pub linear struct Bench { system: System, came: std.VecDeque<harness.os.Event> }
+
+/// (Without a console: that is of whoever runs the tests.)
+pub fn Bench.new() -> Bench needs { Real } fails { harness.os.Unreachable } {
+    let port = Port.new()
+    errdefer port.close()
+    let out: Vec<harness.os.Event> = []
+    let link = harness.ipc.Link.new(port, .Alone, mut out)?
+    let system = System { net: harness.net.Net.new(port), port: move port, programs: harness.shell.Programs.new(), link: move link }
+    Bench { system: move system, came: std.VecDeque.new() }
+}
+pub fn Bench.close(move b: Bench) needs { Real } {
+    let Bench { system, .. } = move b
+    system.close()
+}
+pub fn Bench.ask(mut b: Bench, move d: harness.os.Do) needs { Real } { for e in move b.system.turn([move d], 0) { b.came.push_back(move e) } }
+pub fn Bench.next(mut b: Bench, ns: u64) -> Option<harness.os.Event> needs { Real } {
+    if b.came.is_empty() { for e in move b.system.turn([], std.sys.Clock.now() + ns) { b.came.push_back(move e) } }
+    b.came.pop_front()
+}
+
 test "a command gets no handle but its own" {
-    provide { std.sys.Host, Kernel, harness.winhttp.WinHttp } {
-        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
-            let (pipe, end) = output(1_000_000)?
-            let _ = Kernel.inheritable(end.raw, 1, 1)
-            harness.os.Programs.start(1, "'on'; Start-Sleep 60", "C:\\", ["PATH=${std.sys.Env.var("PATH") ?? ""}", "SystemRoot=C:\\Windows"])
-            assert harness.os.Events.next(std.sys.Clock.now() + 30_000_000_000) is .Some(.Printed { .. })
-            end.close()
-            // Nobody else can write to it.
-            assert pipe.wait() is .Broken
-            pipe.close()
-        }
+    provide { Real } {
+        let b = Bench.new()?
+        defer b.close()
+        let (pipe, end) = output(1_000_000)?
+        let _ = Kernel.inheritable(end.raw, 1, 1)
+        b.ask(.Run { id: 1, command: "'on'; Start-Sleep 60", cwd: "C:\\", env: ["PATH=${std.sys.Env.var("PATH") ?? ""}", "SystemRoot=C:\\Windows"] })
+        assert b.next(30_000_000_000) is .Some(.Printed { .. })
+        end.close()
+        // Nobody else can write to it.
+        assert pipe.wait() is .Broken
+        pipe.close()
     }
 }

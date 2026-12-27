@@ -51,7 +51,7 @@ test "a question and its answer" {
         assert d.last(2) == "harness · anthropic/m-1|> message"
         d.keys("hi there")
         d.keys("\r")
-        assert d.asked() == [.Warm, .Say("hi there")]
+        assert d.asked() == [.Say("hi there")]
         assert d.last(3) == "> hi there|… waiting (Esc to cancel)|> message"
         d.tell([.Event(.Said { by: 1, text: "hi there" }), .Event(.Text("\nOne li")), .Event(.Text("ne.\nAnd mo"))])
         assert d.last(4) == "One line.|And mo|… answering (Esc to cancel)|> message"
@@ -97,7 +97,7 @@ test "Esc stops the turn, and what waits begins the next" {
         d.tell([.Event(.Said { by: 1, text: "one" }), .Event(.Text("some"))])
         d.keys("two\r")
         d.keys("\x1b")
-        assert d.asked() == [.Warm, .Say("one"), .Say("two"), .Cancel]
+        assert d.asked() == [.Say("one"), .Say("two"), .Cancel]
         // Still on its way when it was stopped.
         d.tell([.Event(.Text(" more")), .Event(.Cancelled(took(0))), .Event(.Said { by: 1, text: "two" })])
         assert !d.all().contains("more") && d.f.core.turn is .Running
@@ -109,7 +109,7 @@ test "a model is picked, and the cache asked about" {
     provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(120, 20)
         d.keys("/model\r")
-        assert d.asked() == [.Warm, .Discover]
+        assert d.asked() == [.Discover]
         assert d.last(2) == "Enter picks · Esc goes back|model: asking which there are… (or type one)"
         d.tell([.Offers { models: [harness.proto.Offer { id: "anthropic/m-1", name: "One" }, harness.proto.Offer { id: "openai/g-2", name: "Two" }], errors: [] }])
         assert d.last(2) == "       › anthropic/m-1  One|         openai/g-2  Two"
@@ -225,7 +225,7 @@ test "a message can be stopped right away, and one gone back to" {
     provide { std.sys.Fs.Empty, harness.os.Files.Std } {
         let d = desk(60, 12)
         d.keys("go\r\x1b[27u")
-        assert d.asked() == [.Warm, .Say("go"), .Cancel]
+        assert d.asked() == [.Say("go"), .Cancel]
         d.tell([.Event(.Said { by: 1, text: "go" }), .Event(.Cancelled(took(0)))])
         d.keys("/rewind\r")
         d.tell([.Points([harness.proto.Point { at: 0, text: "first" }, harness.proto.Point { at: 1, text: "second" }])])

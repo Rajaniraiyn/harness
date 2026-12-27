@@ -134,37 +134,14 @@ test "a certificate's flags say more than the error does" {
     assert failure(12175, 0x20) is .Expired && failure(12175, 0x08) is .Distrusted && failure(12175, 0x8000_0000) is .NoSecurity
 }
 
-priv fn end(move notes: std.sync.Sink<str>) { std.sync.Sink.release(move notes) }
-
-/// Writes down what is asked for, and passes it on to the layer below.
-layer harness.os.Http.Noted(move notes: std.sync.Sink<str>): harness.os.Http needs { harness.os.Http } {
-    defer end(move notes)
-
-    fn send(id: u64, move request: harness.llm.Request) {
-        let _ = notes.send("send $id ${request.url}")
-        harness.os.Http.send(id, move request)
+test "the loop gets what comes in the one place, and nothing of what it dropped" {
+    provide { harness.windows.Real } {
+        let b = harness.windows.Bench.new()?
+        defer b.close()
+        b.ask(.Fetch { id: 5, request: harness.llm.Request { url: "nonsense", headers: [], body: .None } })
+        assert b.next(0) is .Some(.Ended { id: 5, error: .Some(_) })
+        b.ask(.Drop(5))
+        b.ask(.Fetch { id: 6, request: harness.llm.Request { url: "ftp://x", headers: [], body: .None } })
+        assert b.next(5 * SECOND) is .Some(.Ended { id: 6, error: .Some(_) })
     }
-    fn drop(id: u64) {
-        let _ = notes.send("drop $id")
-        harness.os.Http.drop(id)
-    }
-    ..
-}
-
-test "the layer can be wrapped, and the loop gets its events in the one place" {
-    let notes = std.sync.Channel.unbounded<str>()
-    defer std.sync.Channel.release(move notes)
-    provide { std.sys.Host, harness.winhttp.WinHttp, harness.windows.Kernel } {
-        provide { harness.os.System.Windows(.Alone), harness.os.Windows } {
-            provide { harness.os.Http.Noted(notes.sink()) } {
-                harness.os.Http.send(5, harness.llm.Request { url: "nonsense", headers: [], body: .None })
-                harness.os.Http.drop(5)
-                harness.os.Http.send(6, harness.llm.Request { url: "ftp://x", headers: [], body: .None })
-                assert harness.os.Events.next(std.sys.Clock.now() + 5 * SECOND) is .Some(.Ended { id: 6, error: .Some(_) })
-            }
-        }
-    }
-    assert notes.recv()? == "send 5 nonsense"
-    assert notes.recv()? == "drop 5"
-    assert notes.recv()? == "send 6 ftp://x"
 }

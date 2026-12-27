@@ -10,10 +10,10 @@ fn a_which(mut t: std.Tape) -> Which { if t.pick(2) == 0 { .Running(number(mut t
 fn to(mut t: std.Tape) -> Change { if t.pick(2) == 0 { .Model(word(mut t)) } else { .Effort(word(mut t)) } }
 
 fn an_ask(mut t: std.Tape) -> Ask {
-    match t.pick(16) {
+    match t.pick(15) {
         0 => .Open(Open { version: number(mut t), cwd: word(mut t), env: words(mut t) }),
         1 => .Attach(a_which(mut t)), 2 => .Say(word(mut t)), 3 => .Unsay, 4 => .Cancel, 5 => .Clear, 6 => .Compact(word(mut t)),
-        7 => .Change { to: to(mut t), sure: t.pick(2) == 0 }, 8 => .Discover, 9 => .Sessions, 10 => .Usage, 11 => .Warm, 12 => .Fork, 13 => .Points, 14 => .Rewind(number(mut t)), _ => .Quit,
+        7 => .Change { to: to(mut t), sure: t.pick(2) == 0 }, 8 => .Discover, 9 => .Sessions, 10 => .Usage, 11 => .Fork, 12 => .Points, 13 => .Rewind(number(mut t)), _ => .Quit,
     }
 }
 

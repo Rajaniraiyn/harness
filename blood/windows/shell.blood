@@ -185,11 +185,10 @@ priv fn Programs.begin(mut ps: Programs, port: harness.windows.Port, id: u64, co
 }
 
 /// As the system takes them: a zero after each and one after all.
-priv fn variables(env: Vec<str>) -> Vec<u16> {
+priv fn variables(env: Vec<str>) -> Vec<u16> needs { harness.windows.Kernel } {
     let block: Vec<u16> = []
     for v in harness.command.variables(env, true) {
-        std.utf16.utf8_to_utf16_into(v, mut block)
-        block.push(0)
+        block.append_move(harness.windows.wide(v))
     }
     block.push(0)
     block

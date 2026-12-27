@@ -81,19 +81,12 @@ pub layer harness.os.Files.Windows: harness.os.Files needs { Kernel } {
 const MOST: u64 = 16 << 20
 
 /// The current folder.
-pub fn here() -> str needs { Kernel } {
-    let to = Vec.filled<u16>(32_768, 0)
-    let n = Kernel.current(32_768, mut to)
-    std.utf16.utf16_to_utf8_lossy(to.view_of()[..n.to_u64()])
-}
+pub fn here() -> str needs { Kernel } { filled({ mut to, n => Kernel.current(n, mut to) }) ?? "" }
 
 /// A name as Windows takes it, however long it is.
 priv fn whole(path: str) -> Vec<u16> needs { Kernel } {
     if path.len() < 240 { return wide(path) }
-    let to = Vec.filled<u16>(32_768, 0)
-    let n = Kernel.whole(wide(path), 32_768, mut to, 0).to_u64()
-    if n == 0 || n >= 32_768 { return wide(path) }
-    let full = std.utf16.utf16_to_utf8_lossy(to.view_of()[..n])
+    let full = filled({ mut to, n => Kernel.whole(wide(path), n, mut to, 0) }) ?? return wide(path)
     wide(if full.starts_with("\\\\?\\") { full } else if full.starts_with("\\\\") { "\\\\?\\UNC${full[1..]}" } else { "\\\\?\\$full" })
 }
 
@@ -131,10 +124,9 @@ priv fn write_all(h: u64, bytes: [u8]) -> bool needs { Kernel } {
 /// Where a link ends.
 priv fn real(path: str) -> str needs { Kernel } {
     let h = open(path, 0x80, 3, 0x0200_0000) ?? return path.clone()
-    let to = Vec.filled<u16>(32_768, 0)
-    let n = Kernel.final_name(h, mut to, 32_768, 0).to_u64()
+    let name = filled({ mut to, n => Kernel.final_name(h, mut to, n, 0) })
     let _ = Kernel.close(h)
-    if n == 0 || n >= 32_768 { path.clone() } else { std.utf16.utf16_to_utf8_lossy(to.view_of()[..n]) }
+    name ?? path.clone()
 }
 
 /// The folder it is in.
@@ -156,15 +148,15 @@ priv fn folders(dir: str) needs { Kernel } fails { harness.os.Trouble } {
     if Kernel.folder(whole(dir), 0) == 0 && Kernel.last_error() != 183 { fail trouble(Kernel.last_error()) }
 }
 
-priv fn name_of(found: [u32]) -> str {
+priv fn name_of(found: [u32]) -> str needs { Kernel } {
     let name: Vec<u16> = []
     for x in found[11..] {
         for c in [(x & 0xFFFF).to_u16(), (x >> 16).to_u16()] {
-            if c == 0 { return std.utf16.utf16_to_utf8_lossy(name) }
+            if c == 0 { return text(name) }
             name.push(c)
         }
     }
-    std.utf16.utf16_to_utf8_lossy(name)
+    text(name)
 }
 
 /// Windows counts tenths of microseconds since 1601.

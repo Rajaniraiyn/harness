@@ -10,11 +10,9 @@ const NAME: str = "agent-hub.exe"
 
 /// The hub of this user that speaks `version`.
 pub fn place(version: u64, argument: str, dir: str) -> harness.os.Place needs { harness.windows.Kernel } {
-    let program = harness.windows.this_program()
-    program.truncate(program.len() - 1)
     harness.os.Place {
         name: "\\\\.\\pipe\\harness-$version-${harness.windows.user().name}",
-        program: std.utf16.utf16_to_utf8_lossy(program), argument: argument.clone(), dir: dir.clone(),
+        program: harness.windows.this_program(), argument: argument.clone(), dir: dir.clone(),
     }
 }
 
@@ -207,7 +205,7 @@ priv fn make(place: harness.os.Place, name: [u16], user: harness.windows.User) -
     let program = if harness.windows.link(harness.windows.wide(second), harness.windows.wide(place.program)) { move second } else { place.program.clone() }
     // The top of the disk: no directory is kept from being removed.
     let line = harness.windows.wide("\"$program\" ${place.argument}")
-    harness.windows.start_alone(harness.windows.wide(program), line, harness.windows.wide(program[..3]), door) catch {
+    harness.windows.start_alone(harness.windows.wide(program), line, harness.windows.wide(program[..3].clone()), door) catch {
         harness.windows.Refused { code } => fail .Refused(code)
     }
     true

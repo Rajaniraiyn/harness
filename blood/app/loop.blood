@@ -1,5 +1,6 @@
-/// The one loop, for a terminal, for a pipe, and for a hub: wait for an event, hand it to whom it
-/// is for, do what they ask, show what came of it. It names services only; `main` picks the layers.
+/// The one loop, for a terminal, for a pipe, and for a hub: take a turn with the system, which does
+/// what there is to do and waits; hand what came to whom it is for; gather what they want done.
+/// `turn` is the system: `main` has it, a test plays it.
 namespace harness.loop
 
 const SECOND: u64 = 1_000_000_000
@@ -7,8 +8,6 @@ const SECOND: u64 = 1_000_000_000
 const GOODBYE: u64 = 2 * SECOND
 /// Bytes sent at once.
 const PIECE: u64 = 65_536
-
-pub bundle Hands = { harness.os.Events, harness.os.Http, harness.os.Socket, harness.os.Programs }
 
 // ── the way to a hub ────────────────────────────────────────────────────────
 
@@ -24,6 +23,8 @@ pub struct Way {
     asks: std.bytes.Bytes = std.bytes.Bytes.new()
     tells: std.bytes.Bytes = std.bytes.Bytes.new()
     broken: bool = false
+    /// For the system.
+    todo: Vec<harness.os.Do> = []
 }
 
 pub fn Way.new(far: Option<u64>, move machine: harness.os.Machine, now: u64) -> Way needs { harness.hub.Disk } {
@@ -33,11 +34,11 @@ pub fn Way.new(far: Option<u64>, move machine: harness.os.Machine, now: u64) -> 
 }
 
 /// Moves what there is.
-priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.hub.Disk } {
+priv fn Way.work(mut w: Way, now: u64) needs { harness.hub.Disk } {
     if w.far is .Some(conn) {
         if !w.sending && !w.asks.is_empty() {
             w.sending = true
-            harness.os.Link.send(conn, std.mem.take(mut w.asks))
+            w.todo.push(.Send { conn, bytes: std.mem.take(mut w.asks) })
         }
         return
     }
@@ -45,7 +46,7 @@ priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.h
         w.own.hub.receive(w.conn, w.asks, now)
         w.asks.clear()
     }
-    w.own.work()
+    w.own.work(mut w.todo)
     for c in mut w.own.hub.io.conns {
         if w.tells.is_empty() { std.mem.swap(mut w.tells, mut c.out) }
         if c.closing { w.broken = true }
@@ -53,12 +54,12 @@ priv fn Way.work(mut w: Way, now: u64) needs { Hands, harness.os.Link, harness.h
 }
 
 /// An event, if it is of the hub; else it is given back.
-priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> needs { harness.os.Link, harness.hub.Disk } {
+priv fn Way.heard(mut w: Way, move event: harness.os.Event, now: u64) -> Option<harness.os.Event> needs { harness.hub.Disk } {
     if w.far is .None { return w.own.heard(move event, now) }
     match move event {
         .Said { conn, bytes } => {
             if w.tells.is_empty() { w.tells = move bytes } else { w.tells.push_bytes(bytes) }
-            harness.os.Link.seen(conn)
+            w.todo.push(.Heard(conn))
         }
         .Sent { .. } => w.sending = false,
         .Gone { .. } => w.broken = true,
@@ -74,25 +75,25 @@ priv fn Way.deadline(w: Way) -> u64 { if w.far is .None { w.own.hub.deadline() }
 /// Everything asked for is on its way.
 priv fn Way.is_said(w: Way) -> bool { w.asks.is_empty() && !w.sending }
 
-/// Ends the session, or leaves it to the hub.
-priv fn Way.leave(mut w: Way, stop: bool) needs { Hands, harness.os.Link, harness.hub.Disk } {
+/// Ends the session, or leaves it to the hub. `false`: nobody saw the last of it.
+priv fn Way.leave(mut w: Way, stop: bool, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> bool needs { harness.hub.Disk } {
+    let is_seen = true
     if stop { harness.proto.send([.Quit], mut w.asks) }
     let end = std.sys.Clock.now() + GOODBYE
     loop {
         w.work(std.sys.Clock.now())
         w.tells.clear()
         // (The hub closes the connection of a session that quit.)
-        if w.broken || w.far is .None || (!stop && w.is_said()) { return }
-        let .Some(e) = harness.os.Events.next(end) else { return }
-        let _ = w.heard(move e, std.sys.Clock.now())
+        let is_over = w.broken || w.far is .None || (!stop && w.is_said()) || std.sys.Clock.now() >= end
+        for e in move turn(std.mem.take(mut w.todo), if is_over { 0 } else { end }) { if w.heard(move e, std.sys.Clock.now()) is .Some(.Unwanted) { is_seen = false } }
+        if is_over { return is_seen }
     }
 }
 
 // ── a terminal ──────────────────────────────────────────────────────────────
 
 /// `keep`: called with what was typed so far, for the next time.
-pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }) -> u8
-    needs { Hands, harness.os.Link, harness.os.Console, harness.hub.Disk } {
+pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, first: str, keep: |str| -> () from { keep }, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let started = false
     loop {
@@ -116,50 +117,41 @@ pub fn talk(mut way: Way, mut f: harness.front.Front, open: harness.proto.Open, 
         if way.broken || f.quit is .Some(_) { break }
         if started {
             f.paint()
-            if !show(mut f) { f.closed() }
-            if f.suspend {
-                harness.os.Console.suspend()
-                f.resumed()
-                f.bytes([], std.sys.Clock.now())
-                continue
-            }
+            way.show(mut f)
+            if f.suspend { way.todo.push(.Suspend) }
         }
 
-        let event = harness.os.Events.next(std.num.min(f.deadline(), way.deadline()))
+        let events = turn(std.mem.take(mut way.todo), std.num.min(f.deadline(), way.deadline()))
         let now = std.sys.Clock.now()
         way.tick(now)
         if now >= f.deadline() { f.bytes([], now) }
-        while move event is .Some(e) {
+        for e in move events {
             if way.heard(move e, now) is .Some(mine) {
                 match mine {
                     .Typed { bytes } => f.bytes(bytes, now),
                     .Resized { cols, rows } => f.resize(harness.paint.Size { cols, rows }),
-                    .Resumed => f.resumed(),
+                    .Resumed => {
+                        f.resumed()
+                        f.bytes([], now)
+                    }
                     .Closed | .Unwanted => f.closed(),
                     _ => {}
                 }
             }
-            event = harness.os.Events.next(0)
         }
     }
     let stop = !(f.quit is .Some(.Background))
     f.end()
-    let _ = show(mut f)
-    way.leave(stop)
+    way.show(mut f)
+    let _ = way.leave(stop, turn)
     if way.broken && !stop { 1 } else { 0 }
 }
 
-priv fn show(mut f: harness.front.Front) -> bool needs { harness.os.Console } {
-    if f.out.is_empty() { return true }
-    let there = harness.os.Console.write(f.out)
-    f.out.clear()
-    there
-}
+priv fn Way.show(mut w: Way, mut f: harness.front.Front) { if !f.out.is_empty() { w.todo.push(.Show(std.mem.take(mut f.out))) } }
 
 // ── a pipe ──────────────────────────────────────────────────────────────────
 
-pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
-    needs { Hands, harness.os.Link, harness.os.Console, harness.hub.Disk } {
+pub fn answer(mut way: Way, open: harness.proto.Open, first: str, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) -> u8 needs { harness.hub.Disk } {
     harness.proto.send([.Open(open.clone())], mut way.asks)
     let p = harness.piped.Piped.new()
     p.start(first)
@@ -171,18 +163,12 @@ pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
             if !p.receive(way.tells) { way.broken = true }
             way.tells.clear()
         }
-        if !p.out.is_empty() {
-            if !harness.os.Console.write(p.out) {
-                p.failed = true
-                p.over = true
-            }
-            p.out.clear()
-        }
+        if !p.out.is_empty() { way.todo.push(.Show(std.mem.take(mut p.out))) }
         if p.over || way.broken { break }
-        let event = harness.os.Events.next(way.deadline())
+        let events = turn(std.mem.take(mut way.todo), way.deadline())
         let now = std.sys.Clock.now()
         way.tick(now)
-        while move event is .Some(e) {
+        for e in move events {
             if way.heard(move e, now) is .Some(mine) {
                 match mine {
                     .Typed { bytes } => p.bytes(bytes),
@@ -194,12 +180,10 @@ pub fn answer(mut way: Way, open: harness.proto.Open, first: str) -> u8
                     _ => {}
                 }
             }
-            event = harness.os.Events.next(0)
         }
     }
-    let status: u8 = if p.failed || way.broken { 1 } else { 0 }
-    way.leave(true)
-    status
+    let is_well = !p.failed && !way.broken
+    if way.leave(true, turn) && is_well { 0 } else { 1 }
 }
 
 // ── the hub ─────────────────────────────────────────────────────────────────
@@ -209,39 +193,39 @@ struct Seat { conn: u64, id: u64, sending: bool = false }
 
 /// Until nobody has needed it for a while. (Who comes from then on finds the way closed, and starts
 /// another.)
-pub fn serve(mut s: harness.server.Server)
-    needs { Hands, harness.os.Link, harness.hub.Disk } {
+pub fn serve(mut s: harness.server.Server, turn: (move Vec<harness.os.Do>, u64) -> Vec<harness.os.Event> from { turn }) needs { harness.hub.Disk } {
     let seats: Vec<Seat> = []
+    let todo: Vec<harness.os.Do> = []
     loop {
         let now = std.sys.Clock.now()
-        s.work()
+        s.work(mut todo)
         let over: Vec<u64> = []
         for c in mut s.hub.io.conns {
             let .Some(i) = seats.find_index { x => x.id == c.id } else { continue }
             if seats[i].sending { continue }
             if !c.out.is_empty() {
                 seats[i].sending = true
-                harness.os.Link.send(seats[i].conn, cut(mut c.out))
+                todo.push(.Send { conn: seats[i].conn, bytes: cut(mut c.out) })
             } else if c.closing {
                 over.push(seats[i].conn)
             }
         }
         for conn in over {
-            harness.os.Link.close(conn)
+            todo.push(.Close(conn))
             gone(mut s, mut seats, conn, now)
         }
-        if s.hub.is_over(now) { return }
-
-        let event = harness.os.Events.next(s.hub.deadline())
+        let is_over = s.hub.is_over(now)
+        let events = turn(std.mem.take(mut todo), if is_over { 0 } else { s.hub.deadline() })
+        if is_over { return }
         let later = std.sys.Clock.now()
         if later >= s.hub.deadline() { s.hub.tick(later) }
-        while move event is .Some(e) {
+        for e in move events {
             if s.heard(move e, later) is .Some(mine) {
                 match mine {
                     .Joined { conn } => seats.push(Seat { conn, id: s.hub.connect(later) }),
                     .Said { conn, bytes } => {
                         if seats.find_index({ x => x.conn == conn }) is .Some(i) { s.hub.receive(seats[i].id, bytes, later) }
-                        harness.os.Link.seen(conn)
+                        todo.push(.Heard(conn))
                     }
                     .Sent { conn } => for x in mut seats { if x.conn == conn { x.sending = false } },
                     .Gone { conn } => gone(mut s, mut seats, conn, later),
@@ -249,7 +233,6 @@ pub fn serve(mut s: harness.server.Server)
                     _ => {}
                 }
             }
-            event = harness.os.Events.next(0)
         }
     }
 }

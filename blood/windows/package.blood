@@ -20,7 +20,7 @@ Package {
             "DeleteFileW", "FindClose", "FindFirstFileW", "FindNextFileW", "FlushConsoleInputBuffer", "FlushFileBuffers", "GetConsoleCP", "GetConsoleMode", "GetConsoleOutputCP"
             "GetConsoleScreenBufferInfo", "GetCurrentDirectoryW", "GetCurrentProcessId", "GetExitCodeProcess"
             "GetFileInformationByHandle", "GetFileInformationByHandleEx", "GetFileSizeEx", "GetFinalPathNameByHandleW", "GetFullPathNameW", "GetKernelObjectSecurity", "GetLastError", "GetModuleFileNameW"
-            "MoveFileExW", "GetQueuedCompletionStatus", "GetStdHandle", "GetTokenInformation"
+            "MoveFileExW", "MultiByteToWideChar", "WideCharToMultiByte", "GetQueuedCompletionStatus", "GetStdHandle", "GetTokenInformation"
             "InitializeProcThreadAttributeList", "LocalAlloc", "LocalFree", "OpenProcess", "OpenProcessToken"
             "PeekNamedPipe", "PostQueuedCompletionStatus", "QueueUserWorkItem", "ReadConsoleInputW"
             "ReadConsoleW", "ReadFile", "RegisterWaitForSingleObject", "ReplaceFileW", "RtlMoveMemory", "SearchPathW"

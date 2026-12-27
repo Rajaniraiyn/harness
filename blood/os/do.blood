@@ -1,0 +1,33 @@
+/// What the loop asks of a system: to do this and then to wait. All of it are values, so a test, a
+/// log or another system is one function: `(move Vec<Do>, u64) -> Vec<Event>`, which does what there
+/// is to be done, waits until the clock says so much at most, and tells what came.
+namespace harness.os
+
+/// Nothing of it waits; what comes of it is an `Event`.
+pub enum Do {
+    /// Start a request: `Piece`s, then one `Ended`.
+    Fetch { id: u64, request: harness.llm.Request }
+    /// The same over a connection that stays: each message is a `Piece`, and `Ended` is its end.
+    Open { id: u64, request: harness.llm.Request }
+    /// Say this over it.
+    Say { id: u64, text: std.bytes.Bytes }
+    /// Nobody waits for the request any more: no event of it follows.
+    Drop(u64)
+    /// Start a command: `Printed`s, then one `Exited`.
+    Run { id: u64, command: str, cwd: str, env: Vec<str> }
+    /// It ends, with all it started; `Exited` still follows.
+    Kill(u64)
+    /// A piece of this request, or of this command, was dealt with: the next may come.
+    Seen(u64)
+    /// To the other side: the next after `Sent`. So a side that does not read is seen to be behind,
+    /// and what it has yet to get is held once, by the hub.
+    Send { conn: u64, bytes: std.bytes.Bytes }
+    Close(u64)
+    /// What that side `Said` was dealt with.
+    Heard(u64)
+    /// On the terminal, or the pipe in its place. (`Unwanted`: nobody is there to see it.)
+    Show(str)
+    /// Stop the program until the shell lets it go on: then `Resumed`. (Where `Machine.jobs` says
+    /// that it can.)
+    Suspend
+}

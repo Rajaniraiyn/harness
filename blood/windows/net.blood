@@ -236,7 +236,7 @@ priv fn Net.ask(mut n: Net, i: u64) needs { Calls } {
     n.went(i, ok)
 }
 
-priv fn Transfer.send(t: Transfer, context: u64) -> bool needs { harness.winhttp.WinHttp } {
+priv fn Transfer.send(t: Transfer, context: u64) -> bool needs { Calls } {
     let .Some(h) = t.handle else { return true }
     let headers = harness.windows.wide(harness.http.lines(t.request, t.packed is .Some(_)))
     let count = (headers.len() - 1).to_u32()
@@ -356,7 +356,7 @@ priv fn Transfer.flush(mut t: Transfer) -> u32 needs { harness.winhttp.WinHttp }
 }
 
 /// Its place in `hosts`.
-priv fn Net.host(mut n: Net, url: harness.http.Url) -> Option<u64> needs { harness.winhttp.WinHttp } {
+priv fn Net.host(mut n: Net, url: harness.http.Url) -> Option<u64> needs { Calls } {
     let name = "${url.host}:${url.port}"
     for i in 0..n.hosts.len() { if n.hosts[i].name == name { return .Some(i) } }
     let .Some(session) = n.session else { return .None }

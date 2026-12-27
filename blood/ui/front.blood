@@ -31,7 +31,6 @@ pub struct Core {
     pub unheard: Vec<str> = []
     /// The first of them is on the screen already.
     priv shown: bool = false
-    priv warm: bool = false
     /// For the answer to a command.
     pub waiting: bool = false
 }
@@ -258,10 +257,6 @@ priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.os.Files
         .Line => (running && a is .Interrupt | .Dismiss && f.core.cancel()) || (a is .Up && f.unsay())
     }
     if is_done { return }
-    if a is .Insert(_) | .Paste(_) && !f.core.warm {
-        f.core.warm = true
-        f.core.asks.push(.Warm)
-    }
     if a is .Up | .Down | .Complete | .CompletePrev | .Accept | .Dismiss | .HistoryPrev | .HistoryNext { f.suggest() }
     let pick = if f.editor.menu.is_open() { f.editor.menu.items[f.editor.menu.sel].insert.clone() } else { "" }
     let page = harness.paint.page(f.rows.size)

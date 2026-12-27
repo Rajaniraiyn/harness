@@ -1,9 +1,9 @@
 /// All of Linux and macOS that the loop needs, in one place: what it waits for, and the parts that
-/// this is for. `main` provides `System.Unix(..)`, and `Unix` above it.
+/// this is for.
 namespace harness.unix
 
-pub linear struct Parts {
-    /// What came and was not asked for yet.
+pub linear struct System {
+    /// What came and was not told yet.
     out: Vec<harness.os.Event> = []
     /// What it waits for. (Kept for its memory.)
     all: Vec<Wait> = []
@@ -11,90 +11,94 @@ pub linear struct Parts {
     programs: harness.unix.shell.Programs
     link: harness.unix.ipc.Link
     net: harness.unix.net.Net
-    /// While there is a `Console.Unix`.
+    /// Not for a hub: it has neither a terminal nor a pipe in its place.
     console: Option<harness.unix.console.Console> = .None
 }
 
 pub bundle Needs = { Calls, std.sys.Clock, std.sys.Env }
 
-pub layer harness.os.System.Unix(side: harness.os.Side): harness.os.System needs { Needs } fails { harness.os.Unreachable } {
-    let box: u64 = open(side)?
-    defer close(box)
-
-    fn at() -> u64 { box }
-}
-
-priv fn open(side: harness.os.Side) -> u64 needs { Needs } fails { harness.os.Unreachable } {
+pub fn System.open(side: harness.os.Side) -> System needs { Needs } fails { harness.os.Unreachable } {
     let link = harness.unix.ipc.Link.new(side)?
     errdefer link.close()
     // (From here on Ctrl+C is told to the loop.)
     let signals = Signals.new() catch { Refused { code } => fail .Refused(code.to_u32()) }
-    match move std.hot.try_box_new<Parts>(Parts { signals: move signals, programs: harness.unix.shell.Programs.new(), link: move link, net: harness.unix.net.Net.new() }) {
-        .Ok(at) => at
-        // (There is one box.)
-        .Err(p) => {
-            p.close()
-            0
-        }
-    }
+    let console: Option<harness.unix.console.Console> = if side is .Hub(_) { .None } else { .Some(harness.unix.console.Console.new()) }
+    System { signals: move signals, programs: harness.unix.shell.Programs.new(), link: move link, net: harness.unix.net.Net.new(), console }
 }
 
-priv fn close(at: u64) needs { Needs } { std.hot.box_into_inner<Parts>(at).close() }
-
-priv fn Parts.close(move p: Parts) needs { Needs } {
-    let Parts { signals, programs, link, net, .. } = move p
+pub fn System.close(move s: System) needs { Needs } {
+    let System { signals, programs, link, net, console, .. } = move s
+    if console is .Some(c) { c.close() }
     programs.close()
     net.close()
     link.close()
     signals.close()
 }
 
-priv fn with<R>(f: |mut Parts| -> R from { f }) -> R needs { harness.os.System } { std.hot.with_box_mut<Parts, R>(harness.os.System.at(), f) }
+pub fn System.size(s: System) -> (u64, u64) { if s.console is .Some(c) { c.size() } else { (0, 0) } }
 
-pub bundle harness.os.Unix = { harness.os.Events.Unix, harness.os.Http.Unix, harness.os.Programs.Unix, harness.os.Link.Unix }
-
-pub layer harness.os.Events.Unix: harness.os.Events needs { harness.os.System, Needs } {
-    fn next(until: u64) -> Option<harness.os.Event> { with { mut p => p.next(until) } }
+priv fn System.work(mut s: System, move d: harness.os.Do) needs { Needs } {
+    match move d {
+        .Fetch { id, request } => s.net.send(id, move request)
+        .Open { id, request } => s.net.open(id, move request)
+        .Say { id, text } => s.net.say(id, text)
+        .Drop(id) => s.net.drop(id)
+        .Run { id, command, cwd, env } => s.programs.start(id, command, cwd, env, mut s.out)
+        .Kill(id) => s.programs.kill(id)
+        .Seen(id) => {
+            s.net.seen(id)
+            s.programs.seen(id, mut s.out)
+        }
+        .Send { conn, bytes } => s.link.send(conn, move bytes, mut s.out)
+        .Close(conn) => s.link.end(conn)
+        .Heard(conn) => s.link.seen(conn)
+        .Show(text) => if s.console is .Some(c) && !c.write(text) { s.out.push(.Unwanted) }
+        .Suspend => {
+            if s.console is .Some(c) { c.suspend() }
+            s.out.push(.Resumed)
+        }
+    }
 }
 
-priv fn Parts.next(mut p: Parts, until: u64) -> Option<harness.os.Event> needs { Needs } {
+/// Does all that, and waits until something has come: all of that. Nothing: it is that late.
+pub fn System.turn(mut s: System, move todo: Vec<harness.os.Do>, until: u64) -> Vec<harness.os.Event> needs { Needs } {
+    for d in move todo { s.work(move d) }
     loop {
-        if !p.out.is_empty() { return p.out.try_remove(0) }
-        p.all.clear()
-        p.all.push(p.signals.wait())
-        p.all.push(if p.console is .Some(c) { c.wait() } else { Wait {} })
-        p.programs.waits(mut p.all)
-        let programs = p.all.len()
-        p.link.waits(mut p.all)
-        let links = p.all.len()
-        let first = std.num.min(until, std.num.min(p.programs.deadline(), p.net.deadline()))
-        p.net.wait(mut p.all, patience(first))
+        s.all.clear()
+        s.all.push(s.signals.wait())
+        s.all.push(if s.console is .Some(c) { c.wait() } else { Wait {} })
+        s.programs.waits(mut s.all)
+        let programs = s.all.len()
+        s.link.waits(mut s.all)
+        let links = s.all.len()
+        let first = if s.out.is_empty() { std.num.min(until, std.num.min(s.programs.deadline(), s.net.deadline())) } else { 0 }
+        s.net.wait(mut s.all, patience(first))
         // From the last part on: what one of them does changes the number of its own only.
-        p.link.took(p.all[programs..links], mut p.out)
-        p.programs.took(p.all[2..programs], mut p.out)
-        if p.all[1].ready != 0 && p.console is .Some(c) {
+        s.link.took(s.all[programs..links], mut s.out)
+        s.programs.took(s.all[2..programs], mut s.out)
+        if s.all[1].ready != 0 && s.console is .Some(c) {
             let mine = c
-            mine.took(mut p.out)
-            p.console = .Some(mine)
+            mine.took(mut s.out)
+            s.console = .Some(mine)
         }
-        if p.all[0].ready != 0 { p.told() }
-        p.net.work(mut p.out)
+        if s.all[0].ready != 0 { s.told() }
+        s.net.work(mut s.out)
         let now = std.sys.Clock.now()
-        p.programs.late(now, mut p.out)
-        if now >= until && p.out.is_empty() { return .None }
+        s.programs.late(now, mut s.out)
+        if now >= until || !s.out.is_empty() { return std.mem.take(mut s.out) }
     }
 }
 
 /// Does what the signals are for.
-priv fn Parts.told(mut p: Parts) needs { Needs } {
-    let all = p.signals.take()
-    p.programs.ended(mut p.out)
-    if p.console is .Some(c) {
+priv fn System.told(mut s: System) needs { Needs } {
+    let all = s.signals.take()
+    s.programs.ended(mut s.out)
+    if s.console is .Some(c) {
         let mine = c
-        mine.changed(mut p.out)
-        p.console = .Some(mine)
+        mine.changed(mut s.out)
+        s.console = .Some(mine)
     }
-    if p.signals.ends_by is .Some(_) && !all.is_empty() { p.out.push(.Unwanted) }
+    if s.signals.ends_by is .Some(_) && !all.is_empty() { s.out.push(.Unwanted) }
 }
 
 /// In milliseconds, and not too short. -1: for ever.
@@ -102,55 +106,4 @@ priv fn patience(until: u64) -> i32 needs { std.sys.Clock } {
     if until == harness.os.NEVER { return -1 }
     let ms = (until.saturating_sub(std.sys.Clock.now()) + 999_999) / 1_000_000
     std.num.min(ms, 0x7FFF_FFFF).to_i32()
-}
-
-pub layer harness.os.Http.Unix: harness.os.Http, harness.os.Socket needs { harness.os.System, Needs } {
-    // (A closure may not give away what it was given.)
-    fn send(id: u64, move request: harness.llm.Request) {
-        let p = std.hot.box_take<Parts>(harness.os.System.at())
-        p.net.send(id, move request)
-        std.hot.box_put<Parts>(harness.os.System.at(), move p)
-    }
-    fn drop(id: u64) { with { mut p => p.net.drop(id) } }
-    fn seen(id: u64) { with { mut p => p.net.seen(id) } }
-    fn open(id: u64, move request: harness.llm.Request) {
-        let p = std.hot.box_take<Parts>(harness.os.System.at())
-        p.net.open(id, move request)
-        std.hot.box_put<Parts>(harness.os.System.at(), move p)
-    }
-    fn say(id: u64, text: [u8]) { with { mut p => p.net.say(id, text) } }
-}
-
-pub layer harness.os.Programs.Unix: harness.os.Programs needs { harness.os.System, Needs } {
-    fn start(id: u64, command: str, cwd: str, env: Vec<str>) { with { mut p => p.programs.start(id, command, cwd, env, mut p.out) } }
-    fn kill(id: u64) { with { mut p => p.programs.kill(id) } }
-    fn seen(id: u64) { with { mut p => p.programs.seen(id, mut p.out) } }
-}
-
-pub layer harness.os.Link.Unix: harness.os.Link needs { harness.os.System, Needs } {
-    fn send(conn: u64, move bytes: std.bytes.Bytes) {
-        let p = std.hot.box_take<Parts>(harness.os.System.at())
-        p.link.send(conn, move bytes, mut p.out)
-        std.hot.box_put<Parts>(harness.os.System.at(), move p)
-    }
-    fn close(conn: u64) { with { mut p => p.link.end(conn) } }
-    fn seen(conn: u64) { with { mut p => p.link.seen(conn) } }
-}
-
-/// Takes the terminal, or the pipe in its place, and gives it back. Not for a hub: it has neither.
-pub layer harness.os.Console.Unix(side: harness.os.Side): harness.os.Console needs { harness.os.System, Needs } {
-    let _taken: () = take_console(side)
-    defer give_console_back()
-
-    fn size() -> (u64, u64) { with { mut p => if p.console is .Some(c) { c.size() } else { (0, 0) } } }
-    fn write(bytes: [u8]) -> bool { with { mut p => if p.console is .Some(c) { c.write(bytes) } else { false } } }
-    fn suspend() { with { mut p => if p.console is .Some(c) { c.suspend() } } }
-}
-
-priv fn take_console(side: harness.os.Side) needs { harness.os.System, Needs } {
-    if !(side is .Hub(_)) { with { mut p => p.console = .Some(harness.unix.console.Console.new()) } }
-}
-
-priv fn give_console_back() needs { harness.os.System, Needs } {
-    with { mut p => if std.mem.take(mut p.console) is .Some(c) { c.close() } }
 }

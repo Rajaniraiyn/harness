@@ -2,9 +2,6 @@
 /// layers. No other file knows.
 namespace harness
 
-/// How this program is told to be the hub.
-const HUB: str = "--hub"
-
 pub fn main() -> u8 {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
         let words: Vec<str> = []
@@ -13,12 +10,14 @@ pub fn main() -> u8 {
         if std.os.target() is .Windows {
             provide { harness.winhttp.WinHttp, harness.windows.Kernel, std.os.Libc } {
                 let machine = harness.windows.machine()
-                let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.ipc.place(harness.proto.VERSION, HUB, dir)) } else { .None }
+                let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.ipc.place(harness.proto.VERSION, harness.config.HUB, dir)) } else { .None }
                 let job = harness.run.job(words, machine, is_terminal)
                 if job.said() is .Some(status) { return status }
                 for side in job.sides(place) {
                     let ran: Result<u8, harness.os.Unreachable> = try {
-                        provide { harness.os.System.Windows(side), harness.os.Windows, harness.os.Console.Windows(side) } { job.run(side, machine.clone()) }
+                        let system = harness.windows.System.open(side)?
+                        defer system.close()
+                        provide { harness.os.Files.Windows } { job.run(side, machine.clone(), system.size(), { move todo, until => system.turn(move todo, until) }) }
                     }
                     if ran is .Ok(status) { return status }
                 }
@@ -28,12 +27,14 @@ pub fn main() -> u8 {
             provide { std.Unsafe } {
                 provide { harness.unix.C, harness.unix.Tell, harness.unix.curl.Curl, harness.unix.curl.Memory, std.os.Libc, std.sys.ProcSys } {
                     let machine = harness.unix.machine()
-                    let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.unix.ipc.place(harness.proto.VERSION, HUB, dir)) } else { .None }
+                    let place: Option<harness.os.Place> = if machine.state is .Some(dir) { .Some(harness.unix.ipc.place(harness.proto.VERSION, harness.config.HUB, dir)) } else { .None }
                     let job = harness.run.job(words, machine, is_terminal)
                     if job.said() is .Some(status) { return status }
                     for side in job.sides(place) {
                         let ran: Result<u8, harness.os.Unreachable> = try {
-                            provide { harness.os.System.Unix(side), harness.os.Files.Unix(machine.state.clone()), harness.os.Unix, harness.os.Console.Unix(side) } { job.run(side, machine.clone()) }
+                            let system = harness.unix.System.open(side)?
+                            defer system.close()
+                            provide { harness.os.Files.Unix(machine.state.clone()) } { job.run(side, machine.clone(), system.size(), { move todo, until => system.turn(move todo, until) }) }
                         }
                         if ran is .Ok(status) { return status }
                     }

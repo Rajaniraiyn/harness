@@ -63,7 +63,7 @@ priv fn file(dir: str, name: str) -> str { "$dir/$name.jsonl" }
 pub fn Log.fork(l: Log) -> Log {
     let from = if l.head == 0 { l.from.clone() } else { Option<From>.Some(From { session: l.name.clone(), entry: l.head }) }
     // (Messages of another file are entry 0 here: what this one goes on from.)
-    Log { dir: if l.name.is_empty() { "" } else { l.dir.clone() }, cwd: l.cwd.clone(), entries: [0 for _ in l.entries], summary: l.summary, from }
+    Log { dir: l.dir.clone(), cwd: l.cwd.clone(), entries: [0 for _ in l.entries], summary: l.summary, from }
 }
 
 // ── writing ─────────────────────────────────────────────────────────────────
@@ -530,9 +530,10 @@ priv fn events(old: Vec<Old>) -> Vec<harness.proto.Event> {
 /// The messages a user began a turn with, the last ones, oldest first; each with the place before it.
 pub fn Log.points(l: Log) -> Vec<(Place, str)> needs { Disk } {
     let out: Vec<(Place, str)> = []
-    if l.name.is_empty() { return out }
+    // (Nothing said yet: where it goes on from.)
+    let end = if !l.name.is_empty() { Place { file: l.name.clone(), entry: l.head } } else if l.from is .Some(f) { Place { file: f.session.clone(), entry: f.entry } } else { return out }
     let said = ""
-    let _ = try walk(l.dir, Place { file: l.name.clone(), entry: l.head }, { line, at =>
+    let _ = try walk(l.dir, end, { line, at =>
         if line.kind == "message" {
             let m: Said = harness.json.read(line.message.text) ?? return false
             if m.role == "user" { said = harness.text.join([p.text.clone() for p in m.content], "\n") }

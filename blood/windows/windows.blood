@@ -4,6 +4,8 @@ namespace harness.windows
 
 pub shareable extern service Kernel {
     fn last_error() -> u32 = "GetLastError";
+    fn widen(page: u32, flags: u32, @ptr from: [u8], len: i32, @ptr mut to: [u16], size: i32) -> i32 = "MultiByteToWideChar";
+    fn narrow(page: u32, flags: u32, @ptr from: [u16], len: i32, @ptr mut to: [u8], size: i32, other: u64, used: u64) -> i32 = "WideCharToMultiByte";
     fn close(h: u64) -> i32 = "CloseHandle";
     fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc";
     fn free(at: u64) -> u64 = "LocalFree";
@@ -85,10 +87,28 @@ const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 const FOREVER: u32 = 0xFFFF_FFFF
 
 /// With the zero that ends it.
-pub fn wide(s: str) -> Vec<u16> {
-    let w = std.utf16.utf8_to_utf16(s)
-    w.push(0)
+pub fn wide(s: str) -> Vec<u16> needs { Kernel } {
+    let size = s.len().to_i32()
+    let w = Vec.filled<u16>(s.len() + 1, 0)
+    let n = Kernel.widen(65001, 0, s, size, mut w, size)
+    w.truncate(n.to_u64() + 1)
     w
+}
+
+/// What is no character in it is `\u{fffd}`.
+pub fn text(w: [u16]) -> str needs { Kernel } {
+    if w.is_empty() { return "" }
+    let size = w.len() * 3
+    let to = Vec.filled<u8>(size, 0)
+    let n = Kernel.narrow(65001, 0, w, w.len().to_i32(), mut to, size.to_i32(), 0, 0)
+    std.text.from_utf8_lossy(to.view_of()[..n.to_u64()])
+}
+
+/// What a call puts into a buffer it is given, and how long it says that is. (`.None`: no room, or it failed.)
+fn filled(call: (mut [u16], u32) -> u32 from { call }) -> Option<str> needs { Kernel } {
+    let to = Vec.filled<u16>(32_768, 0)
+    let n = call(mut to, 32_768).to_u64()
+    if n == 0 || n >= 32_768 { .None } else { .Some(text(to.view_of()[..n])) }
 }
 
 pub struct Refused { pub code: u32 }
@@ -186,7 +206,7 @@ pub fn Pipe.inherited(name: str) -> Option<Pipe> needs { Kernel } {
     let info = Vec.filled<u16>(256, 0)
     if Kernel.file_info(raw, 2, mut info, 512) == 0 { return .None }
     let n = std.num.min(info[0].to_u64() / 2, 254)
-    if !name.ends_with(std.utf16.utf16_to_utf8_lossy(info.view_of()[2..2 + n])) || n == 0 { return .None }
+    if !name.ends_with(text(info.view_of()[2..2 + n])) || n == 0 { return .None }
     .Some(Pipe.of(raw))
 }
 
@@ -414,20 +434,10 @@ pub fn hurry(id: u64) needs { Kernel } {
 }
 
 /// The file of this program.
-pub fn this_program() -> Vec<u16> needs { Kernel } {
-    let to = Vec.filled<u16>(32_768, 0)
-    let n = Kernel.this_file(0, mut to, 32_768)
-    to.truncate(n.to_u64() + 1)
-    to
-}
+pub fn this_program() -> str needs { Kernel } { filled({ mut to, n => Kernel.this_file(0, mut to, n) }) ?? "" }
 
 /// The file `name` in one of the directories of `path`.
-pub fn find(path: str, name: str) -> Option<str> needs { Kernel } {
-    let to = Vec.filled<u16>(32_768, 0)
-    let n = Kernel.search(wide(path), wide(name), 0, 32_768, mut to, 0)
-    if n == 0 || n >= 32_768 { return .None }
-    .Some(std.utf16.utf16_to_utf8_lossy(to.view_of()[..n.to_u64()]))
-}
+pub fn find(path: str, name: str) -> Option<str> needs { Kernel } { filled({ mut to, n => Kernel.search(wide(path), wide(name), 0, n, mut to, 0) }) }
 
 /// A second name for a file. (There may be one, of the program before an update.)
 pub fn link(name: [u16], file: [u16]) -> bool needs { Kernel } {

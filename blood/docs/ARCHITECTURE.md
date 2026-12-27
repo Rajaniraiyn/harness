@@ -1,16 +1,16 @@
 # Architecture
 
 One program: a front end for each terminal, and a hub in the background that owns the
-conversations. The logic is pure and is told what happens; the system is behind services.
+conversations. The logic is pure and is told what happens; the system does what it is given as values.
 
 ```
- app      what is asked of the program, the one loop: Event → hub or front end → Do → services
+ app      what is asked of the program, the one loop: Event → hub or front end → Do → system
   ├ ui       keys → what is asked; what is told → bytes for a terminal or a pipe      pure
   ├ hub      sessions, tools, commands, the protocol between hub and front ends       pure
   │  └ llm   the conversation, the agent loop, each provider's API                    pure
-  ├ os       the contract: Events · Http · Socket · Programs · Link · Console · Files  pure
-  ├ windows  its layers for Windows
-  └ unix     its layers for Linux and macOS (compiled; not yet run on either)
+  ├ os       the contract: `Do`, `Event`, `Files`, `Machine`, and their state machines  pure
+  ├ windows  the same for Windows
+  └ unix     the same for Linux and macOS (compiled; not yet run on either)
 ```
 
 ## Systems
@@ -33,15 +33,16 @@ conversations. The logic is pure and is told what happens; the system is behind 
 - **Pure means the compiler says so.** `llm`, `hub` and `ui` get no capabilities in their
   `package.blood`, and their functions say in `needs` what little they use. They take events and
   the time as arguments, and return what is to be done as values (`Do`).
-- **A seam is a service** (`os/services.blood`). The loop `needs { Events, Http, Socket, Programs, Link, Console, Files }`
-  and never names an implementation. `main` alone picks the layers. Tests put `Files.Std` on
-  Blood's file system in memory, and have a clock of their own.
-- **A layer can wrap another**: a log, a recording or a limit is `layer Http.Log: Http needs { Http }`,
-  and nothing else changes.
-- **One loop, one place to wait.** `Events.next` is the only call that waits, on the queue the
-  system has for that (Windows: a completion port, to which HTTP, pipes and jobs report by
-  themselves). No file stays open, either. The loop owns all state: no locks, no channels, no thread per source. Idle, nothing
-  wakes. Blood's own channels, mutexes and flags would bring its task scheduler along: 100 KB.
+- **The system is one function**: `turn(todo, until) -> events` (`os/do.blood`, `os/event.blood`). It
+  does what there is to do, waits, and tells all that came. Both are values, so a log, a
+  recording or a test stands in its place as another function, and nothing in between has to name
+  an implementation or hold its state. `System` is a `linear` struct that only `main` opens and closes.
+- **What answers at once is a service**: `Files`, and Blood's own `Clock`. Code says in `needs` that it
+  uses them, `main` picks the layers, tests put `Files.Std` on a file system in memory.
+- **One loop, one place to wait.** `turn` waits on the queue the system has for that (Windows: a
+  completion port, to which HTTP, pipes and jobs report by themselves). No file stays open, either.
+  The loop owns all state: no locks, no channels, no thread per source. Idle, nothing wakes. Blood's
+  own channels, mutexes and flags would bring its task scheduler along: 100 KB.
 
 ## What is open and what is closed
 
@@ -51,8 +52,8 @@ conversations. The logic is pure and is told what happens; the system is behind 
 | an API | a variant of `Api`: the compiler then names every place that has to know it |
 | a tool | its input as a struct (schema and reader are derived), and its row and arm in `hub` |
 | a `/` command | a row in the table of commands, and its arm |
-| a system | a package with its layers and its `Machine`, and its branch in `main` |
-| another HTTP stack | a layer of `Http` |
+| a system | a package with its `System`, its `Files` and its `Machine`, and its branch in `main` |
+| something else that is asked of a system | a variant of `Do`: the compiler then names every system that lacks it |
 | another front end | a program that speaks `harness.proto`, or one that has the hub inside |
 
 Sets we own are enums, so that a missing case does not compile. Only what others may
