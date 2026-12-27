@@ -421,6 +421,21 @@ test "what is too long to read is cut, then left out" {
     assert a.ended(.Some(harness.llm.Error { message: "no", too_long: true })) is .Done(.Failed(_))
 }
 
+test "what is too long to read is known where a reply says it too" {
+    for (api, event) in [
+        (harness.llm.Api.Anthropic, r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 9 tokens"}}"#),
+        (.OpenAi, r#"{"type":"error","code":"context_length_exceeded","message":"no"}"#)
+    ] {
+        let a = test_agent(api)
+        let _ = a.start(["go"])
+        let show: Vec<harness.llm.Delta> = []
+        let _ = a.bytes(test_call(api, 0, "bash", "ls"), mut show)
+        let _ = a.bytes(test_end(api, "tool_use"), mut show)
+        let _ = a.answer(0, harness.llm.Answer { text: "é".repeat(50_000) })
+        assert a.bytes("data: $event\n\n", mut show) is .Send
+    }
+}
+
 test "a conversation goes on where another is or was" {
     let a = test_agent(.OpenAi)
     let _ = a.start(["go"])

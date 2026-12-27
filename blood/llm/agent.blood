@@ -304,7 +304,7 @@ priv fn Agent.send(mut a: Agent, retry: Retry) -> Step {
 pub fn Agent.bytes(mut a: Agent, src: [u8], mut show: Vec<harness.llm.Delta>) -> Step {
     if !(a.state is .Calling(_)) { return .Go }
     let error: Option<harness.llm.Error> = .None
-    try { a.draft.bytes(src, mut show)? } catch { harness.llm.Error { message, transient, wait_ms } => error = .Some(harness.llm.Error { message, transient, wait_ms }) }
+    try { a.draft.bytes(src, mut show)? } catch { e => error = .Some(e) }
     // (Nobody is to read a summary.)
     if a.is_compacting() { show.clear() }
     if error is .Some(_) { return a.ended(move error) }
